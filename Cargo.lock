@@ -6224,7 +6224,7 @@ dependencies = [
 name = "sync2steam-app"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "console_error_panic_hook",
  "gpui-kit",
@@ -6266,7 +6266,7 @@ dependencies = [
 name = "sync2steam-stores"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "rusqlite",
  "serde",
  "serde_json",

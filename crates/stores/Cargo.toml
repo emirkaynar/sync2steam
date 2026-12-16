@@ -8,7 +8,7 @@ license.workspace = true
 test-fixtures = []
 
 [dependencies]
-base64 = "0.22"
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sync2steam-core = { path = "../core" }

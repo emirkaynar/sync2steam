@@ -32,7 +32,7 @@ tempfile = "3"
 url = "2"
 
 [dev-dependencies]
-base64 = "0.22"
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 sync2steam-steam = { path = "../steam", features = ["test-fixtures"] }
 sync2steam-stores = { path = "../stores", features = ["test-fixtures"] }
 unicode-normalization = "0.1.25"
