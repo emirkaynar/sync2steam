@@ -1,0 +1,232 @@
+//! Installation evidence for owned Steam portraits, shared by publication and scheduled checks.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::{Duration, Instant},
+};
+
+use sync2steam_core::InstallationState::{self, Installed, Installing, NotInstalled, Unknown};
+
+#[cfg(windows)]
+use crate::gog_source;
+use crate::{
+    epic_source::EpicSource,
+    library::copies::{Candidate, CopyPreferences},
+    settings::Settings,
+    workspace::Workspace,
+};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Sources {
+    pub epic: EpicSource,
+    #[cfg(windows)]
+    pub gog: Option<gog_source::PortraitSource>,
+}
+
+impl Sources {
+    pub(crate) fn for_settings(settings: &Settings) -> Self {
+        Self {
+            epic: EpicSource::for_settings(settings),
+            #[cfg(windows)]
+            gog: Some(gog_source::PortraitSource::discover()),
+        }
+    }
+
+    pub(crate) fn observe(
+        &self,
+        sources: &BTreeSet<String>,
+        managed: &BTreeSet<&str>,
+        copies: &CopyPreferences,
+        deadline: Instant,
+    ) -> Evidence {
+        let ids = sources
+            .iter()
+            .map(String::as_str)
+            .chain(sources.iter().filter_map(|source| {
+                copies
+                    .links
+                    .get(source)
+                    .filter(|link| !managed.contains(link.other.as_str()))
+                    .map(|link| link.other.as_str())
+            }));
+        let (epic, gog) = ids
+            .filter(|id| id.starts_with("epic:") || id.starts_with("gog:"))
+            .map(str::to_owned)
+            .partition::<BTreeSet<_>, _>(|id| id.starts_with("epic:"));
+        let observed = if epic.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.epic.observe_portraits(&epic, deadline)
+        };
+        #[cfg(windows)]
+        let observed = {
+            let mut observed = observed;
+            if let Some(source) = &self.gog {
+                observed.extend(source.observe(&gog, deadline));
+            }
+            observed
+        };
+        #[cfg(not(windows))]
+        let _ = gog;
+        let state = |id: &str| observed.get(id).copied().unwrap_or(Unknown);
+        let modes = sources
+            .iter()
+            .map(|source| {
+                let status = if let Some(link) = copies
+                    .links
+                    .get(source)
+                    .filter(|link| !managed.contains(link.other.as_str()))
+                {
+                    selected_mode(
+                        copies,
+                        [
+                            (source.as_str(), state(source)),
+                            (&link.other, state(&link.other)),
+                        ],
+                        link.pin.as_deref(),
+                    )
+                } else {
+                    grayscale(state(source))
+                };
+                (source.clone(), status)
+            })
+            .collect();
+        Evidence {
+            sources: self.clone(),
+            observed,
+            modes,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ReviewedPortraits {
+    pub copies: CopyPreferences,
+    pub evidence: Evidence,
+}
+
+impl Workspace {
+    pub(crate) fn review_portrait_installation(
+        &self,
+        settings: &Settings,
+        profile: u32,
+        ids: &BTreeSet<String>,
+    ) -> Result<ReviewedPortraits, String> {
+        let copies = self.copy_preferences(settings, profile)?;
+        let entries = self.managed(settings, profile)?;
+        let managed = entries
+            .iter()
+            .map(|entry| entry.source_id.as_str())
+            .collect();
+        let evidence = Sources::for_settings(settings).observe(
+            ids,
+            &managed,
+            &copies,
+            Instant::now() + Duration::from_secs(25),
+        );
+        Ok(ReviewedPortraits { copies, evidence })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Evidence {
+    sources: Sources,
+    observed: BTreeMap<String, InstallationState>,
+    pub modes: BTreeMap<String, Option<bool>>,
+}
+
+impl Evidence {
+    pub(crate) fn grayscale(&self, id: &str) -> Option<bool> {
+        self.modes.get(id).copied().flatten()
+    }
+
+    /// A recheck may cover just the batch about to be written.
+    pub(crate) fn confirms(&self, fresh: &Self) -> bool {
+        self.sources == fresh.sources
+            && fresh
+                .observed
+                .iter()
+                .all(|(id, state)| self.observed.get(id) == Some(state))
+            && fresh
+                .modes
+                .iter()
+                .all(|(id, mode)| self.modes.get(id) == Some(mode))
+    }
+}
+
+fn grayscale(status: InstallationState) -> Option<bool> {
+    match status {
+        Installed => Some(false),
+        NotInstalled => Some(true),
+        Installing | Unknown => None,
+    }
+}
+
+fn selected_mode(
+    preferences: &CopyPreferences,
+    copies: [(&str, InstallationState); 2],
+    pin: Option<&str>,
+) -> Option<bool> {
+    if let Some(pin) = pin {
+        return copies
+            .into_iter()
+            .find(|(id, _)| *id == pin)
+            .and_then(|(_, status)| grayscale(status));
+    }
+    // Use the same store and installed-first order as dispatch. An uncertain
+    // copy may be installed or absent, so require the color to agree in both cases.
+    let choose = |assume: bool| {
+        preferences
+            .preferred(copies.map(|(id, state)| {
+                let installed = grayscale(state).map_or(assume, |gray| !gray);
+                Candidate {
+                    id,
+                    installed,
+                    action: Some(!installed),
+                }
+            }))
+            .and_then(|copy| copy.action)
+    };
+    let absent = choose(false);
+    (absent == choose(true)).then_some(absent).flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linked_portraits_follow_policy_and_preserve_uncertainty() {
+        const EPIC: &str = "epic:fixture:product:game";
+        const GOG: &str = "gog:42";
+        let mut preferences = CopyPreferences::default();
+        let mode = |preferences: &CopyPreferences, epic, gog, pin| {
+            selected_mode(preferences, [(EPIC, epic), (GOG, gog)], pin)
+        };
+        assert_eq!(
+            mode(&preferences, Installed, NotInstalled, None),
+            Some(false)
+        );
+        assert_eq!(
+            mode(&preferences, Installed, NotInstalled, Some(GOG)),
+            Some(true)
+        );
+        assert_eq!(
+            mode(&preferences, NotInstalled, Installed, None),
+            Some(false)
+        );
+        assert_eq!(mode(&preferences, NotInstalled, Unknown, None), None);
+        assert_eq!(mode(&preferences, Installed, Installing, None), Some(false));
+        assert_eq!(
+            mode(&preferences, NotInstalled, NotInstalled, None),
+            Some(true)
+        );
+        assert_eq!(mode(&preferences, Installed, Installing, Some(GOG)), None);
+        preferences.prefer_installed = false;
+        assert_eq!(
+            mode(&preferences, Installed, NotInstalled, None),
+            Some(true)
+        );
+        assert_eq!(mode(&preferences, Unknown, NotInstalled, None), Some(true));
+    }
+}

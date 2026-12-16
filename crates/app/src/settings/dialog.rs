@@ -1,0 +1,694 @@
+use std::path::PathBuf;
+
+use gpui_kit::base::{Button as NavigationButton, StyledExt};
+use gpui_kit::component::{
+    Disableable, Icon, IconName, Sizable,
+    button::{Button, ButtonVariants},
+    input::Input,
+    menu::{DropdownMenu, PopupMenuItem},
+    spinner::Spinner,
+    switch::Switch,
+};
+use gpui_kit::{
+    Context, Div, InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Role,
+    StatefulInteractiveElement, Styled, Toggled, Window, div, point, px,
+};
+
+use super::{Appearance, Settings};
+use crate::library::session::{Scan, clear_destination};
+
+use crate::desktop::shell::{Desktop, Page, Palette, notice};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Category {
+    Appearance,
+    Steam,
+    Artwork,
+    Stores,
+    Background,
+    Advanced,
+}
+
+impl Category {
+    const ALL: [Self; 6] = [
+        Self::Appearance,
+        Self::Steam,
+        Self::Stores,
+        Self::Artwork,
+        Self::Background,
+        Self::Advanced,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Steam => "Steam",
+            Self::Artwork => "Artwork",
+            Self::Stores => "Stores",
+            Self::Background => "Background updates",
+            Self::Advanced => "Advanced",
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Self::Appearance => IconName::Palette,
+            Self::Steam => IconName::HardDrive,
+            Self::Artwork => IconName::GalleryVerticalEnd,
+            Self::Stores => IconName::Inbox,
+            Self::Background => IconName::RefreshCw,
+            Self::Advanced => IconName::FolderOpen,
+        }
+    }
+}
+
+impl Desktop {
+    pub(crate) fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.switch_page(Page::Library, window, cx);
+    }
+
+    pub fn reset_settings_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.collections.reset(window, cx);
+        self.badge_settings
+            .reset(&self.settings.store_badge_colors, window, cx);
+        for (input, path) in [
+            (&self.epic_path, &self.settings.epic_manifests),
+            (&self.steam_path, &self.settings.steam_root),
+        ] {
+            input.update(cx, |input, cx| {
+                input.set_value(path.to_string_lossy().into_owned(), window, cx)
+            });
+        }
+    }
+
+    fn settings_from_draft(&self, cx: &Context<Self>) -> (Settings, bool) {
+        let mut settings = self.settings_draft.clone();
+        settings.store_badge_colors = self.badge_settings.value(&settings.store_badge_colors, cx);
+        settings.steam_profile = self.settings.steam_profile;
+        settings.epic_manifests = normalize_settings_path(&self.epic_path.read(cx).value());
+        let steam_root = normalize_settings_path(&self.steam_path.read(cx).value());
+        let destination_changed = self.steam_path_changed(&steam_root);
+        if destination_changed {
+            settings.steam_profile = None;
+        }
+        settings.steam_root = steam_root;
+        (settings, destination_changed)
+    }
+
+    fn steam_path_changed(&self, candidate: &std::path::Path) -> bool {
+        normalize_settings_path(&self.settings.steam_root.to_string_lossy()) != candidate
+    }
+
+    pub(crate) fn artwork_refresh_has_unsaved_changes(&self, cx: &Context<Self>) -> bool {
+        let (draft, _) = self.settings_from_draft(cx);
+        let mut current = self.settings.clone();
+        current.epic_manifests = normalize_settings_path(&current.epic_manifests.to_string_lossy());
+        current.steam_root = normalize_settings_path(&current.steam_root.to_string_lossy());
+        draft != current
+    }
+
+    fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_arch = "wasm32")]
+        if self.workspace.is_none() {
+            self.settings = self.settings_draft.clone();
+            self.settings.store_badge_colors = self
+                .badge_settings
+                .value(&self.settings.store_badge_colors, cx);
+            self.library.copies = self.copy_editor.settings_draft.clone();
+            if let Some(account) = self.valid_account() {
+                let preferences = self.collections.value(cx);
+                if self.collections.saved.as_ref() != Ok(&preferences) {
+                    self.collections
+                        .fixture_preferences
+                        .insert(account, preferences.clone());
+                    self.collections.saved = Ok(preferences);
+                }
+            }
+            self.apply_appearance(window, cx);
+            self.switch_page(Page::Library, window, cx);
+            return;
+        }
+        let Some(workspace) = self.workspace() else {
+            return;
+        };
+        let (settings, destination_changed) = self.settings_from_draft(cx);
+        let previous = self.settings.clone();
+        let copy_current = self.library.copies.clone();
+        let copy_draft = self.copy_editor.settings_draft.clone();
+        let copies_changed = !destination_changed
+            && self.copy_editor.load_error.is_none()
+            && copy_current != copy_draft;
+        let preferences = self.collections.value(cx);
+        let collections_changed = !destination_changed
+            && self
+                .collections
+                .saved
+                .as_ref()
+                .is_ok_and(|saved| *saved != preferences);
+        self.job(
+            "Saving and checking paths…",
+            move || {
+                if previous.artwork_preferences != settings.artwork_preferences {
+                    workspace.remember_artwork_content_policy(&previous)?;
+                }
+                if let Some(profile) = settings.steam_profile
+                    && copies_changed
+                {
+                    workspace.save_copy_preferences(
+                        &settings,
+                        profile,
+                        &copy_current,
+                        copy_draft,
+                    )?;
+                }
+                if let Some(profile) = settings.steam_profile
+                    && collections_changed
+                {
+                    workspace.save_collection_preferences(&settings, profile, &preferences)?;
+                }
+                workspace.save_settings(&settings)?;
+                let scan = Scan::load(&workspace, &settings);
+                Ok((previous, settings, scan))
+            },
+            move |this, result, window, cx| {
+                if let Some((previous, settings, scan)) = this.accept(result) {
+                    this.invalidate_preview();
+                    if destination_changed {
+                        clear_destination(this);
+                    }
+                    this.settings = settings;
+                    this.apply_appearance(window, cx);
+                    this.reset_library_art();
+                    this.reset_settings_inputs(window, cx);
+                    this.artwork.reset_provider();
+                    this.accept_scan(scan, window, cx);
+                    this.leave_settings(window, cx);
+                    this.on_artwork_settings_saved(&previous, window, cx);
+                }
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn pick_folder(&mut self, steam: bool, window: &Window, cx: &mut Context<Self>) {
+        self.pick_path(
+            false,
+            if steam {
+                "Choose the Steam installation folder"
+            } else {
+                "Choose the Epic manifests folder"
+            },
+            move |this, path, window, cx| {
+                let input = if steam {
+                    &this.steam_path
+                } else {
+                    &this.epic_path
+                };
+                input.update(cx, |input, cx| {
+                    input.set_value(path.to_string_lossy().into_owned(), window, cx)
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub fn pick_path(
+        &mut self,
+        file: bool,
+        prompt: &'static str,
+        picked: impl FnOnce(&mut Self, PathBuf, &mut Window, &mut Context<Self>) + 'static,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_busy() || cfg!(target_arch = "wasm32") {
+            return;
+        }
+        let request = cx.prompt_for_paths(PathPromptOptions {
+            files: file,
+            directories: !file,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        self.busy = Some("Waiting for file picker…");
+        cx.notify();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = request.await;
+            let _ = view.update_in(cx, |view, window, cx| {
+                view.busy = None;
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            picked(view, path, window, cx);
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        view.error = Some(format!("File picker unavailable. {error}"))
+                    }
+                    Ok(Ok(None)) | Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn path_field(&self, steam: bool, cx: &Context<Self>) -> Div {
+        let (label, input, id) = if steam {
+            ("Steam folder", &self.steam_path, "browse-steam-folder")
+        } else {
+            ("Manifests folder", &self.epic_path, "browse-epic-folder")
+        };
+        let disabled = self.is_busy() || self.workspace.is_none();
+        setting_field(
+            label,
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(input).aria_label(label).disabled(disabled)),
+                )
+                .child(
+                    Button::new(id)
+                        .label("Browse…")
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.pick_folder(steam, window, cx)
+                        })),
+                ),
+        )
+    }
+
+    fn theme_menu(&self, disabled: bool, cx: &Context<Self>) -> impl IntoElement {
+        let appearance = self.settings_draft.appearance;
+        let name = match appearance {
+            Appearance::System => "System",
+            Appearance::Light => "Light",
+            Appearance::Dark => "Dark",
+        };
+        let view = cx.weak_entity();
+        Button::new("appearance-theme")
+            .label(name)
+            .icon(IconName::ChevronsUpDown)
+            .accessibility_label(format!("Theme: {name}"))
+            .disabled(disabled)
+            .dropdown_menu(move |menu, _, _| {
+                [
+                    (Appearance::System, "System"),
+                    (Appearance::Light, "Light"),
+                    (Appearance::Dark, "Dark"),
+                ]
+                .into_iter()
+                .fold(menu, |menu, (mode, label)| {
+                    let view = view.clone();
+                    menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(appearance == mode)
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.settings_draft.appearance = mode;
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                })
+            })
+    }
+
+    pub(crate) fn load_active_settings_category(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.category {
+            Category::Advanced => self.load_backups(window, cx),
+            Category::Background => self.load_background_status(window, cx),
+            _ => {}
+        }
+    }
+
+    pub fn render_settings(&self, cx: &Context<Self>) -> impl IntoElement {
+        let colors = Palette::read(cx);
+        let disabled = self.is_busy() || self.workspace.is_none();
+        let appearance_disabled =
+            self.is_busy() || (self.workspace.is_none() && !cfg!(target_arch = "wasm32"));
+        let dirty = self.artwork_refresh_has_unsaved_changes(cx)
+            || self
+                .collections
+                .saved
+                .as_ref()
+                .is_ok_and(|saved| *saved != self.collections.value(cx));
+        let draft = &self.settings_draft;
+        let destination_changed =
+            self.steam_path_changed(&normalize_settings_path(&self.steam_path.read(cx).value()));
+        let panel = match self.category {
+            Category::Appearance => div().flex().flex_col().gap_3()
+                .child(setting_group("Library", cx)
+                .child(setting_row(
+                    "Theme",
+                    self.theme_menu(appearance_disabled, cx),
+                ))
+                .child(setting_divider(cx))
+                .child(setting_switch(
+                    "show-grid-titles",
+                    "Show titles under covers",
+                    draft.show_grid_titles,
+                    appearance_disabled,
+                    |view, value| view.settings_draft.show_grid_titles = value,
+                    cx,
+                ))
+                .child(setting_divider(cx))
+                .child(setting_switch(
+                    "reduce-motion",
+                    "Reduce motion",
+                    draft.reduce_motion,
+                    appearance_disabled,
+                    |view, value| view.settings_draft.reduce_motion = value,
+                    cx,
+                )))
+                .child(self.store_badge_settings(appearance_disabled, cx)),
+            Category::Steam => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    setting_group("Destination", cx)
+                        .child(self.path_field(true, cx))
+                        .child(setting_divider(cx))
+                        .child(setting_field("Steam profile", self.profile_select()))
+                        .children(
+                            self.profiles_error
+                                .as_ref()
+                                .map(|error| notice(error.clone(), true, cx)),
+                        )
+                        .children(
+                            self.target_error
+                                .as_ref()
+                                .map(|error| notice(error.clone(), true, cx)),
+                        ),
+                )
+                .child(
+                    setting_group("When applying changes", cx).child(setting_switch(
+                        "ask-before-steam-restart",
+                        "Ask before restarting Steam",
+                        draft.ask_before_steam_restart,
+                        appearance_disabled,
+                        |view, value| view.settings_draft.ask_before_steam_restart = value,
+                        cx,
+                    )),
+                )
+                .child(self.collection_settings(appearance_disabled || destination_changed, cx)),
+            Category::Artwork => self.render_artwork_settings(appearance_disabled, disabled, cx),
+            Category::Stores => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(self.render_copy_preferences(appearance_disabled || destination_changed, cx))
+                .child(
+                    setting_group("Epic Games", cx)
+                        .child(self.path_field(false, cx))
+                        .child(setting_divider(cx))
+                        .child(setting_switch(
+                            "auto-close-epic",
+                            "Close Epic after the game exits",
+                            draft.close_epic_after_game,
+                            appearance_disabled,
+                            |view, value| view.settings_draft.close_epic_after_game = value,
+                            cx,
+                        )),
+                )
+                .child(setting_group("GOG Galaxy", cx)
+                    .child(setting_switch(
+                        "auto-close-galaxy",
+                        "Close Galaxy after the game exits",
+                        draft.close_galaxy_after_game,
+                        appearance_disabled,
+                        |view, value| view.settings_draft.close_galaxy_after_game = value,
+                        cx,
+                    ))
+                    .child(crate::desktop::shell::quiet("Applies when Sync2Steam opens Galaxy from Steam and can confirm sync and downloads are finished.", cx))),
+            Category::Background => self.background_settings(appearance_disabled, cx),
+            Category::Advanced => self.render_advanced_settings(appearance_disabled, disabled, cx),
+        };
+
+        let sidebar = div()
+            .w(px(188.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pr_3()
+            .border_r_1()
+            .border_color(colors.line)
+            .children(Category::ALL.map(|category| {
+                let active = self.category == category;
+                NavigationButton::new(category.name())
+                    .accessibility_label(category.name())
+                    .aria_toggled(if active {
+                        Toggled::True
+                    } else {
+                        Toggled::False
+                    })
+                    .rounded_md()
+                    .min_h(px(32.))
+                    .py_1()
+                    .px_2()
+                    .gap_2()
+                    .text_sm()
+                    .justify_start()
+                    .w_full()
+                    .border_1()
+                    .border_color(gpui_kit::transparent_black())
+                    .bg(if active {
+                        colors.nav_active.opacity(0.15)
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .text_color(if active { colors.text } else { colors.muted })
+                    .hover(|style| {
+                        if active {
+                            style
+                        } else {
+                            style.bg(colors.raised).text_color(colors.text)
+                        }
+                    })
+                    .focus_visible(|style| style.border_color(colors.ring))
+                    .disabled(self.is_busy())
+                    .child(Icon::new(category.icon()).size(px(14.)).flex_shrink_0())
+                    .child(div().min_w_0().whitespace_nowrap().child(category.name()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.category != category {
+                            if this.category == Category::Artwork {
+                                this.reset_artwork_key_input(window, cx);
+                                this.reset_artwork_cache_confirmation();
+                            }
+                            if this.category == Category::Advanced {
+                                this.reset_artwork_cache_confirmation();
+                            }
+                            this.category = category;
+                            this.settings_scroll.set_offset(point(px(0.), px(0.)));
+                            this.load_active_settings_category(window, cx);
+                            cx.notify();
+                        }
+                    }))
+            }));
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_4()
+                    .child(sidebar)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(div().text_xl().font_semibold().child(self.category.name()))
+                            .child(Self::scroll_panel(
+                                Self::panel("settings-panel").child(panel),
+                                &self.settings_scroll,
+                                "Settings content",
+                                false,
+                                cx,
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(colors.line)
+                    .children(self.busy.map(|status| {
+                        div()
+                            .id("settings-progress")
+                            .role(Role::Status)
+                            .aria_label(status)
+                            .child(if cx.reduce_motion() {
+                                Icon::new(IconName::Loader)
+                                    .small()
+                                    .text_color(colors.muted)
+                                    .into_any_element()
+                            } else {
+                                Spinner::new()
+                                    .small()
+                                    .color(colors.muted)
+                                    .into_any_element()
+                            })
+                    }))
+                    .child(
+                        if dirty {
+                            Button::new("cancel-settings").label("Cancel").ghost()
+                        } else {
+                            Button::new("cancel-settings").label("Done")
+                        }
+                        .disabled(self.is_busy())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.leave_settings(window, cx);
+                        })),
+                    )
+                    .children(
+                        (dirty || (self.workspace.is_none() && !cfg!(target_arch = "wasm32")))
+                            .then(|| {
+                                if self.workspace.is_none() && !cfg!(target_arch = "wasm32") {
+                                    Button::new("retry-workspace")
+                                        .label("Retry local storage")
+                                        .disabled(self.is_busy())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.refresh(window, cx)
+                                        }))
+                                } else {
+                                    Button::new("save-settings")
+                                        .label("Save changes")
+                                        .primary()
+                                        .disabled(self.is_busy())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.save_settings(window, cx)
+                                        }))
+                                }
+                            }),
+                    ),
+            )
+    }
+}
+
+pub(crate) fn setting_group(title: &'static str, cx: &Context<Desktop>) -> Div {
+    let colors = Palette::read(cx);
+    div()
+        .flex()
+        .flex_col()
+        .p_3()
+        .gap_1()
+        .rounded_md()
+        .border_1()
+        .border_color(colors.line)
+        .bg(colors.raised)
+        .child(div().text_sm().font_semibold().child(title))
+}
+
+pub(crate) fn setting_row(label: &'static str, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .min_h(px(42.))
+        .child(div().flex_1().min_w_0().text_sm().child(label))
+        .child(control)
+}
+
+pub(crate) fn setting_field(label: &'static str, control: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .min_h(px(42.))
+        .child(div().w(px(106.)).flex_shrink_0().text_sm().child(label))
+        .child(div().flex_1().min_w_0().child(control))
+}
+
+pub(crate) fn setting_divider(cx: &Context<Desktop>) -> Div {
+    div().border_t_1().border_color(Palette::read(cx).line)
+}
+
+pub(crate) fn setting_switch(
+    id: &'static str,
+    label: &'static str,
+    value: bool,
+    disabled: bool,
+    apply: fn(&mut Desktop, bool),
+    cx: &Context<Desktop>,
+) -> Div {
+    setting_row(
+        label,
+        Switch::new(id)
+            .checked(value)
+            .accessibility_label(label)
+            .disabled(disabled)
+            .on_change(cx.listener(move |view, value, _, cx| {
+                apply(view, *value);
+                cx.notify();
+            })),
+    )
+}
+
+fn normalize_settings_path(path: &str) -> PathBuf {
+    let path = path.trim();
+    match path.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => {
+            let mut path = path.replace('/', "\\");
+            path[..1].make_ascii_uppercase();
+            path.into()
+        }
+        _ => path.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_settings_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn normalizes_drive_letter_and_separators_in_local_paths() {
+        assert_eq!(
+            normalize_settings_path(" c:/Program Files (x86)/Steam "),
+            PathBuf::from(r"C:\Program Files (x86)\Steam")
+        );
+        assert_eq!(
+            normalize_settings_path(r"C:\ProgramData\Epic/EpicGamesLauncher/Data/Manifests"),
+            PathBuf::from(r"C:\ProgramData\Epic\EpicGamesLauncher\Data\Manifests")
+        );
+    }
+
+    #[test]
+    fn preserves_path_components_for_destination_validation() {
+        assert_eq!(
+            normalize_settings_path(" c:/Steam/../Other "),
+            PathBuf::from(r"C:\Steam\..\Other")
+        );
+        assert_eq!(
+            normalize_settings_path(r"\\host\share/Steam"),
+            PathBuf::from(r"\\host\share/Steam")
+        );
+    }
+}
