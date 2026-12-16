@@ -1,6 +1,27 @@
 # GPUI stack and Windows feasibility
 
-Research snapshot for 2026-11-21. Version evidence comes from published manifests and upstream documentation. Sync2Steam has no desktop build or benchmark results at this stage.
+## Materials investigation — 2026-11-26
+
+Verified against the locally resolved GPUI Pre `0.3.12` and Kit `0.10.0` source. This is capability evidence, not a native visual acceptance test.
+
+| Effect | Pinned implementation | Recommendation |
+| --- | --- | --- |
+| CSS `backdrop-filter` | GPUI renders elements into one canvas in WASM. `Style`/`Styled` expose no equivalent element-level backdrop blur; shadow blur does not sample underlying content. CSS on the host canvas cannot separately style a Rust sheet inside it. | Keep shared views in Rust. Do not add a browser-only glass overlay that misrepresents the native UI. |
+| Mica / Mica Alt | `WindowBackgroundAppearance::{MicaBackdrop,MicaAltBackdrop}` in `gpui-pre/src/platform.rs`; Windows `set_background_appearance` requests DWM system backdrop types 2/4. `dwm_set_window_composition_attribute` returns without applying below build 22621 or on API failure. | Candidate for the native window foundation. Existing opaque root/panel fills would cover it. Changing their opacity requires foreground Windows contrast and composition checks. |
+| Blurred window | Windows `WindowBackgroundAppearance::Blurred` uses dynamically loaded `SetWindowCompositionAttribute` with accent state 4. It is a whole-window backdrop, not an in-app acrylic brush. | Do not make this the default or describe it as tested WinUI Acrylic. |
+| Browser materials | `gpui-pre-web/src/window.rs::background_appearance` returns `Opaque`; `set_background_appearance` is a no-op. | WASM cannot validate Windows Mica or acrylic. |
+
+Microsoft recommends Mica for long-lived window foundations and describes it as a wallpaper-derived material. Acrylic can blur underlying windows or in-app content depending on its implementation. Adjacent vertical panes are generally better served by opaque fills; overlaid transient surfaces are candidates for acrylic. Preserve solid fallback colors and verify high contrast, transparency disabled, inactive windows, battery saver, and supported Windows versions before enabling a native effect. A translucent color alone is not backdrop blur.
+
+The initial polish pass retained solid themed surfaces, restrained borders and modal dimming while checking what the pinned renderer exposed.
+
+The chrome uses the Windows 11 DWM Mica backdrop when the call succeeds and Windows preferences allow it. GPUI Kit's component root plugin normally paints a solid fill, so the native Base Root has an explicit clear fill and the app paints each content surface. The pinned DirectComposition swap chain preserves alpha. The non-composition swap chain ignores alpha, so that route uses solid bars. On focus loss the app keeps the installed backdrop, letting DWM choose its inactive color. Clearing the backdrop before GPUI draws an opaque frame can expose the previous transparent frame. Activation and appearance changes still recheck Windows preferences and accent. The pinned GPUI appearance event reports platform theme changes and can miss same-theme Windows settings changes until the next activation. The native caption controls remain in the system title bar.
+
+A synthetic window on Windows build 26300 accepted and returned both the Mica and cleared attributes while system transparency was disabled. The foreground backdrop, inactive transition and Contrast Themes still require native visual checks. Status and alert roles are set where applicable, and the pinned GPUI API lacks live-region metadata for these elements. Verify announcements with Narrator.
+
+Sources: [Pinned GPUI platform API](https://docs.rs/crate/gpui-pre/0.3.12/source/src/platform.rs), [Windows implementation](https://docs.rs/crate/gpui-pre-windows/0.3.12/source/src/window.rs), [Web implementation](https://docs.rs/crate/gpui-pre-web/0.3.12/source/src/window.rs), [GPUI styling](https://gpui-kit.com/docs/style/), [Microsoft Mica](https://learn.microsoft.com/en-us/windows/apps/design/style/mica), [Microsoft Acrylic](https://learn.microsoft.com/en-us/windows/apps/design/style/acrylic).
+
+Historical toolkit evaluation from 2026-11-21. Sync2Steam now opens its Epic MVP in GPUI Kit. The original synthetic window and console preview were removed. [Current build and desktop workflow](../../CONTRIBUTING.md) · [Remaining validation](../testing/acceptance.md)
 
 ## Candidate stacks
 
@@ -48,4 +69,18 @@ These are feature edges from the manifests. Confirm the resolved versions and fe
 - Build a locked release package and stage its exact runtime contents. A portable ZIP is the simplest first distribution candidate. An Inno Setup installer is a candidate when Start-menu registration and uninstall matter. Sign the executable first and verify it after staging. If shipping an installer, sign setup and its uninstaller through the supported workflow. Verify DLL and resource requirements, icon and DPI behavior, app identity, shortcut and protocol behavior used by the product, and launch from a clean VM as a standard user without development tools. Exercise upgrade and uninstall with test user data outside the install directory. Recheck an Arm64 artifact on its own target if offered. [Kit desktop packaging](https://gpui-kit.com/docs/packaging/#windows) · [Microsoft distribution options](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/choose-distribution-path)
 - Use Rust unit tests for pure behavior, then Kit `test-support` with the same pinned dependency for entities, actions, async, focus, layout, and semantics. Windows runs the portable interaction suite. Kit’s offscreen renderer explicitly skips Windows pixel checks with the pinned platform. Run screenshot and render verification on a foreground Windows session with a working GPU plus native UIA inspection and Narrator passes. Include packaged first launch, multi-monitor DPI changes, scale, reduced motion, contrast themes, keyboard layouts, and window lifecycle. [Kit testing](https://gpui-kit.com/docs/test/) · [Microsoft accessibility practices](https://learn.microsoft.com/en-us/windows/apps/get-started/best-practices#accessibility-testing)
 
-The spike should produce a locked Windows release build, a working virtualized library with grouped row expansion, evidence of keyboard and Narrator operation, and the benchmark captures defined in the [UI standards](../standards/ui.md). Use those results to accept the dependency pin and Windows support baseline.
+The spike tested a locked Windows build and experimental virtualized library. The [UI standards](../standards/ui.md) define the remaining foreground evidence for the current app.
+
+## Windows trial evidence
+
+Local run on 2026-11-21. Windows 11 x64 26H2 build 26300.9974, Ryzen 7 6800HS, Radeon driver 31.0.12024.2005 and RTX 3060 Laptop driver 32.0.16.1692. The GPU selected by the app still needs confirmation. The MSVC build used Rust 1.100.0 and toolset 14.44.35207. The lockfile resolves GPUI Kit, Base and Component 0.10.0 with GPUI Pre 0.3.12. The trial uses the default desktop features with Base input state and styled controls.
+
+| Check | Result |
+| --- | --- |
+| Offline Windows build | Formatting, Clippy, two core tests, two process tests with desktop enabled, and the same two process tests with desktop disabled passed. The locked optimized build succeeded. |
+| Packaging | EXE 25,030,144 bytes, ZIP 9,252,465 bytes. The extracted release binary ran the headless preview from a path with spaces and returned two additions, one unresolved entry and exit code 0. PE imports include the Windows graphics and UI Automation libraries and VCRUNTIME140.dll. Clean Windows 11 launch and runtime provisioning remain open. |
+| Dependencies | Cargo Deny 0.22.0 reported no RustSec findings for the locked Windows target. License metadata includes transitive option-ext under MPL-2.0 and GPUI Kit under Apache-2.0. The package is for local evaluation. Collect applicable third-party notices before public distribution. |
+| Native interaction | A debug build created a main window on the development machine. Manual keyboard, Narrator, cover scroll and mixed-DPI checks are pending. |
+| Performance | The trial uses 10,000 titles and 20,000 copies, with two sources per title and 64 reusable generated covers. The formal fixture and timing, frame and idle budget measurements remain open. |
+
+The retired smoke case used **Signal Harbor 00002** to exercise search, source expansion, selection, one synthetic preview row and cover scrolling. It used fabricated data. See the [verification notes](../testing/acceptance.md) for the current checks.

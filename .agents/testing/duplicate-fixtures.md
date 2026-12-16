@@ -1,5 +1,7 @@
 # Synthetic reconciliation fixtures
 
+Current Epic/GOG regression tests exercise title variants and ambiguous groups with invented records. The profile fixture covers persistent links, pins and unlink decisions without writing shortcuts. [Title fixtures](../../crates/app/src/library/copies/matching.rs) · [Profile fixtures](../../crates/app/src/library/copies.rs)
+
 Specification fixtures for the future offline runner. All IDs and titles below are invented. Load each row in isolation into two temporary profile roots P and Q. The default profile is P with GOG > Epic > Xbox, installed-first enabled, and no previous output unless stated. G/E/X are store names, S is a native Steam AppID, B is a managed binding in P. A verified anchor means an audited same-PC-edition relationship. Re-run each successful plan after applying to a temporary tree and expect zero writes. Repeat with shuffled input order.
 
 | Case | Input or successive observations | Expected output and durable state |

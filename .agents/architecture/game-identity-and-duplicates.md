@@ -17,7 +17,13 @@ Design decision, 2026-11-21. The unit of publication is a launchable edition in 
 
 Sharing an executable can indicate a shared base game with unlockable extras. Preserve both SKUs and their paid content. Only treat them as launch-equivalent if edition-level evidence establishes the same playable content and launch behavior, or the user explicitly chooses to group them. Regional censorship, unavailable languages, mutually exclusive installations, different launch targets or incompatible saves merit separate review. Standalone expansions may have their own group. DLC, upgrades, passes and bundles do not independently become shortcuts without an identified launchable product.
 
-## Match policy
+## Epic/GOG match policy
+
+Library refresh groups the local Epic and GOG inventory by normalized full title. An automatic pair requires exactly one product from each store in that title group, counted before saved links or exclusions are applied. The key normalizes case, spacing, punctuation, trademarks, common numeral forms and Game of the Year wording. It retains subtitles, release years and other edition names. Matching runs locally on every title with no per-game catalog or provider lookup. Relative ranking outside exact equality is for user-confirmed suggestions only.
+
+Keep previously saved links and pins, honor a saved separation on refresh, and retain the existing Steam shortcut as the anchor when only one copy is managed. Two managed shortcuts remain separate. A link updates profile preferences and leaves Steam files alone. Titles alone can conflate releases that use identical full names, so **Unlink copies** records a persistent correction.
+
+## Future metadata and multi-store matching
 
 1. Generate candidates from indexed external IDs, edition mappings and explicit aliases. A normalized title/search index can find candidates for review. Keep original subtitles, numbers, year and edition tokens.
 2. Apply user constraints by stable source IDs before inferred membership. A negative pair blocks joining entire groups across that pair. A manual merge that conflicts with an existing separation needs an explicit resolution.
@@ -41,6 +47,8 @@ Inspect local library manifests for app IDs and install state, existing per-prof
 Persist the publication ID in the dispatcher's validated arguments. Store selection and install state resolve when called. A change of preferred store should update application data only. Persist the initial Steam binding and publication name/target through refresh, update and restart. Different groups sharing both executable and name can collide because arguments may be ignored in ID generation. Block creation until a collision-free binding is verified. Client behavior after explicit renames, relocation, Steam Input remapping or an external launcher spawning a detached child needs client testing. [Steam contract](steam-and-artwork.md)
 
 ## Review and test oracle
+
+The Windows Epic/GOG implementation stores two-copy links and priority per Steam installation and profile. Library search and store filters include both copies. An unavailable pinned copy offers a one-time switch after consent. When both copies are added, the user removes one using the normal Apply flow before linking. Scheduled cover updates remain limited to individual Epic shortcuts under the existing Epic-only consent.
 
 Show one expandable row per publication group with edition, copy count, store and install states, active action, automatic/forced reason, and stale evidence. Offer separate rows, exclusions, merge/undo and preferred copy inline. Filter unresolved candidates. Bulk preview shows bindings being preserved or retired. Keep badges inside Sync2Steam.
 

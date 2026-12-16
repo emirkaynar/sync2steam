@@ -1,35 +1,27 @@
 # Working on Sync2Steam
 
-Sync2Steam is a native Windows utility that publishes selected external games as Steam shortcuts on demand. Start with the relevant milestone in the [roadmap](docs/roadmap.md). Read the references that apply to the task.
+Sync2Steam publishes selected games from local stores as Steam shortcuts. Find the owning module in the [source map](docs/contributing/source-map.md). Check the [architecture](.agents/architecture/decisions.md) and [verification notes](.agents/testing/acceptance.md). Keep presentation and headless operations with the feature that owns them.
 
-## References by task
-
-- Core and storage · [Architecture decisions](.agents/architecture/decisions.md)
-- Steam writes, launch and artwork · [Steam contract](.agents/architecture/steam-and-artwork.md)
-- Stores · [Connector guide](docs/contributing/adding-a-store.md)
-- Matching and source selection · [Identity contract](.agents/architecture/game-identity-and-duplicates.md) and [test cases](.agents/testing/duplicate-fixtures.md)
-- Desktop UI · [UI standards](.agents/standards/ui.md)
+- Steam shortcuts, launch and artwork · [Steam contract](.agents/architecture/steam-and-artwork.md)
+- Stores · [Adding a connector](docs/contributing/adding-a-store.md)
+- Identity and duplicates · [Identity contract](.agents/architecture/game-identity-and-duplicates.md) and [fixtures](.agents/testing/duplicate-fixtures.md)
+- Desktop · [UI standards](.agents/standards/ui.md)
 - Code, security and testing · [Engineering standards](.agents/standards/engineering.md)
 
-## Commands once the workspace exists
-
-Provisional Windows checks for the planned workspace:
+Use the pinned Windows x64 MSVC [development setup](CONTRIBUTING.md#development-setup).
 
 ```powershell
+cargo fetch --locked --target x86_64-pc-windows-msvc
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
-cargo build --release --locked -p sync2steam-app
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+cargo test --workspace --locked --offline
+cargo test -p sync2steam-app --no-default-features --locked --offline
+cargo build --release --locked --offline -p sync2steam-app
+./scripts/package-windows.ps1
 ```
 
-## Completion and uncertainty
+Verify the normal entry point and record acceptance evidence in the verification notes. For documentation, check links and consistency.
 
-A task is done when its scoped behavior works through the intended entry point, applicable checks pass and its roadmap acceptance evidence is recorded. For documentation changes, check links and consistency. Claim client compatibility only after the relevant disposable-client trial passes.
+Keep ownership, installation, native Steam apps and managed shortcuts distinct. Only the Steam adapter writes managed files. Bind writes to the authorized plan and profile. Require backups, verification and conflict-aware recovery. With Steam open, allow only explicitly authorized portrait, landscape, hero or logo publication for verified shortcuts in the active profile. Opt-in scheduled checks may refresh an existing owned portrait under fresh evidence and revocable profile-specific consent. Icons, shortcut data, collections, restore and recovery require Steam to be closed. Test with fabricated records and synthetic roots. Use a separately authorized disposable client for compatibility claims.
 
-When sources disagree or an API or file format is unclear, pause the affected operation and continue independent work. Add a short spike note to the relevant research page with the conflicting evidence, revisions, smallest safe experiment and outcome or blocker. Never guess a Steam write format or a store authorization flow. Ask the maintainer when a decision changes product scope, requires real account access or risks user data.
-
-## Guardrails
-
-- Keep ownership, installation state, native Steam apps and managed shortcuts distinct. Only the Steam adapter writes approved changes to managed entries. Require preview, profile validation, backups, verification and conflict-aware recovery.
-- Test with synthetic Steam roots and mock accounts. Keep secrets out of logs and fixtures. Verify changing APIs against pinned sources and distinguish tested behavior from proposals.
-- Keep the core headless-capable. Use a native UI. Steam login, client patches, persistent services, default telemetry and hidden autostart are out of scope.
+When sources conflict, pause the affected operation and record the competing evidence, versions and smallest safe experiment on its research page. Continue independent work. Ask the maintainer about scope changes, real account access or actions that could affect user data. Keep the core headless-capable and the UI native. Avoid secrets in logs, Steam login or patches, resident services, telemetry and hidden autostart.

@@ -1,8 +1,5 @@
 # Sync2Steam
 
-![Phase 0: Research & Planning](https://img.shields.io/badge/Phase_0-Research_%26_Planning-8B5CF6?style=flat&logo=blueprint&logoColor=white&labelColor=20232A)
-
-
 Sync2Steam is an early-stage, open-source project to bring games from other PC stores into Steam - including installed & **uninstalled** titles. The idea is simple: use Steam as your library, without keeping another library manager running.
 
 ## Why I'm building it
@@ -13,10 +10,10 @@ I wanted something I could open, sync, and close. My games would be waiting in S
 
 ## What I'm aiming for
 
-- **Your whole library, not just installs.** Discover owned games from Epic Games, GOG, Xbox and other game stores, where account integrations allow it.
+- **Your whole library, not just installs.** Discover owned games from Epic Games, GOG, Xbox and other game stores, where local manifests (or possible further account integrations) allow it.
 - **Games that look at home in Steam.** Covers, wide artwork, heroes, logos, and icons from [SteamGridDB](https://www.steamgriddb.com/).
 - **One game, multiple stores.** Detect duplicate ownership, keep distinct editions separate, and let you choose which store takes priority.
-- **Installed or not?** Organize entries using Steam collections; launch installed games or open their original store to install them when possible.
+- **Installed or not?** Use optional visual cues, such as grayscale covers or planned badge system.
 - **Sync on your terms.** Preview changes, preserve your existing shortcuts and customizations, and close the app when you're done.
 
 The plan is a lightweight Windows app built with Rust and GPUI. Some external stores may require account connections to retrieve uninstalled purchases.
@@ -31,9 +28,35 @@ You absolutely should if it already works for you:
 
 And of course, a lot of the visual side of this idea wouldn't be possible without the people contributing artwork to **[SteamGridDB](https://www.steamgriddb.com/)**.
 
-## Status
+## Epic Games on Windows
 
-**Planning and research.** Sync2Steam isn't ready to use yet. Store support - especially complete Xbox library discovery - and install redirects still need to be researched and tested. The goals above are not claims of working features.
+Sync2Steam discovers local Epic installs and entries from the launcher's catalog cache. Catalog games with no matching local manifest appear as **Not installed** after a successful scan. You can add them the same way as installed games. The catalog gives us installation candidates and leaves account ownership unverified. The Steam shortcut requests that game's installation options from Epic Games Launcher. Once Sync2Steam sees the completed installation, the same shortcut launches the game. If Epic leaves you in its library, select the game there to install it. Sync2Steam needs no Epic or Steam sign-in of its own.
+
+1. Unpack Sync2Steam into a permanent folder and open `sync2steam.exe`. Use **Settings** to change the Epic manifest folder or Steam installation if needed.
+2. In **Library**, a checked box means the game is included in Steam. Check a new game to add it or uncheck an added game to remove its Steam shortcut. The download icon shows which games are installed locally.
+3. Check the counts in the footer and click **Apply**. With online automatic artwork enabled, Sync2Steam attempts every new game's artwork before adding it. If Steam is open, confirm the restart or change **Ask before restarting Steam** in **Settings → Steam**.
+
+**Settings → Steam → Collections** lets you enable and rename **Epic ·** and **S2S ·**. Names and membership update the next time you add or remove games. The destination needs a verified Steam collection namespace. Existing installation-status collections stay in Steam.
+
+**Settings → Artwork** offers to apply new preferences to games already added to Steam. In Details, open an artwork tile to browse alternatives for that slot or import a file. Use **Artwork match** below the tiles to correct the SteamGridDB game and find new automatic choices. Manual picks stay selected. **Use in Steam** publishes a portrait, landscape cover, hero or logo without restarting Steam. If Steam is running, open the selected profile. Steam controls when a view repaints. Saved icon changes take effect during your next add/remove Apply.
+
+Enable grayscale covers and opt into **Settings → Background updates** to update managed Steam portraits after you install or uninstall in Epic or GOG. Windows runs a short local check at the selected cadence while Sync2Steam is closed. Turn on **Check while locked** to allow checks while you are signed in and the PC is awake but locked. If Steam is open, a check can publish to its active profile. Use **Check now** or run `sync2steam.exe --background-check` in a terminal to see the result.
+
+**Settings → Advanced** shows backups for the selected Steam profile. You can recover an interrupted write or review a restore or collection undo where available.
+
+The shortcut writer and recovery have synthetic-profile tests. Validation in a disposable Steam client is pending, including launch behavior and how Steam displays artwork. [Build and CLI instructions](CONTRIBUTING.md)
+
+## GOG on Windows
+
+GOG games appear alongside Epic in the Library. Select them and click **Apply** to add Steam shortcuts. The scan combines local install records with ownership cached by Galaxy. From Steam, an uninstalled game opens its Galaxy page. Once installed, the same shortcut starts it through Galaxy or runs its standalone install directly.
+
+When you open or refresh the Library with a Steam profile selected, Sync2Steam links a full title that appears once in Epic and once in GOG. Matching ignores differences like trademark marks, capitalization, and Roman numerals versus digits. **Details → Stores** shows each copy's installation status and lets you link, unlink, or choose a preferred copy. **Settings → Stores → Preferred copies** sets the profile-wide order. GOG goes first by default, with installed copies preferred. If both copies already have Steam shortcuts, remove one and refresh to link them.
+
+Customize store badge colors under **Settings → Appearance**. With **Manage Steam collections** enabled, the next add/remove Apply puts all managed shortcuts in **S2S ·** and puts each shortcut in its store collections. A linked Epic/GOG shortcut appears in both **Epic ·** and **GOG ·**.
+
+**Settings → Stores → GOG Galaxy** has an optional **Close Galaxy after the game exits** setting. It applies to cold Galaxy launches from Steam on Galaxy 2.1.13.83. Galaxy stays open when it was already running or Sync2Steam cannot confirm cloud sync and an idle queue.
+
+Use `sync2steam library gog` to inspect the detected games from the CLI. For fixtures, `SYNC2STEAM_GOG_GALAXY_DIR` reads a specific data directory and its configured install folders. This override disables live Galaxy handoffs. No separate GOG sign-in is required.
 
 ## Disclaimer
 
