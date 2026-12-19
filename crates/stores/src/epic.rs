@@ -448,20 +448,18 @@ impl Manifest {
 }
 
 fn supported_local_path(path: &Path) -> bool {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|part| matches!(part, Component::ParentDir))
-    {
-        return false;
-    }
     #[cfg(windows)]
     {
         use std::path::Prefix;
-        matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        if !matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        {
+            return false;
+        }
     }
-    #[cfg(not(windows))]
-    true
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
 }
 
 fn reparse(metadata: &Metadata) -> bool {

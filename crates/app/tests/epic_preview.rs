@@ -1,9 +1,10 @@
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
 };
+#[cfg(windows)]
+use std::{io::Write, process::Stdio};
 
 use base64::Engine;
 
@@ -194,42 +195,52 @@ fn previews_custom_collection_names_without_creating_steam_files() {
             .contains("Confirmation requires an interactive terminal")
     );
     assert_eq!(fs::read(&namespace).unwrap(), original);
-    assert_eq!(fs::read_dir(directory).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
     assert!(!fixture.shortcuts().exists());
     assert!(!fixture.state().join("steam").exists());
 
+    let confirmed = fixture.run(&[
+        "apply-collections",
+        "42",
+        "Ready",
+        "Available",
+        "From Epic",
+        "--yes",
+    ]);
+    let stdout = String::from_utf8_lossy(&confirmed.stdout);
+    assert!(stdout.contains("Create Ready"), "{confirmed:?}");
+    assert!(!stdout.contains("Type YES"), "{confirmed:?}");
     #[cfg(windows)]
-    {
-        let confirmed = fixture.run(&[
-            "apply-collections",
-            "42",
-            "Ready",
-            "Available",
-            "From Epic",
-            "--yes",
-        ]);
-        let stdout = String::from_utf8_lossy(&confirmed.stdout);
-        assert!(stdout.contains("Create Ready"), "{confirmed:?}");
-        assert!(!stdout.contains("Type YES"), "{confirmed:?}");
-        if confirmed.status.success() {
-            assert!(
-                stdout.contains("Verified 4 changed file(s)."),
-                "{confirmed:?}"
-            );
-            assert!(
-                fs::read_to_string(&namespace)
-                    .unwrap()
-                    .contains("From Epic")
-            );
-        } else {
-            assert!(
-                String::from_utf8_lossy(&confirmed.stderr).contains("Exit Steam normally"),
-                "{confirmed:?}"
-            );
-            assert_eq!(fs::read(&namespace).unwrap(), original);
-        }
-        assert!(!fixture.shortcuts().exists());
+    if confirmed.status.success() {
+        assert!(
+            stdout.contains("Verified 4 changed file(s)."),
+            "{confirmed:?}"
+        );
+        assert!(
+            fs::read_to_string(&namespace)
+                .unwrap()
+                .contains("From Epic")
+        );
+    } else {
+        assert!(
+            String::from_utf8_lossy(&confirmed.stderr).contains("Exit Steam normally"),
+            "{confirmed:?}"
+        );
+        assert_eq!(fs::read(&namespace).unwrap(), original);
     }
+    #[cfg(unix)]
+    {
+        assert!(!confirmed.status.success(), "{confirmed:?}");
+        assert!(
+            String::from_utf8_lossy(&confirmed.stderr)
+                .contains("managed Steam writes require Windows"),
+            "{confirmed:?}"
+        );
+        assert_eq!(fs::read(namespace).unwrap(), original);
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 2);
+        assert!(!fixture.state().join("steam").exists());
+    }
+    assert!(!fixture.shortcuts().exists());
 }
 
 #[test]
@@ -251,9 +262,12 @@ fn cached_game_uses_the_same_preview_flow_and_keeps_its_token_after_installation
         assert!(!output.contains(excluded), "{output}");
     }
 
-    let preview = fixture.successful(&["preview", "42", INSTALLED, CANDIDATE]);
-    for expected in ["Gün Doğumu", "Cached Adventure", "NotInstalled"] {
-        assert!(preview.contains(expected), "{preview}");
+    #[cfg(windows)]
+    {
+        let preview = fixture.successful(&["preview", "42", INSTALLED, CANDIDATE]);
+        for expected in ["Gün Doğumu", "Cached Adventure", "NotInstalled"] {
+            assert!(preview.contains(expected), "{preview}");
+        }
     }
     let manual = fixture.successful(&["manual-shortcut", CANDIDATE]);
     assert!(
@@ -347,6 +361,7 @@ fn independently_reports_profiles_corrupt_metadata_and_unavailable_scans() {
     );
 }
 
+#[cfg(windows)]
 #[test]
 fn requires_an_explicit_valid_profile_and_preserves_foreign_and_malformed_shortcuts() {
     let fixture = Fixture::create();
@@ -417,8 +432,11 @@ fn updates_offline_artwork_choice_and_rejects_invalid_bytes() {
     assert!(import.status.success(), "{import:?}");
     let selected = fixture.successful(&["artwork", INSTALLED]);
     assert!(selected.contains("portrait"), "{selected}");
-    let preview = fixture.successful(&["preview", "42", INSTALLED]);
-    assert!(preview.contains("1 artwork change(s)"), "{preview}");
+    #[cfg(windows)]
+    {
+        let preview = fixture.successful(&["preview", "42", INSTALLED]);
+        assert!(preview.contains("1 artwork change(s)"), "{preview}");
+    }
     fs::write(&png, b"not a PNG").unwrap();
     let rejected = fixture
         .command()
@@ -433,6 +451,7 @@ fn updates_offline_artwork_choice_and_rejects_invalid_bytes() {
     assert!(!fixture.shortcuts().exists());
 }
 
+#[cfg(windows)]
 #[test]
 fn previews_all_five_artwork_targets_without_writing_steam_files() {
     let fixture = Fixture::create();
@@ -589,6 +608,7 @@ fn dispatch_rejects_traversal_unknown_tokens_and_modified_records() {
     assert!(!log.contains(fixture.root.path().file_name().unwrap().to_str().unwrap()));
 }
 
+#[cfg(windows)]
 #[test]
 fn piped_input_cannot_publish_a_steam_preview() {
     let fixture = Fixture::create();
@@ -612,6 +632,29 @@ fn piped_input_cannot_publish_a_steam_preview() {
         "{result:?}"
     );
     assert!(!fixture.shortcuts().exists());
+    assert!(!fixture.state().join("launch").exists());
+    assert!(!fixture.state().join("steam").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_shortcuts_require_windows_before_any_files_are_written() {
+    let fixture = Fixture::create();
+    for command in ["preview", "apply"] {
+        let result = fixture.run(&[command, "42", INSTALLED]);
+        assert!(!result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains("managed Steam writes require Windows"),
+            "{result:?}"
+        );
+    }
+    assert_eq!(
+        fs::read_dir(fixture.steam.join("userdata/42/config"))
+            .unwrap()
+            .count(),
+        0
+    );
     assert!(!fixture.state().join("launch").exists());
     assert!(!fixture.state().join("steam").exists());
 }

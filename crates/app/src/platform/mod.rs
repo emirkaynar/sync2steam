@@ -46,6 +46,10 @@ pub(crate) use imp::{open_epic, steam_root};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum EpicSource {
     Legacy(PathBuf),
+    #[cfg_attr(
+        not(windows),
+        allow(dead_code, reason = "only Windows auto-detects the Preview launcher")
+    )]
     Preview(PathBuf),
     Unavailable,
 }

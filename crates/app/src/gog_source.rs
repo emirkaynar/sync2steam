@@ -96,7 +96,17 @@ fn default_root() -> Option<PathBuf> {
 
 pub(crate) enum Action {
     Play(LocalLaunch),
-    GalaxyPlay(GogId, LocalLaunch),
+    GalaxyPlay(
+        GogId,
+        #[cfg_attr(
+            not(windows),
+            allow(
+                dead_code,
+                reason = "only the Windows Galaxy handoff uses the verified launch"
+            )
+        )]
+        LocalLaunch,
+    ),
     Install(GogId),
 }
 
