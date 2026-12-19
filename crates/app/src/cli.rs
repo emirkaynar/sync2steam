@@ -15,6 +15,7 @@ use crate::{
 };
 
 const USAGE: &str = "Usage: sync2steam [command]
+  --version | -V
   configure <epic-manifest-directory> <steam-root>
   library [epic|gog]
   profiles
@@ -87,9 +88,8 @@ pub fn run(arguments: &[OsString]) -> ExitCode {
         "library" => {
             args.is_empty() || matches!(args, [store] if store == "epic" || store == "gog")
         }
-        "help" | "--help" | "-h" | "profiles" | "artwork-key-status" | "artwork-key-clear" => {
-            args.is_empty()
-        }
+        "help" | "--help" | "-h" | "--version" | "-V" | "profiles" | "artwork-key-status"
+        | "artwork-key-clear" => args.is_empty(),
         "managed" | "preview-changes" | "apply-changes" | "preview-status" | "apply-status"
         | "recover" | "backup" | "restore" | "manual-shortcut" | "launch-action" | "artwork"
         | "artwork-online" | "artwork-search" => args.len() == 1,
@@ -105,6 +105,10 @@ pub fn run(arguments: &[OsString]) -> ExitCode {
     }
     if matches!(command, "help" | "--help" | "-h") {
         println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if matches!(command, "--version" | "-V") {
+        println!("Sync2Steam {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
     match execute(command, args, confirmed) {
