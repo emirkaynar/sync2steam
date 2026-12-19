@@ -6,7 +6,7 @@ Sync2Steam is a native Windows app with a headless entry point. For an integrati
 
 ## Development setup
 
-Target Windows 11 x64 with rustup, the pinned MSVC Rust toolchain in `rust-toolchain.toml`, Visual Studio Build Tools with Desktop development with C++ and a Windows SDK, and CMake on `PATH`. Fetch locked dependencies first. The remaining checks run offline.
+Target Windows 11 x64 with rustup, the pinned Rust 1.100.0 toolchain for `x86_64-pc-windows-msvc`, Visual Studio Build Tools with Desktop development with C++ and a Windows SDK, and CMake on `PATH`. The workspace has no declared minimum supported Rust version (MSRV). Fetch locked dependencies first. The remaining checks run offline. [Toolchain pin](rust-toolchain.toml)
 
 ```powershell
 cargo fetch --locked --target x86_64-pc-windows-msvc

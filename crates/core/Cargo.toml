@@ -1,0 +1,5 @@
+[package]
+name = "sync2steam-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true

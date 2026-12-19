@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sync2Steam development preview</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { height: 100%; margin: 0; overflow: hidden; color-scheme: light dark; }
+  p { margin: 1rem; font: 1rem system-ui; }
+  #status { position: fixed; z-index: 1; }
+</style>
+<body>
+<p id="status" role="status">Loading Sync2Steam preview…</p>
+<script type="module">
+  const status = document.querySelector("#status");
+  const update = setTimeout(() => {
+    status.textContent = "Still waiting for the Sync2Steam preview. If this persists, check browser graphics support and the developer console.";
+  }, 15000);
+  const observer = new MutationObserver(() => {
+    // GPUI sizes its canvas during the first draw, or appends its own
+    // graphics error paragraph when both backends fail.
+    const canvas = document.querySelector("canvas");
+    if (document.querySelector("body > p:not(#status)") ||
+        (canvas && canvas.width > 1 && canvas.height > 1)) {
+      finish();
+      status.remove();
+    }
+  });
+  function finish() {
+    clearTimeout(update);
+    observer.disconnect();
+    window.removeEventListener("error", onError);
+    window.removeEventListener("unhandledrejection", onRejection);
+  }
+  function showError(error) {
+    finish();
+    status.textContent = `Could not load Sync2Steam preview. ${error?.message ?? error}`;
+  }
+  function onError(event) {
+    showError(event.error ?? event.message);
+  }
+  function onRejection(event) {
+    showError(event.reason);
+  }
+  window.addEventListener("error", onError);
+  window.addEventListener("unhandledrejection", onRejection);
+  try {
+    const { default: init, start } = await import("./sync2steam.js");
+    const font = await fetch("./IBMPlexSans-Regular.ttf");
+    if (!font.ok) throw new Error(`Preview font request failed (${font.status})`);
+    await init();
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["width", "height"] });
+    const stores = Number(new URLSearchParams(location.search).get("stores")) || 1;
+    start(new Uint8Array(await font.arrayBuffer()), Math.min(12, Math.max(1, stores)));
+  } catch (error) {
+    showError(error);
+    console.error(error);
+  }
+</script>
+</body>

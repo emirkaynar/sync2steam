@@ -1,0 +1,8 @@
+[workspace]
+members = ["crates/app", "crates/core", "crates/steam", "crates/stores"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"

@@ -34,6 +34,43 @@ The current-user state root is `%LOCALAPPDATA%\Sync2Steam`. Files beneath it are
 
 Existing profile bindings preserve shortcut identity and the original dispatcher. Keep the executable at its published path. Conflicting after-images stop recovery or latest-backup restore and retain their journal or backup for review. A manual shortcut is available when automatic writing cannot be used. Library Apply can maintain the configured store and aggregate collections during the closed-client shortcut transaction. The adapter checks ownership and preserves manual members. Scheduled portrait updates have a separate write scope.
 
+## Direct dependencies
+
+Baseline versions come from `git show 4bd7d82:Cargo.lock`. The table covers direct crates.io dependencies across workspace packages, including development, optional and target-specific entries. The last two columns give the minimum supported Rust version (MSRV) and license declared by the resolved package. Latest stable is the highest non-yanked release without a prerelease suffix in the local crates.io index cache, consulted on 2026-12-17.
+
+| Registry package | Baseline | Latest stable | Resolved | Resolved MSRV | Resolved license |
+| --- | --- | --- | --- | --- | --- |
+| `base64` | [0.22.1](https://docs.rs/crate/base64/0.22.1/source/Cargo.toml) | [0.23.1](https://crates.io/crates/base64/0.23.1) | 0.23.1 | 1.71 | MIT OR Apache-2.0 |
+| `chrono` | [0.4.45](https://docs.rs/crate/chrono/0.4.45/source/Cargo.toml) | [0.4.46](https://crates.io/crates/chrono/0.4.46) | 0.4.46 | 1.62.0 | MIT OR Apache-2.0 |
+| `console_error_panic_hook` | [0.1.7](https://docs.rs/crate/console_error_panic_hook/0.1.7/source/Cargo.toml) | [0.1.7](https://crates.io/crates/console_error_panic_hook/0.1.7) | 0.1.7 | Undeclared | Apache-2.0/MIT |
+| `crc32fast` | [1.5.5](https://docs.rs/crate/crc32fast/1.5.5/source/Cargo.toml) | [1.5.6](https://crates.io/crates/crc32fast/1.5.6) | 1.5.6 | 1.63 | MIT OR Apache-2.0 |
+| `gpui-kit` | [0.10.0](https://docs.rs/crate/gpui-kit/0.10.0/source/Cargo.toml) | [1.0.0](https://crates.io/crates/gpui-kit/1.0.0) | 0.10.0 | Undeclared | Apache-2.0 |
+| `image` | [0.25.10](https://docs.rs/crate/image/0.25.10/source/Cargo.toml) | [0.25.10](https://crates.io/crates/image/0.25.10) | 0.25.10 | 1.88.0 | MIT OR Apache-2.0 |
+| `keyvalues-parser` | [0.2.4](https://docs.rs/crate/keyvalues-parser/0.2.4/source/Cargo.toml) | [0.2.4](https://crates.io/crates/keyvalues-parser/0.2.4) | 0.2.4 | 1.81.0 | MIT OR Apache-2.0 |
+| `raw-window-handle` | [0.6.2](https://docs.rs/crate/raw-window-handle/0.6.2/source/Cargo.toml) | [0.6.2](https://crates.io/crates/raw-window-handle/0.6.2) | 0.6.2 | 1.64 | MIT OR Apache-2.0 OR Zlib |
+| `rusqlite` | [0.39.0](https://docs.rs/crate/rusqlite/0.39.0/source/Cargo.toml) | [0.44.0](https://crates.io/crates/rusqlite/0.44.0) | 0.44.0 | 1.89 | MIT |
+| `serde` | [1.0.229](https://docs.rs/crate/serde/1.0.229/source/Cargo.toml) | [1.0.230](https://crates.io/crates/serde/1.0.230) | 1.0.230 | 1.71 | MIT OR Apache-2.0 |
+| `serde_json` | [1.0.154](https://docs.rs/crate/serde_json/1.0.154/source/Cargo.toml) | [1.0.157](https://crates.io/crates/serde_json/1.0.157) | 1.0.157 | 1.71 | MIT OR Apache-2.0 |
+| `sha2` (Steam) | [0.10.9](https://docs.rs/crate/sha2/0.10.9/source/Cargo.toml) | [0.11.3](https://crates.io/crates/sha2/0.11.3) | 0.10.9 | Undeclared | MIT OR Apache-2.0 |
+| `sha2` (app) | [0.11.1](https://docs.rs/crate/sha2/0.11.1/source/Cargo.toml) | [0.11.3](https://crates.io/crates/sha2/0.11.3) | 0.11.3 | 1.88 | MIT OR Apache-2.0 |
+| `tempfile` | [3.27.0](https://docs.rs/crate/tempfile/3.27.0/source/Cargo.toml) | [3.27.0](https://crates.io/crates/tempfile/3.27.0) | 3.27.0 | 1.63 | MIT OR Apache-2.0 |
+| `unicode-normalization` | [0.1.26](https://docs.rs/crate/unicode-normalization/0.1.26/source/Cargo.toml) | [0.1.26](https://crates.io/crates/unicode-normalization/0.1.26) | 0.1.26 | 1.36 | (MIT OR Apache-2.0) AND Unicode-3.0 |
+| `url` | [2.5.9](https://docs.rs/crate/url/2.5.9/source/Cargo.toml) | [2.5.9](https://crates.io/crates/url/2.5.9) | 2.5.9 | 1.63 | MIT OR Apache-2.0 |
+| `wasm-bindgen` | [0.2.130](https://docs.rs/crate/wasm-bindgen/0.2.130/source/Cargo.toml) | [0.2.130](https://crates.io/crates/wasm-bindgen/0.2.130) | 0.2.130 | 1.81 | MIT OR Apache-2.0 |
+| `windows` | [0.62.2](https://docs.rs/crate/windows/0.62.2/source/Cargo.toml) | [0.101.0](https://crates.io/crates/windows/0.101.0) | 0.62.2 | 1.82 | MIT OR Apache-2.0 |
+| `windows-sys` (app and stores) | [0.61.2](https://docs.rs/crate/windows-sys/0.61.2/source/Cargo.toml) | [0.101.0](https://crates.io/crates/windows-sys/0.101.0) | 0.101.0 | 1.85 | MIT OR Apache-2.0 |
+| `windows-sys` (Steam) | [0.61.2](https://docs.rs/crate/windows-sys/0.61.2/source/Cargo.toml) | [0.101.0](https://crates.io/crates/windows-sys/0.101.0) | 0.61.2 | 1.71 | MIT OR Apache-2.0 |
+
+The app pins `gpui-kit = "=0.10.0"`. Kit pins the aliases `gpui` → `gpui-pre`, `gpui_macros` → `gpui-pre-macros`, `gpui_platform` → `gpui-pre-platform` and `gpui_web` → `gpui-pre-web` to `=0.3.12`. The platform crate pins `gpui_windows` → `gpui-pre-windows` to `=0.3.12`. The lockfile resolves `gpui-base`, `gpui-component`, `gpui-component-macros` and `gpui-kit-assets` to `0.10.0`. The WASM assets crate aliases `gpui-pre-reqwest` 0.12.15 as `reqwest`. All registry packages come from crates.io. [Kit manifest](https://docs.rs/crate/gpui-kit/0.10.0/source/Cargo.toml) · [Platform manifest](https://docs.rs/crate/gpui-pre-platform/0.3.12/source/Cargo.toml)
+
+The Windows x64 MSVC development toolchain is pinned to Rust 1.100.0. The workspace has no declared MSRV. [Development setup](../../CONTRIBUTING.md#development-setup)
+
+The resolved column records the Windows release built at `ce83bdb`. The three local path dependencies (core, stores and Steam) share version 0.1.0 and MIT licensing. The WASM entries describe the lockfile only. The Windows release uses bundled SQLite 3.55.0 with hooks. Direct base64 users enable the standard engine without the new default SIMD feature.
+
+Version-only compiler probes found four migration boundaries. Kit 1.0 returns a task when opening a window, Windows 0.101 changes BSTR formatting, the raw Windows bindings change the Steam file disposition flag to a byte, and SHA-2 0.11 drops lower-hex formatting on the digest array used by Steam. Keep those call sites on the versions above until each migration can be tested. [Kit changes](https://github.com/longbridge/gpui-kit/releases/tag/v1.0.0) · [Windows changes](https://github.com/microsoft/windows-rs/releases/tag/101) · [SHA-2 changelog](https://docs.rs/crate/sha2/0.11.3/source/CHANGELOG.md)
+
+The Windows Cargo Deny run with the December 16 RustSec database found no remaining vulnerability or yanked-package reports after the JSON and SQLite upgrades. The [Chrono maintenance advisory](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) still applies. Sources passed. The default license check rejected 429 packages because this repository has no license allowlist. Review the inventory, including MPL-2.0 for `option-ext`, before distribution.
+
 ## Extend and verify
 
 Use the [connector guide](../../docs/contributing/adding-a-store.md) for the next built-in store. Define capability contracts as additional providers need them. Keep matching and cross-store source choice above the store adapters, and leave store-specific parsing and handoff policy inside the relevant connector. The [identity contract](game-identity-and-duplicates.md) covers proposed cross-store behavior.

@@ -1,0 +1,20 @@
+pub(crate) mod copies;
+#[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
+pub(crate) mod copies_ui;
+#[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
+mod grid;
+#[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
+mod list;
+#[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
+pub(crate) mod model;
+mod scan;
+#[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
+pub(crate) mod session;
+#[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
+pub(crate) mod store_badges;
+#[cfg(feature = "desktop")]
+pub(crate) mod stores;
+#[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
+pub(crate) mod toolbar;
+#[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
+pub(crate) mod view;
