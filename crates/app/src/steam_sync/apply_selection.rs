@@ -420,9 +420,34 @@ impl Workspace {
         let mut before = selection.before.clone();
         let mut committed_removals = BTreeSet::new();
         let inventory = selection.inventory(self);
-        for batch in &selection.batches {
+        for (index, batch) in selection.batches.iter().enumerate() {
+            let count = |prefix: &str| {
+                batch
+                    .draft
+                    .additions
+                    .iter()
+                    .chain(&batch.draft.removals)
+                    .filter(|id| id.starts_with(prefix))
+                    .count()
+            };
+            self.log(crate::diagnostics::Event::ShortcutBatch {
+                index: index + 1,
+                total: selection.batches.len(),
+                additions: batch.draft.additions.len(),
+                removals: batch.draft.removals.len(),
+                gog: count("gog:"),
+                epic: count("epic:"),
+            });
             let applied = self
-                .rebuild_shortcut_batch(selection, batch, &before, &committed_removals, &inventory)
+                .log_operation("Revalidate Steam batch", || {
+                    self.rebuild_shortcut_batch(
+                        selection,
+                        batch,
+                        &before,
+                        &committed_removals,
+                        &inventory,
+                    )
+                })
                 .and_then(|mut preview| {
                     preview.plan.group_backup(&update);
                     let after = preview.plan.shortcut_batch_state(true);
@@ -535,9 +560,9 @@ impl Workspace {
         let scanned = observe_epic_source(inventory.source.clone(), &epic_ids);
         let portrait_observed =
             (settings.grayscale_uninstalled_steam && !expected.additions.is_empty()).then(|| {
-                let mut sources = PortraitSources::for_settings(settings);
-                sources.epic = inventory.source.clone();
-                sources.observe(
+                // A GOG-only batch skips the Epic catalog scan, but linked copies
+                // still need the same installation sources used at commit time.
+                PortraitSources::for_settings(settings).observe(
                     &expected.additions,
                     &managed,
                     &copies,
@@ -726,14 +751,25 @@ impl Workspace {
         ) -> io::Result<ApplyOutcome>,
     ) -> Result<ApplyOutcome, String> {
         self.with_background_policy_lock(|| {
-            self.validate_shortcut_inputs(preview.profile, review)?;
+            self.log_operation("Check shortcut inputs", || {
+                self.validate_shortcut_inputs(preview.profile, review)
+            })?;
             let planner = self.planner(&review.settings, preview.profile)?;
-            for change in preview
+            if preview
                 .changes
                 .iter()
-                .filter(|change| change.kind == ChangeKind::Add)
+                .any(|change| change.kind == ChangeKind::Add)
             {
-                self.register_launch(&change.source_id, &change.token)?;
+                self.log_operation("Register shortcut launches", || {
+                    for change in preview
+                        .changes
+                        .iter()
+                        .filter(|change| change.kind == ChangeKind::Add)
+                    {
+                        self.register_launch(&change.source_id, &change.token)?;
+                    }
+                    Ok(())
+                })?;
             }
             let outcome = apply(&planner, &|| {
                 self.validate_copy_additions(
@@ -749,6 +785,7 @@ impl Workspace {
                 self.validate_shortcut_inputs(preview.profile, review)
                     .map_err(io::Error::other)
             })
+            .inspect_err(|error| self.log_io_failure("Write Steam transaction", error))
             .map_err(|error| format!("Could not save Steam changes: {error}"))?;
             if !review.completed_icons.is_empty() {
                 let mut pending = review.pending_icons.clone();
@@ -793,7 +830,9 @@ impl Workspace {
                 Instant::now() + Duration::from_secs(25),
             );
             if !observed.confirms(&fresh) {
-                return Err("Installation status changed. Try Apply again.".into());
+                return Err(
+                    "Cover installation evidence changed. Refresh and try Apply again.".into(),
+                );
             }
         }
         if !review.gog_inputs.is_empty() {
@@ -969,6 +1008,62 @@ mod tests {
                 .join("userdata/42/config/shortcuts.vdf")
                 .exists()
         );
+        crate::gog_source::FIXTURE.set(Some(game.clone()));
+        let settings = Settings {
+            grayscale_uninstalled_steam: true,
+            ..settings
+        };
+        workspace.save_settings(&settings).unwrap();
+        let remove = LibraryDraft {
+            removals: [game.id.to_string()].into(),
+            ..Default::default()
+        };
+        for intent in [&draft, &remove] {
+            let selection = workspace
+                .preview_shortcut_selection(&settings, 42, intent, CollectionSkip::default())
+                .unwrap();
+            workspace.preflight_shortcut_selection(&selection).unwrap();
+            if !intent.additions.is_empty() {
+                let mut changed = game.clone();
+                changed.title = "Changed after review".into();
+                crate::gog_source::FIXTURE.set(Some(changed));
+                let rejected = workspace.apply_shortcut_selection_with(&selection, |_| {
+                    panic!("stale review reached the writer")
+                });
+                assert!(rejected.error.is_some());
+                assert!(rejected.completed.is_empty());
+                crate::gog_source::FIXTURE.set(Some(game.clone()));
+            }
+            let result = workspace.apply_shortcut_selection_with(&selection, |preview| {
+                workspace
+                    .apply_shortcut_batch_with(
+                        preview,
+                        preview.shortcut_selection.as_ref().unwrap(),
+                        |planner, check| {
+                            planner.apply_fixture_with_check(
+                                &preview.plan,
+                                &BTreeMap::new(),
+                                &|| Ok(()),
+                                check,
+                            )
+                        },
+                    )
+                    .map(|_| ())
+            });
+            assert_eq!(result.error, None);
+            assert_eq!(result.additions, intent.additions.len());
+            assert_eq!(result.removals, intent.removals.len());
+            assert_eq!(
+                workspace.managed(&settings, 42).unwrap().len(),
+                intent.additions.len()
+            );
+        }
+        crate::gog_source::FIXTURE.set(None);
+        let history = fs::read_to_string(workspace.root.join("logs/sync2steam.log")).unwrap();
+        assert!(history.contains("Revalidate Steam batch | Failed | Reviewed batch changed"));
+        assert!(history.contains("add=1 remove=0 GOG=1 Epic=0"));
+        assert!(history.contains("add=0 remove=1 GOG=1 Epic=0"));
+        assert!(!history.contains(game.id.as_str()));
     }
 
     #[test]

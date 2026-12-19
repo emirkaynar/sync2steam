@@ -167,6 +167,8 @@ impl Desktop {
             "Preparing changes…",
             "Couldn’t apply changes",
             move || {
+                let started = std::time::Instant::now();
+                let result = (|| -> Result<_, String> {
                 if workspace.pending_recovery(&settings, account)? {
                     return Ok((
                         Err(ShortcutSelectionError::Other(
@@ -229,6 +231,19 @@ impl Desktop {
                 let target = plan.as_ref().is_err_and(|error| !matches!(error, ShortcutSelectionError::Collection { .. }))
                     .then(|| TargetState::load(&workspace, &settings, account));
                 Ok((plan, target))
+                })();
+                let failure = match &result {
+                    Err(error) => Some(crate::diagnostics::failure_reason(error)),
+                    Ok((Err(ShortcutSelectionError::Collection { .. }), _)) => Some("Collection needs review"),
+                    Ok((Err(error), _)) => Some(crate::diagnostics::failure_reason(&error.to_string())),
+                    Ok((Ok(_), _)) => None,
+                };
+                workspace.log(crate::diagnostics::Event::Outcome {
+                    operation: "Prepare Steam changes",
+                    elapsed_ms: started.elapsed().as_millis(),
+                    failure,
+                });
+                result
             },
             move |this, result, window, cx| {
                 this.shortcut_artwork_progress = None;
@@ -373,7 +388,7 @@ impl Desktop {
             "Couldn’t apply changes",
             move || {
                 let mut saved = None;
-                let closed = (|| -> Result<Option<Installation>, String> {
+                let closed = workspace.log_operation("Prepare and close Steam", || {
                     workspace.preflight_shortcut_selection(&plan)?;
                     let client = workspace.steam_lifecycle(plan.steam_root())?;
                     let verify_session = || session.verify().map_err(|_| steam_session_changed());
@@ -387,7 +402,7 @@ impl Desktop {
                         "Steam did not close. Close any running game, exit Steam, and try again.".to_owned()
                     })?;
                     Ok(closed.then_some(client))
-                })();
+                });
                 let target = closed.is_err().then(|| {
                     TargetState::load(&workspace, saved.as_ref().unwrap_or(&settings), plan.profile)
                 });
@@ -426,16 +441,22 @@ impl Desktop {
         };
         let settings = self.settings.clone();
         let account = plan.profile;
+        let restart_log = workspace.clone();
         self.library_job(
             "Applying changes…",
             "Couldn’t apply changes",
             move || {
-                let mut result = match steam_running() {
-                    Ok(false) => workspace.apply_shortcut_selection(&plan),
-                    state => ShortcutApplyResult {
-                        error: Some(state.err().unwrap_or_else(|| {
-                            "Steam opened before the changes could be saved. Apply again.".into()
-                        })),
+                let mut result = match workspace.log_operation("Verify Steam closed", || {
+                    if steam_running()? {
+                        return Err(
+                            "Steam opened before the changes could be saved. Apply again.".into(),
+                        );
+                    }
+                    Ok(())
+                }) {
+                    Ok(()) => workspace.apply_shortcut_selection(&plan),
+                    Err(error) => ShortcutApplyResult {
+                        error: Some(error),
                         ..ShortcutApplyResult::default()
                     },
                 };
@@ -457,10 +478,17 @@ impl Desktop {
                         "Reopening Steam…",
                         "Couldn’t reopen Steam",
                         move || {
-                            if steam_running()? {
-                                return Ok(());
-                            }
-                            client.reopen_client().map_err(|error| error.to_string())
+                            restart_log.log_operation("Reopen Steam", || {
+                                if steam_running()? {
+                                    return Ok(());
+                                }
+                                client
+                                    .reopen_client()
+                                    .inspect_err(|error| {
+                                        restart_log.log_io_failure("Start Steam process", error)
+                                    })
+                                    .map_err(|error| error.to_string())
+                            })
                         },
                         move |this, reopening, window, cx| {
                             this.steam_running = reopening.is_ok().then_some(true);
@@ -486,17 +514,13 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         self.shortcut_apply_active = false;
-        if let Some(error) = result.error {
-            self.error = Some(error);
-            if result.additions + result.removals > 0 {
-                self.footer.report(
-                    format!(
-                        "{} · Apply stopped",
-                        outcome_counts(result.additions, result.removals)
-                    ),
-                    true,
-                );
+        if let Some(mut error) = result.error {
+            let label = apply_failure_label(result.additions, result.removals, &error);
+            if !reopened {
+                error.push_str(" Steam also failed to reopen. Open Steam manually.");
             }
+            self.error = Some(error);
+            self.footer.report(label, true);
             return;
         }
 
@@ -692,6 +716,17 @@ fn restart_action(running: bool, ask: bool, notice_shown: bool) -> RestartAction
     }
 }
 
+fn apply_failure_label(additions: usize, removals: usize, error: &str) -> String {
+    let reason = crate::diagnostics::failure_reason(error);
+    if additions + removals > 0 {
+        format!("{} · Apply stopped", outcome_counts(additions, removals))
+    } else if reason == crate::diagnostics::UNKNOWN {
+        "Apply failed".into()
+    } else {
+        format!("Apply failed · {reason}")
+    }
+}
+
 fn outcome_counts(additions: usize, removals: usize) -> String {
     match (additions, removals) {
         (0, 0) => "Done".into(),
@@ -718,6 +753,19 @@ mod tests {
             token: format!("fixture-{app_id}"),
             status: InstallStatus::Unknown,
         }
+    }
+
+    #[test]
+    fn save_failure_is_never_reported_as_a_restart_failure() {
+        assert_eq!(
+            apply_failure_label(0, 0, "The selected GOG games changed. Try Apply again."),
+            "Apply failed · GOG product changed or missing"
+        );
+        assert_eq!(apply_failure_label(0, 0, "unknown"), "Apply failed");
+        assert_eq!(
+            apply_failure_label(0, 2, "unknown"),
+            "2 removed · Apply stopped"
+        );
     }
 
     #[test]

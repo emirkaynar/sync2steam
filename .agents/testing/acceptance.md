@@ -2,6 +2,8 @@
 
 ## Recorded checks
 
+- On 2026-12-19 a synthetic GOG-only addition with grayscale Steam covers enabled and a configured Epic source failed installation revalidation before the fix. The same fixture now adds and removes the shortcut with collections enabled. Changing the GOG product after review blocks the writer. Tests cover batch counts, error redaction and separate Apply versus restart feedback. Formatting, strict Clippy, 250 workspace tests (one manual fixture ignored), 106 headless tests, locked release build, packaging and extracted executable help passed. No live Steam restart or real profile writes were attempted. A standalone removal failure was not reproduced.
+
 - The December 19 overlay and caption pass used fabricated games in the native test window. At 1040 × 600 the full Unmanaged and Not installed chips and their focused outlines fit individually, with keyboard scrolling between chips. Both labels fit together at 1280 × 800. The Settings sidebar kept Background updates on one line. Tests exercised native 150% and simulated 100%, 125% and 200% client scaling. The wide 200% client was limited to 1280 × 705. See the [keyboard and material checks](floating-islands.md#overlay-and-caption-checks).
 
 - The shortcut terminology update uses Managed and Unmanaged across the Windows list, Details, filters and summary. The fabricated fixture confirmed the displayed labels, and Windows UI Automation exposed the filter choices. The summary text was verified visually. Formatting, strict Clippy, locked workspace and headless tests, release packaging and the extracted-package help check passed.
