@@ -18,9 +18,13 @@ cargo build --release --locked --offline -p sync2steam-app
 ./scripts/package-windows.ps1
 ```
 
-The package is `target/sync2steam-windows-x64.zip`. Extract it to a stable local folder before publishing shortcuts. Steam points to the executable at its original path. Launch the desktop in development with `cargo run --locked -p sync2steam-app`.
+Use PowerShell 7.3 or newer for packaging. The script validates the extracted executable, writes `target/sync2steam-<version>-windows-x64.zip` and records its SHA-256 hash in `target/SHA256SUMS`. Extract the ZIP to a stable local folder before publishing shortcuts. Steam points to the executable at its original path. Launch the desktop in development with `cargo run --locked -p sync2steam-app`.
 
 The managed-write fixtures use an NTFS volume. When the checkout is on another filesystem, set `SYNC2STEAM_TEST_ROOT` to a writable directory on NTFS before running tests. Windows CI uses the runner's local application data directory. [GitHub runner filesystem change](https://github.com/actions/runner-images/issues/15315)
+
+### Linux and releases
+
+CI also tests the headless workspace on Ubuntu 24.04 x64. The [release checklist](docs/contributing/release-plan.md) covers local Linux commands, version policy, package checks and tag publication. The [workspace manifest](Cargo.toml) supplies the application version. Update the [changelog](CHANGELOG.md) in the same change.
 
 ### GPUI browser preview
 

@@ -65,11 +65,11 @@ The app pins `gpui-kit = "=0.10.0"`. Kit pins the aliases `gpui` → `gpui-pre`,
 
 The Windows x64 MSVC development toolchain is pinned to Rust 1.100.0. The workspace has no declared MSRV. [Development setup](../../CONTRIBUTING.md#development-setup)
 
-The resolved column records the Windows release built at `ce83bdb`. The three local path dependencies (core, stores and Steam) share version 0.1.0 and MIT licensing. The WASM entries describe the lockfile only. The Windows release uses bundled SQLite 3.55.0 with hooks. Direct base64 users enable the standard engine without the new default SIMD feature.
+The resolved column records the Windows release built at `ce83bdb`. The three local path dependencies (core, stores and Steam) inherit the [workspace version and MIT license](../../Cargo.toml) alongside the app. The WASM entries describe the lockfile only. The Windows release uses bundled SQLite 3.55.0 with hooks. Direct base64 users enable the standard engine without the new default SIMD feature.
 
 Version-only compiler probes found four migration boundaries. Kit 1.0 returns a task when opening a window, Windows 0.101 changes BSTR formatting, the raw Windows bindings change the Steam file disposition flag to a byte, and SHA-2 0.11 drops lower-hex formatting on the digest array used by Steam. Keep those call sites on the versions above until each migration can be tested. [Kit changes](https://github.com/longbridge/gpui-kit/releases/tag/v1.0.0) · [Windows changes](https://github.com/microsoft/windows-rs/releases/tag/101) · [SHA-2 changelog](https://docs.rs/crate/sha2/0.11.3/source/CHANGELOG.md)
 
-The Windows Cargo Deny run with the December 16 RustSec database found no remaining vulnerability or yanked-package reports after the JSON and SQLite upgrades. The [Chrono maintenance advisory](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) still applies. Sources passed. The default license check rejected 429 packages because this repository has no license allowlist. Review the inventory, including MPL-2.0 for `option-ext`, before distribution.
+The [Windows CI audit](../../.github/workflows/ci.yml) checks the locked, non-development graph with Cargo Deny 0.22.0. The [reviewed policy](../../deny.toml) allows MPL-2.0 specifically for `option-ext` 0.2.0 in the host-side `rust-embed` procedural macro chain. The [Chrono maintenance advisory](https://rustsec.org/advisories/RUSTSEC-2026-0543.html) applies to both the app and GPUI. It has a single advisory exception pending an upstream migration. Review it on GPUI upgrades. The [notice generator](../../scripts/write-third-party-notices.ps1) separates normal from build-only dependencies and includes the GPUI icon and Rust library notices.
 
 ## Extend and verify
 
