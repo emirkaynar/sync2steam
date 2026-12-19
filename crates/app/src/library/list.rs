@@ -1,122 +1,140 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::Icon;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, Context, Div, InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels,
-    Styled, StyledImage, div, img, px,
+    Context, Div, InteractiveElement, ObjectFit, ParentElement, Role, Stateful,
+    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px,
 };
-use sync2steam_core::{InstallationState, Product};
 use sync2steam_steam::ArtworkSlot;
 
-use crate::desktop::shell::{Desktop, Palette};
+use crate::desktop::{
+    design::{CONTROL, GAP, Tokens, keyboard, ring_style},
+    shell::{Desktop, Palette},
+};
 
-use super::view::installed_check;
+use super::{store_badges::STORE_BADGES_COLUMN, view::ResultItem};
 
-pub(super) const LIST_ROW_HEIGHT: f32 = 44.;
-const STORE_COLUMN: f32 = 80.;
-const INSTALL_COLUMN: f32 = 88.;
-const DETAILS_COLUMN: f32 = 18.;
-
-fn list_columns() -> Div {
-    div().flex().items_center().gap_3().px_3()
-}
+pub(super) const ROW_HEIGHT: f32 = 52.;
 
 impl Desktop {
     pub(super) fn library_row(
         &self,
-        product: &Product,
-        width: Pixels,
-        tab_stop: bool,
+        item: &ResultItem<'_>,
+        window: &Window,
         cx: &Context<Self>,
-    ) -> AnyElement {
+    ) -> Stateful<Div> {
+        let game = item.product;
         let colors = Palette::read(cx);
-        let id = product.id.clone();
-        let selected = self.library.checked(&id);
-        let inspected = self.library.focused.as_ref() == Some(&id);
-        list_columns()
-            .id(id.to_string())
-            .w(width)
-            .h(px(LIST_ROW_HEIGHT))
-            .border_b_1()
-            .border_color(colors.line)
-            .bg(if selected {
-                colors.active
-            } else if inspected {
-                colors.surface
+        let tokens = Tokens::read(cx);
+        let active = keyboard(cx)
+            && self.is_active_result(&game.id)
+            && self.library_results_focus.is_focused(window);
+        let inspected = self.library.focused.as_ref() == Some(&game.id);
+        let marked = self.library.selected.contains_key(&game.id);
+        let steam = self.result_steam_status(&game.id);
+
+        let icon = div()
+            .size(px(32.))
+            .flex_shrink_0()
+            .rounded(px(crate::desktop::design::ICON_RADIUS))
+            .overflow_hidden()
+            .bg(colors.raised)
+            .flex()
+            .items_center()
+            .justify_center()
+            .map(
+                |tile| match self.library_image(&game.id, ArtworkSlot::Icon) {
+                    Some(image) => tile.child(
+                        img(image)
+                            .size_full()
+                            .rounded(px(crate::desktop::design::ICON_RADIUS))
+                            .object_fit(ObjectFit::Contain),
+                    ),
+                    None => tile.child(
+                        Icon::new(IconName::Gamepad2)
+                            .size(px(16.))
+                            .text_color(colors.muted),
+                    ),
+                },
+            );
+
+        div()
+            .when(active, |row| ring_style(row, CONTROL, cx))
+            .id(format!("list:{}", game.id.as_str()))
+            .role(Role::ListItem)
+            .aria_label(game.title.clone())
+            .aria_position_in_set(item.index)
+            .aria_size_of_set(self.library.rows.len())
+            .aria_selected(inspected)
+            .flex()
+            .items_center()
+            .w_full()
+            .gap(px(8.))
+            .h(px(ROW_HEIGHT - 8.))
+            .px(px(8.))
+            .rounded(px(CONTROL))
+            .border_1()
+            .border_color(if inspected {
+                tokens.primary
             } else {
-                colors.background
+                tokens.border
             })
-            .hover(|style| style.bg(colors.accent.opacity(if selected { 0.15 } else { 0.06 })))
-            .on_key_down(cx.listener(move |this, event, window, cx| {
-                this.move_game_focus(&id, 1, event, window, cx)
-            }))
-            .child(self.game_checkbox(product, false, tab_stop, cx))
+            .bg(if inspected {
+                tokens.selected
+            } else {
+                tokens.island
+            })
+            .when(!inspected, |row| {
+                let hover_border = colors.muted;
+                row.hover(move |style| style.bg(tokens.hover).border_color(hover_border))
+            })
+            .child(self.result_checkbox(item, false, cx))
             .child(
-                self.inspect_button(product, tab_stop, cx)
-                    .flex_1()
+                self.result_target(item, window, cx)
                     .min_w_0()
+                    .flex_1()
                     .h_full()
+                    .flex()
                     .items_center()
-                    .justify_start()
-                    .gap_3()
-                    .rounded(px(4.))
-                    .focus_visible(|style| style.border_1().border_color(colors.ring))
+                    .gap(px(GAP))
+                    .rounded(px(CONTROL))
+                    .child(icon)
                     .child(
                         div()
-                            .flex_1()
                             .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .size(px(28.))
-                                    .flex_shrink_0()
-                                    .rounded_md()
-                                    .bg(colors.raised)
-                                    .children(
-                                        self.library_image(&product.id, ArtworkSlot::Icon).map(
-                                            |image| {
-                                                img(image)
-                                                    .size_full()
-                                                    .object_fit(ObjectFit::Contain)
-                                                    .rounded_md()
-                                            },
-                                        ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_medium()
-                                    .child(product.title.clone()),
-                            ),
-                    )
-                    .child(
-                        self.store_label(product, cx)
-                            .w(px(STORE_COLUMN))
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        div().w(px(INSTALL_COLUMN)).flex_shrink_0().children(
-                            (self.library.installation(product) == InstallationState::Installed)
-                                .then(installed_check),
-                        ),
+                            .flex_1()
+                            .truncate()
+                            .text_size(px(13.))
+                            .font_semibold()
+                            .child(game.title.clone()),
                     )
                     .child(
                         div()
-                            .w(px(DETAILS_COLUMN))
+                            .w(px(STORE_BADGES_COLUMN))
                             .flex_shrink_0()
-                            .flex()
-                            .justify_center()
-                            .child(
-                                Icon::new(IconName::ChevronRight)
-                                    .size(px(14.))
-                                    .text_color(colors.text.opacity(0.52)),
-                            ),
+                            .child(self.store_label(game, cx)),
+                    )
+                    .child(
+                        div()
+                            .w(px(108.))
+                            .flex_shrink_0()
+                            .truncate()
+                            .text_size(px(12.))
+                            .text_color(if marked { colors.text } else { colors.muted })
+                            .child(steam),
+                    )
+                    .child(
+                        div()
+                            .w(px(16.))
+                            .flex_shrink_0()
+                            .children(self.pending_result_icon(&game.id)),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(px(14.))
+                            .text_color(colors.muted),
                     ),
             )
-            .into_any_element()
     }
 }

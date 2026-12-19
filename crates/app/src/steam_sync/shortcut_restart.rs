@@ -3,16 +3,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui_kit::component::{
-    WindowExt,
-    button::{Button, ButtonVariants},
-    checkbox::Checkbox,
-    dialog::DialogEntrance,
+    WindowExt, button::ButtonVariants, checkbox::Checkbox, dialog::DialogEntrance,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{Context, ParentElement, Styled, Window, div, px};
 use sync2steam_core::StoreProductId;
 use sync2steam_steam::{ChangeKind, Installation, PlannedChange};
 
+use crate::desktop::{controls::button, design};
 use crate::{
     artwork::SLOTS,
     desktop::shell::{Desktop, Page, Palette, quiet},
@@ -545,7 +543,10 @@ impl Desktop {
             let Some(view) = view.upgrade() else {
                 return dialog;
             };
-            let (title, content) = view.update(cx, |this, cx| this.shortcut_prompt_content(cx));
+            let (title, content) = view.update(cx, |this, cx| {
+                let _design_frame = design::begin_frame(window, this.high_contrast, cx);
+                this.shortcut_prompt_content(cx)
+            });
             dialog
                 .title(title)
                 .width((window.viewport_size().width - px(48.)).min(px(468.)))
@@ -619,7 +620,7 @@ impl Desktop {
             .gap_2()
             .pt_2()
             .child(
-                Button::new("cancel-shortcut-apply")
+                button("cancel-shortcut-apply", cx)
                     .ghost()
                     .label("Cancel")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -630,7 +631,7 @@ impl Desktop {
                     })),
             )
             .child(
-                Button::new("confirm-shortcut-apply")
+                button("confirm-shortcut-apply", cx)
                     .primary()
                     .label(action)
                     .on_click(cx.listener(|this, _, window, cx| {

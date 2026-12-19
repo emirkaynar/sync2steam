@@ -1,13 +1,11 @@
 use gpui_kit::base::StyledExt;
-use gpui_kit::component::{
-    Disableable, Sizable,
-    button::{Button, ButtonVariants},
-};
+use gpui_kit::component::{Disableable, Sizable, button::ButtonVariants};
 use gpui_kit::{Context, Div, FocusHandle, ParentElement, Pixels, Point, Styled, Window, div};
 use sync2steam_steam::BackupEntry;
 
 use super::presentation::{backup_date, file_groups, update_description};
 
+use crate::desktop::controls::{button, section_start};
 use crate::{
     desktop::shell::{Desktop, Page, Palette, notice, quiet},
     settings::dialog::{Category, setting_group},
@@ -131,7 +129,7 @@ impl Desktop {
                     ))
                     .child(
                         div().child(
-                            Button::new("backup-review-recovery")
+                            button("backup-review-recovery", cx)
                                 .primary()
                                 .label("Review recovery")
                                 .disabled(self.is_busy() || !self.writes_available)
@@ -186,13 +184,11 @@ impl Desktop {
             },
         );
         let colors = Palette::read(cx);
-        div()
+        section_start(div())
             .flex()
             .flex_col()
             .gap_2()
-            .py_2()
-            .border_t_1()
-            .border_color(colors.line)
+            .pb_2()
             .child(
                 div()
                     .flex()
@@ -210,7 +206,7 @@ impl Desktop {
                             .child(quiet(date.clone(), cx)),
                     )
                     .child(
-                        Button::new(format!("backup-entry-{id}"))
+                        button(format!("backup-entry-{id}"), cx)
                             .small()
                             .ghost()
                             .label(if expanded { "Hide details" } else { "Details" })
@@ -231,7 +227,7 @@ impl Desktop {
                             })),
                     )
                     .child(
-                        Button::new(format!("backup-restore-{restore_id}"))
+                        button(format!("backup-restore-{restore_id}"), cx)
                             .small()
                             .label("Review rollback…")
                             .disabled(
@@ -248,7 +244,7 @@ impl Desktop {
                     .flex_col()
                     .gap_1()
                     .p_2()
-                    .rounded_md()
+                    .rounded(gpui_kit::px(crate::desktop::design::CONTROL))
                     .bg(colors.surface)
                     .children(entry.rolled_back.is_some().then(|| quiet(summary, cx)))
                     .child(div().text_sm().font_medium().child("Changed file paths"))

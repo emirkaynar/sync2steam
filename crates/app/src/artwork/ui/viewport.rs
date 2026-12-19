@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::{Context, RenderImage, Window, px};
+use gpui_kit::{Context, RenderImage, Window};
 use sync2steam_core::StoreProductId;
 use sync2steam_steam::ArtworkSlot;
 
@@ -12,10 +12,7 @@ use crate::{
     artwork::library_lookups::{
         LibraryArtworkDownload, LibraryArtworkGroup, LibraryArtworkRequest,
     },
-    desktop::{
-        Desktop,
-        shell::{INLINE_DETAILS_MIN_WIDTH, Page},
-    },
+    desktop::{Desktop, shell::Page},
     settings::Settings,
 };
 
@@ -155,7 +152,7 @@ pub(crate) struct LibraryArtwork {
     sequence: u64,
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", all(windows, test, debug_assertions)))]
 impl LibraryArtwork {
     pub(crate) fn seed_fixture_images(
         &mut self,
@@ -441,6 +438,12 @@ impl Desktop {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        // The native test has a fixed set of shared, in-memory images and
+        // no workspace from which to reload evicted fixture entries.
+        #[cfg(all(windows, test, debug_assertions))]
+        if crate::desktop::fixture_enabled() {
+            return;
+        }
         let visible = items
             .into_iter()
             .map(|(id, title)| (ArtworkKey { id, slot }, title))
@@ -471,8 +474,6 @@ impl Desktop {
             ArtworkSlot::Icon
         };
         let include_visible = !self.library.rows.is_empty()
-            && (window.viewport_size().width >= px(INLINE_DETAILS_MIN_WIDTH)
-                || self.current_product().is_none())
             && self
                 .library_art
                 .visible

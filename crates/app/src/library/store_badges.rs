@@ -5,12 +5,12 @@ use gpui_kit::{
     AppContext, Context, Div, Entity, ParentElement, Rgba, Styled, Window,
     component::{
         Disableable, Sizable,
-        button::{Button, ButtonVariants},
+        button::ButtonVariants,
         color_picker::{ColorPicker, ColorPickerState},
     },
     div, px, rgb,
 };
-use sync2steam_core::Product;
+use sync2steam_core::{Product, StoreProductId};
 
 use crate::{
     desktop::{
@@ -21,7 +21,9 @@ use crate::{
 };
 use gpui_kit::component::ActiveTheme;
 
-use super::{stores::STORES, view::store_name};
+use super::{model::LibraryState, stores::STORES, view::store_name};
+
+pub(super) const STORE_BADGES_COLUMN: f32 = 92.;
 
 pub(crate) struct BadgeSettings {
     colors: BTreeMap<&'static str, Entity<ColorPickerState>>,
@@ -97,7 +99,7 @@ impl Desktop {
             }))
             .child(
                 div().self_end().child(
-                    Button::new("reset-store-badges")
+                    crate::desktop::controls::button("reset-store-badges", cx)
                         .label("Reset to defaults")
                         .ghost()
                         .small()
@@ -143,7 +145,7 @@ impl Desktop {
             .flex_shrink_0()
             .h(px(20.))
             .px(px(5.))
-            .rounded(px(4.))
+            .rounded(px(crate::desktop::design::SMALL))
             .border_1()
             .border_color(border)
             .bg(fill)
@@ -154,15 +156,31 @@ impl Desktop {
             .child(store_name(store).to_owned())
     }
 
-    pub(crate) fn displayed_stores<'a>(&'a self, product: &'a Product) -> [Option<&'a str>; 2] {
-        let first = product.id.store();
+    pub(crate) fn store_label(&self, product: &Product, cx: &Context<Self>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .whitespace_nowrap()
+            .children(
+                self.library
+                    .displayed_stores(&product.id)
+                    .into_iter()
+                    .flatten()
+                    .map(|store| self.store_badge(store, cx)),
+            )
+    }
+}
+
+impl LibraryState {
+    pub(super) fn displayed_stores<'a>(&'a self, id: &'a StoreProductId) -> [Option<&'a str>; 2] {
+        let first = id.store();
         let second = self
-            .library
-            .has_displayed_link(&product.id)
-            .then(|| self.library.copies.link_for(product.id.as_str()))
+            .has_displayed_link(id)
+            .then(|| self.copies.link_for(id.as_str()))
             .flatten()
             .and_then(|(anchor, link)| {
-                let other = if anchor == product.id.as_str() {
+                let other = if anchor == id.as_str() {
                     &link.other
                 } else {
                     anchor
@@ -176,13 +194,38 @@ impl Desktop {
         }
         stores
     }
+}
 
-    pub(crate) fn store_label(&self, product: &Product, cx: &Context<Self>) -> Div {
-        div().flex().items_center().gap_1().children(
-            self.displayed_stores(product)
-                .into_iter()
-                .flatten()
-                .map(|store| self.store_badge(store, cx)),
-        )
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sync2steam_core::{
+        AccessEvidence, InstallationEvidence, InstallationState, ProductEvidence,
+    };
+
+    #[test]
+    fn badge_groups_use_store_order_and_follow_the_displayed_link() {
+        let [gog, epic] =
+            [("gog", "1200000001"), ("epic", "store:item:release")].map(|(store, key)| Product {
+                id: StoreProductId::new(store, key).unwrap(),
+                title: "Fixture".into(),
+                installation: InstallationState::Unknown,
+                installation_evidence: InstallationEvidence::NoMatchingManifest,
+                evidence: ProductEvidence::LauncherCache,
+                access: AccessEvidence::Unknown,
+            });
+        let mut library = LibraryState::default();
+
+        assert_eq!(library.displayed_stores(&gog.id), [Some("gog"), None]);
+        library.copies.link(&gog.id, &epic.id).unwrap();
+        library.project(std::slice::from_ref(&gog));
+        assert_eq!(library.displayed_stores(&gog.id), [Some("gog"), None]);
+
+        let products = [gog, epic];
+        library.project(&products);
+        assert_eq!(
+            library.displayed_stores(&products[0].id),
+            [Some("epic"), Some("gog")]
+        );
     }
 }

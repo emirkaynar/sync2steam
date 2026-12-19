@@ -70,14 +70,22 @@ pub(crate) enum SteamFilter {
     NotAdded,
 }
 
+pub(crate) fn management_status(managed: Option<bool>) -> &'static str {
+    match managed {
+        Some(true) => "Managed",
+        Some(false) => "Unmanaged",
+        None => "Status unavailable",
+    }
+}
+
 impl SteamFilter {
     pub const OPTIONS: [Self; 3] = [Self::All, Self::Added, Self::NotAdded];
 
     pub fn name(self) -> &'static str {
         match self {
-            Self::All => "All Steam statuses",
-            Self::Added => "Added to Steam",
-            Self::NotAdded => "Not added",
+            Self::All => "All",
+            Self::Added => management_status(Some(true)),
+            Self::NotAdded => management_status(Some(false)),
         }
     }
 

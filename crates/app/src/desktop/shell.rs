@@ -2,23 +2,22 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui_kit::assets::IconName;
 use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::base::{
-    ReduceMotionPreference, Scrollbar, ScrollbarMode, StyledExt, set_reduce_motion_preference,
+    FocusTrapElement, ReduceMotionPreference, Scrollbar, ScrollbarMode,
+    set_reduce_motion_preference,
 };
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Sizable, Theme, ThemeMode, WindowExt,
-    button::{Button, ButtonVariants},
+    Theme, ThemeMode,
     select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
 };
-use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    Animation, AnimationExt, App, AppContext, Context, Div, Entity, FocusHandle,
-    InteractiveElement, IntoElement, KeyBinding, ParentElement, Render, Role, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, UniformListScrollHandle, Window,
-    actions, div, point, px,
+    App, AppContext, Context, Div, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, Role, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, div, px,
 };
+
+use crate::desktop::design::{self, GAP, INSET, RADIUS, Surface, Tokens};
 use sync2steam_core::Product;
 use sync2steam_steam::ManagedShortcut;
 
@@ -32,24 +31,43 @@ use crate::{
     artwork::ui::Artwork,
     backups::review::Review,
     desktop::{appearance::apply_palette, material},
-    library::{
-        model::LibraryState,
-        session::LibrarySnapshot,
-        toolbar::{TOOLBAR_CONTROL_HEIGHT, Toolbar},
-    },
+    library::{model::LibraryState, session::LibrarySnapshot, toolbar::Toolbar},
     settings::dialog::Category,
 };
-
-actions!(sync2steam, [FocusLibrarySearch, CloseGameDetails]);
 
 #[cfg(windows)]
 const UI_FONT: &str = "Segoe UI";
 #[cfg(target_arch = "wasm32")]
 const UI_FONT: &str = "IBM Plex Sans";
 
-pub(crate) const INLINE_DETAILS_MIN_WIDTH: f32 = 930.;
-pub(crate) const DETAILS_WIDTH: f32 = 414.;
+#[cfg(any(windows, test))]
+pub(crate) const MIN_WINDOW_WIDTH: f32 = 1040.;
+pub(crate) const DETAILS_WIDTH: f32 = 364.;
 
+// Details, focus and selection never participate in grid measurement.
+fn library_width(viewport: f32) -> f32 {
+    (viewport - INSET * 2. - GAP - DETAILS_WIDTH).max(0.)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Region {
+    Toolbar,
+    Library,
+    Details,
+    Actions,
+}
+
+impl Region {
+    fn advance(self, backwards: bool) -> Self {
+        use Region::*;
+        match (self, backwards) {
+            (Toolbar, false) | (Details, true) => Library,
+            (Library, false) | (Actions, true) => Details,
+            (Toolbar, true) | (Details, false) => Actions,
+            (Actions, false) | (Library, true) => Toolbar,
+        }
+    }
+}
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Page {
     Library,
@@ -76,22 +94,23 @@ impl SelectItem for ProfileItem {
 }
 
 pub(crate) struct Desktop {
-    mica: bool,
+    pub(crate) material_active: bool,
     pub(crate) high_contrast: bool,
     pub(crate) badge_settings: crate::library::store_badges::BadgeSettings,
     pub page: Page,
     pub category: Category,
     pub settings_draft: Settings,
     pub grid: bool,
-    pub game_focus: std::collections::BTreeMap<
-        sync2steam_core::StoreProductId,
-        crate::library::view::GameFocus,
-    >,
+    pub roving: crate::library::view::Roving,
     pub library_results_focus: FocusHandle,
-    pub library_tab_game: Option<sync2steam_core::StoreProductId>,
+    pub status_focus: FocusHandle,
+    pub add_results_focus: FocusHandle,
+    pub clear_focus: FocusHandle,
     pub apply_focus: FocusHandle,
-    settings_focus: FocusHandle,
-    pub pending_game_focus: Option<sync2steam_core::StoreProductId>,
+    pub settings_focus: FocusHandle,
+    pub settings_entry: FocusHandle,
+    modal_focus: FocusHandle,
+    return_focus: Option<FocusHandle>,
     pub details_focus: FocusHandle,
     pub details_generation: usize,
     pub preferences_slot: sync2steam_steam::ArtworkSlot,
@@ -101,7 +120,7 @@ pub(crate) struct Desktop {
     pub feedback: crate::desktop::notices::LibraryFeedback,
     pub library_notice_height: gpui_kit::Pixels,
     pub footer: crate::desktop::footer_status::LibraryFooter,
-    pub artwork_refresh_focus: FocusHandle,
+
     pub library_refresh_failed: bool,
     pub library_art: crate::artwork::ui::LibraryArtwork,
     pub workspace: Option<Workspace>,
@@ -153,8 +172,11 @@ pub(crate) struct Desktop {
 impl Desktop {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         Theme::sync_system_appearance(Some(window), cx);
-        let material = material::refresh(window, cx.theme().mode.is_dark(), false);
+        design::init(window, cx);
+        let material = material::system_colors();
         apply_palette(cx, UI_FONT, material.accent, material.contrast);
+        let material_active =
+            material::apply_preference(crate::settings::WindowMaterial::default(), window, cx);
         cx.observe_window_appearance(window, |this, window, cx| {
             this.apply_appearance(window, cx);
             cx.notify();
@@ -163,7 +185,8 @@ impl Desktop {
         #[cfg(windows)]
         cx.observe_window_activation(window, |this, window, cx| {
             this.refresh_material(window, cx);
-            if window.is_window_active()
+            if !crate::desktop::fixture_enabled()
+                && window.is_window_active()
                 && !this.settings.ask_before_steam_restart
                 && !this.is_busy()
                 && this.shortcut_prompt.is_none()
@@ -184,14 +207,7 @@ impl Desktop {
             cx.notify();
         })
         .detach();
-        let library_search = Some("Library && !Input && !PopoverContent && !PopupMenu");
-        cx.bind_keys([
-            KeyBinding::new("ctrl-f", FocusLibrarySearch, library_search),
-            KeyBinding::new("ctrl-k", FocusLibrarySearch, library_search),
-            KeyBinding::new("/", FocusLibrarySearch, library_search),
-            KeyBinding::new("escape", CloseGameDetails, Some("Library")),
-        ]);
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search games…"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         cx.subscribe_in(&search, window, |this, search, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 this.library.query = search.read(cx).value().to_string();
@@ -210,19 +226,23 @@ impl Desktop {
         .detach();
         let settings_scroll = ScrollHandle::new();
         let view = Self {
-            mica: material.mica,
+            material_active,
             high_contrast: material.contrast.is_some(),
             badge_settings: crate::library::store_badges::BadgeSettings::new(window, cx),
             page: Page::Library,
             category: Category::Appearance,
             settings_draft: Settings::default(),
             grid: true,
-            game_focus: Default::default(),
-            library_results_focus: cx.focus_handle(),
-            library_tab_game: None,
-            apply_focus: cx.focus_handle(),
-            settings_focus: cx.focus_handle(),
-            pending_game_focus: None,
+            roving: Default::default(),
+            library_results_focus: cx.focus_handle().tab_stop(true),
+            status_focus: cx.focus_handle().tab_stop(true),
+            add_results_focus: cx.focus_handle().tab_stop(true),
+            clear_focus: cx.focus_handle().tab_stop(true),
+            apply_focus: cx.focus_handle().tab_stop(true),
+            settings_focus: cx.focus_handle().tab_stop(true),
+            settings_entry: cx.focus_handle().tab_stop(true),
+            modal_focus: cx.focus_handle(),
+            return_focus: None,
             details_focus: cx.focus_handle(),
             details_generation: 0,
             preferences_slot: sync2steam_steam::ArtworkSlot::Portrait,
@@ -235,7 +255,7 @@ impl Desktop {
             feedback: Default::default(),
             library_notice_height: px(0.),
             footer: Default::default(),
-            artwork_refresh_focus: cx.focus_handle(),
+
             library_refresh_failed: false,
             library_art: crate::artwork::ui::LibraryArtwork::default(),
             workspace: None,
@@ -275,7 +295,7 @@ impl Desktop {
             confirmation_scroll: ScrollHandle::new(),
             artwork: Artwork::new(window, cx),
             review: Review::default(),
-            review_back_focus: cx.focus_handle(),
+            review_back_focus: cx.focus_handle().tab_stop(true),
             collections: crate::settings::collections_panel::CollectionSettings::new(window, cx),
             backups: crate::backups::view::Backups::default(),
             background_updates:
@@ -296,15 +316,21 @@ impl Desktop {
             Desktop::reveal_focused_result,
         )
         .detach();
+        window.focus(&view.search.read(cx).focus_handle(cx), cx);
         #[cfg(windows)]
         let view = {
             let mut view = view;
+            #[cfg(all(test, debug_assertions))]
+            if crate::desktop::fixture_enabled() {
+                view.seed_fixture(window, cx);
+                super::fixture::prepare(window, cx);
+                return view;
+            }
             view.initialize(window, cx);
             view
         };
         view
     }
-
     pub fn current_product(&self) -> Option<&Product> {
         let id = self.library.focused.as_ref()?;
         self.snapshot
@@ -402,132 +428,42 @@ impl Desktop {
         self.refresh_material(window, cx);
     }
 
-    fn refresh_material(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let material = material::refresh(window, cx.theme().mode.is_dark(), self.mica);
-        self.mica = material.mica;
-        self.high_contrast = material.contrast.is_some();
-        apply_palette(cx, UI_FONT, material.accent, material.contrast);
-    }
-
-    pub(crate) fn chrome_fill(&self, colors: &Palette) -> gpui_kit::Hsla {
-        if self.mica {
-            colors
-                .surface
-                .opacity(crate::desktop::appearance::CHROME_OPACITY)
-        } else {
-            colors.surface
-        }
-    }
-
-    pub(crate) fn chrome_button(&self, button: Button) -> Button {
-        if self.mica { button } else { button.ghost() }
+    fn refresh_material(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let colors = material::system_colors();
+        self.high_contrast = colors.contrast.is_some();
+        apply_palette(cx, UI_FONT, colors.accent, colors.contrast);
+        self.material_active =
+            material::apply_preference(self.settings.window_material, window, cx);
     }
 
     pub fn switch_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_busy() || self.page == page {
-            return;
+        if self.page == Page::Library && page != Page::Library {
+            self.return_focus = window.focused(cx);
         }
-        if self.page != Page::Library {
-            window.close_dialog(cx);
+        if self.page == Page::Settings && page != Page::Settings {
+            self.reset_artwork_key_input(window, cx);
         }
         self.page = page;
-        self.review.confirmation = None;
-        self.error = None;
         self.status = None;
-        self.reset_artwork_key_input(window, cx);
-        if page == Page::Settings {
-            self.artwork_settings.reset();
-            self.copy_editor.settings_draft = self.library.copies.clone();
-            self.settings_scroll.set_offset(point(px(0.), px(0.)));
-            self.settings_draft = self.settings.clone();
-            self.reset_settings_inputs(window, cx);
-        } else if page == Page::BackupReview {
-            self.review_scroll.set_offset(point(px(0.), px(0.)));
-        }
-        if page != Page::Library {
-            let view = cx.entity();
-            let reduced = cx.reduce_motion();
-            window.open_dialog(cx, move |dialog, window, cx| {
-                use gpui_kit::component::dialog::DialogEntrance;
-                let height = (window.viewport_size().height - px(112.))
-                    .min(px(520.))
-                    .max(px(265.));
-                let (title, content) =
-                    view.update(cx, |this, cx| {
-                        let title = if page == Page::Settings {
-                            "Settings"
-                        } else {
-                            this.review_title()
-                        };
-                        let content = if page == Page::Settings {
-                            this.render_settings(cx).into_any_element()
-                        } else {
-                            this.render_review(cx).into_any_element()
-                        };
-                        let settings_notice = page == Page::Settings;
-                        let content =
-                            div()
-                                .h(height)
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .px_1()
-                                .pb_1()
-                                .children(
-                                    this.error
-                                        .as_ref()
-                                        .filter(|_| settings_notice)
-                                        .map(|error| notice(error.clone(), true, cx)),
-                                )
-                                .children(this.status.as_ref().filter(|_| settings_notice).map(
-                                    |status| live_status("settings-result", status.clone(), cx),
-                                ))
-                                .child(content);
-                        (title, content)
-                    });
-                let cancel = view.downgrade();
-                let close = cancel.clone();
-                dialog
-                    .title(title)
-                    .width((window.viewport_size().width - px(48.)).min(px(760.)))
-                    .bg(Palette::read(cx).surface)
-                    .centered()
-                    .close_button(false)
-                    .overlay_closable(false)
-                    .entrance(if reduced {
-                        DialogEntrance::None
-                    } else {
-                        DialogEntrance::FadeSlide
-                    })
-                    .on_ok(|_, _, cx| {
-                        // This dialog has explicit action buttons. Let Enter reach
-                        // the focused control instead of confirming the whole dialog.
-                        cx.propagate();
-                        false
-                    })
-                    .on_cancel(move |_, window, cx| {
-                        cancel.upgrade().is_none_or(|view| {
-                            view.update(cx, |this, cx| {
-                                let intercepted = match page {
-                                    Page::BackupReview => this.intercept_review_cancel(window, cx),
-                                    Page::Settings => {
-                                        this.cancel_artwork_cache_confirmation(window, cx)
-                                    }
-                                    Page::Library => false,
-                                };
-                                !intercepted && !this.is_busy()
-                            })
-                        })
-                    })
-                    .on_close(move |_, window, cx| {
-                        let _ = close.update(cx, |this, cx| {
-                            this.page = Page::Library;
-                            this.reset_artwork_key_input(window, cx);
-                            cx.notify();
-                        });
-                    })
-                    .child(content)
-            });
+        self.error = None;
+        match page {
+            Page::Settings => {
+                self.settings_draft = self.settings.clone();
+                self.artwork_settings.reset();
+                self.reset_settings_inputs(window, cx);
+                self.reset_artwork_key_input(window, cx);
+                self.load_active_settings_category(window, cx);
+                window.focus(&self.settings_entry, cx);
+            }
+            Page::BackupReview => window.focus(&self.review_back_focus, cx),
+            Page::Library => {
+                let handle = self
+                    .return_focus
+                    .take()
+                    .unwrap_or_else(|| self.settings_focus.clone());
+                window.focus(&handle, cx);
+                self.pump_library_art(window, cx);
+            }
         }
         cx.notify();
     }
@@ -537,19 +473,17 @@ impl Desktop {
             .placeholder("Choose a Steam profile")
             .accessibility_label("Steam profile")
             .disabled(self.is_busy() || self.profiles.is_empty())
-            .w(px(248.))
     }
 
     pub fn panel(id: &'static str) -> Stateful<Div> {
         div()
             .id(id)
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .gap_4()
-            .p_1()
+            .min_h_0()
+            .w_full()
+            .gap(px(GAP))
+            .p(px(INSET))
     }
 
     pub fn scroll_panel(
@@ -557,210 +491,243 @@ impl Desktop {
         scroll: &ScrollHandle,
         label: &'static str,
         overlay_scrollbar: bool,
-        cx: &App,
+        _cx: &App,
     ) -> Div {
-        let keyboard_scroll = scroll.clone();
-        let ring = cx.theme().ring;
+        let gutter = if overlay_scrollbar { GAP } else { INSET + 4. };
         div()
             .relative()
             .flex()
             .flex_1()
             .min_h_0()
             .min_w_0()
+            .w_full()
             .child(
-                div().flex().flex_col().flex_1().min_w_0().child(
-                    panel
-                        .role(Role::Group)
-                        .aria_label(label)
-                        .focusable()
-                        .tab_stop(true)
-                        .border_1()
-                        .border_color(gpui_kit::transparent_black())
-                        .focus_visible(move |style| style.border_color(ring))
-                        .on_key_down(move |event, window, cx| {
-                            let position = keyboard_scroll.offset();
-                            let height = keyboard_scroll.bounds().size.height;
-                            let end = -keyboard_scroll.max_offset().y;
-                            let offset = match event.keystroke.key.as_str() {
-                                "pageup" => position.y + height,
-                                "pagedown" => position.y - height,
-                                _ => return,
-                            };
-                            let offset = offset.clamp(end, px(0.));
-                            if offset != position.y {
-                                keyboard_scroll.set_offset(point(position.x, offset));
-                                cx.stop_propagation();
-                                window.refresh();
-                            }
-                        })
-                        .track_scroll(scroll),
-                ),
+                panel
+                    .role(Role::Group)
+                    .aria_label(label)
+                    .h_full()
+                    .pr(px(gutter))
+                    .overflow_y_scroll()
+                    .track_scroll(scroll),
             )
+            .child(Scrollbar::vertical(scroll).mode(ScrollbarMode::Scrolling))
+    }
+
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        match self.page {
+            Page::Settings if !self.is_busy() => {
+                if !self.cancel_artwork_cache_confirmation(window, cx) {
+                    self.leave_settings(window, cx);
+                }
+            }
+            Page::BackupReview => return self.intercept_review_cancel(window, cx),
+            Page::Library if self.current_product().is_some() => self.back_from_details(window, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    fn key_pressed(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.toolbar.is_open() {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let m = event.keystroke.modifiers;
+        if m.alt || m.platform {
+            return;
+        }
+        let stack = window.context_stack();
+        if stack
+            .iter()
+            .any(|context| context.contains("PopoverContent") || context.contains("PopupMenu"))
+        {
+            return;
+        }
+        let typing = stack.iter().any(|context| context.contains("Input"));
+        let handled = if key == "escape" && !m.control && !m.shift {
+            self.escape(window, cx)
+        } else if self.page != Page::Library {
+            false
+        } else if key == "f6" && !m.control {
+            let region = if self.library_results_focus.contains_focused(window, cx) {
+                Region::Library
+            } else if self.details_focus.contains_focused(window, cx) {
+                Region::Details
+            } else if [
+                &self.apply_focus,
+                &self.status_focus,
+                &self.add_results_focus,
+                &self.clear_focus,
+            ]
+            .iter()
+            .any(|h| h.contains_focused(window, cx))
+            {
+                Region::Actions
+            } else {
+                Region::Toolbar
+            };
+            let target = match region.advance(m.shift) {
+                Region::Toolbar => self.search.read(cx).focus_handle(cx),
+                Region::Library => self.library_results_focus.clone(),
+                Region::Details => self.details_entry_focus(),
+                Region::Actions => self.status_focus.clone(),
+            };
+            window.focus(&target, cx);
+            true
+        } else if !typing
+            && !m.shift
+            && ((m.control && matches!(key, "f" | "k")) || (!m.control && key == "/"))
+        {
+            let focus = self.search.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            true
+        } else {
+            false
+        };
+        if handled {
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    fn modal(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let settings = self.page == Page::Settings;
+        let size = window.viewport_size();
+        let label = if settings {
+            "Settings"
+        } else {
+            self.review_title()
+        };
+        let contents = if settings {
+            self.render_settings(cx).into_any_element()
+        } else {
+            self.render_review(cx).into_any_element()
+        };
+        let mut card = design::island(
+            div().flex().flex_col().gap(px(GAP)).p(px(20.)),
+            Surface::Dialog,
+            self.material_active,
+            cx,
+        )
+        .w((size.width - px(48.)).min(px(880.)))
+        .h((size.height - px(48.)).min(px(704.)))
+        .child(div().text_size(px(21.)).child(label));
+        if settings && let Some(message) = self.error.as_ref().or(self.status.as_ref()) {
+            card = card.child(notice(message.clone(), self.error.is_some(), cx));
+        }
+        div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .justify_center()
+            .items_center()
+            .bg(Tokens::read(cx).scrim)
+            .occlude()
             .child(
-                div()
-                    .relative()
-                    .w(px(12.))
-                    .flex_shrink_0()
-                    .when(overlay_scrollbar, |rail| {
-                        rail.absolute().top_0().bottom_0().right_0()
-                    })
-                    .child(
-                        Scrollbar::vertical(scroll)
-                            .viewport_from_layout()
-                            .mode(ScrollbarMode::Always),
-                    ),
+                card.child(contents)
+                    .id("modal-card")
+                    .role(Role::Dialog)
+                    .aria_label(label)
+                    .focus_trap("settings-or-review", &self.modal_focus),
             )
     }
 }
 
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = Palette::read(cx);
-        let narrow = window.viewport_size().width < px(INLINE_DETAILS_MIN_WIDTH);
-        let showing_details = self.current_product().is_some();
-        if showing_details && narrow {
-            self.footer.hide();
+        let _design_frame = design::begin_frame(window, self.high_contrast, cx);
+        #[cfg(all(windows, test, debug_assertions))]
+        if crate::desktop::fixture_enabled() && std::env::var_os("SYNC2STEAM_FIXTURE_DPI").is_some()
+        {
+            eprintln!(
+                "fixture layout scale={} viewport={:?}",
+                window.scale_factor(),
+                window.viewport_size()
+            );
         }
-        let width = if showing_details && !narrow {
-            px(DETAILS_WIDTH)
+        let available = library_width(window.viewport_size().width.into());
+        self.update_footer_status(cx);
+
+        let colors = Palette::read(cx);
+        let background = if self.material_active {
+            colors
+                .background
+                .opacity(crate::desktop::appearance::CHROME_OPACITY)
         } else {
-            px(0.)
+            colors.background
         };
-        let library_width = window.viewport_size().width - width;
-        let body = div()
+        let mut root = div()
+            .id("desktop")
             .relative()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .children(
-                (!showing_details || !narrow)
-                    .then(|| self.render_library(library_width, window, cx)),
-            )
-            .children(showing_details.then(|| {
-                let content = self.render_artwork(
-                    if narrow { library_width } else { width },
-                    narrow,
-                    window,
-                    cx,
-                );
-                let content = if cx.reduce_motion() {
-                    content.into_any_element()
-                } else {
-                    content
-                        .with_animation(
-                            ("game-details", self.details_generation),
-                            Animation::new(std::time::Duration::from_millis(150)),
-                            |content, progress| content.opacity(0.75 + 0.25 * progress),
-                        )
-                        .into_any_element()
-                };
-                let sheet = div()
-                    .flex()
-                    .flex_col()
-                    .h_full()
-                    .min_h_0()
-                    .flex_shrink_0()
-                    .bg(colors.surface)
-                    .border_l_1()
-                    .border_color(colors.line)
-                    .child(content);
-                if narrow {
-                    sheet.flex_1()
-                } else {
-                    sheet.w(px(DETAILS_WIDTH))
-                }
-            }));
-        div()
-            .id("library-shell")
-            .key_context("Library")
             .size_full()
             .flex()
             .flex_col()
+            .min_h_0()
+            .gap(px(GAP))
+            .p(px(INSET))
+            .bg(background)
             .text_color(colors.text)
             .text_size(px(14.))
-            .font_family(UI_FONT)
-            .on_action(cx.listener(|this, _: &FocusLibrarySearch, window, cx| {
-                if this.page == Page::Library {
-                    if window.viewport_size().width < px(INLINE_DETAILS_MIN_WIDTH)
-                        && this.current_product().is_some()
-                    {
-                        if this.is_busy() {
-                            return;
-                        }
-                        this.close_game_details(window, cx);
-                        this.pending_game_focus = None;
-                    }
-                    this.search.update(cx, |input, cx| input.focus(window, cx));
-                }
-            }))
-            .on_action(cx.listener(|this, _: &CloseGameDetails, window, cx| {
-                if this.page == Page::Library && this.current_product().is_some() {
-                    this.back_from_details(window, cx);
-                }
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .h(px(56.))
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(colors.line)
-                    .bg(self.chrome_fill(&colors))
-                    .children(
-                        (!showing_details || !narrow)
-                            .then(|| self.render_library_controls(window, cx)),
-                    )
-                    .children((showing_details && narrow).then(|| {
-                        let label = div().font_semibold().text_size(px(15.)).child("Sync2Steam");
-                        let label = if self.mica {
-                            label.bg(colors.raised).rounded_md().px_2().py_1()
-                        } else {
-                            label
-                        };
-                        div().flex_1().child(div().flex().child(label))
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap_1()
-                            .border_l_1()
-                            .border_color(colors.line)
-                            .pl_2()
-                            .child(
-                                self.chrome_button(Button::new("refresh-library"))
-                                    .small()
-                                    .size(px(TOOLBAR_CONTROL_HEIGHT))
-                                    .icon(IconName::RefreshCw)
-                                    .tooltip("Refresh")
-                                    .accessibility_label("Refresh")
-                                    .disabled(self.is_busy())
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.refresh(window, cx)),
-                                    ),
-                            )
-                            .child(
-                                self.chrome_button(Button::new("settings"))
-                                    .small()
-                                    .size(px(TOOLBAR_CONTROL_HEIGHT))
-                                    .icon(IconName::Settings)
-                                    .tooltip("Settings")
-                                    .accessibility_label("Settings")
-                                    .track_focus(&self.settings_focus)
-                                    .disabled(self.is_busy())
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        window.focus(&this.settings_focus, cx);
-                                        this.switch_page(Page::Settings, window, cx);
-                                        this.load_active_settings_category(window, cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .child(body)
+            .key_context("Library")
+            .on_key_down(cx.listener(Self::key_pressed));
+        let controls = self.render_library_controls(window, cx).into_any_element();
+        let results = self
+            .render_library(px(available), window, cx)
+            .into_any_element();
+        let library = design::island(
+            div()
+                .relative()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .min_w_0()
+                .h_full()
+                .w(px(available))
+                .flex_none()
+                .overflow_hidden(),
+            Surface::Panel,
+            self.material_active,
+            cx,
+        )
+        .child(controls)
+        .child(results);
+        let content = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .gap(px(GAP))
+            .child(library);
+
+        let details = design::island(
+            div()
+                .flex()
+                .flex_col()
+                .w(px(DETAILS_WIDTH))
+                .flex_none()
+                .h_full()
+                .min_h_0()
+                .overflow_hidden(),
+            Surface::Panel,
+            self.material_active,
+            cx,
+        )
+        .id("details-region")
+        .role(Role::Group)
+        .aria_label("Game details and pending changes")
+        .track_focus(&self.details_focus)
+        .tab_stop(false)
+        .on_key_down(cx.listener(Self::scroll_details))
+        .child(
+            self.render_artwork(px(DETAILS_WIDTH), cx)
+                .into_any_element(),
+        );
+        let content = content.child(design::ring(details, RADIUS, cx));
+        root = root.child(content).child(self.render_pills(window, cx));
+        if self.page != Page::Library {
+            root = root.child(self.modal(window, cx).into_any_element());
+        }
+        design::capture(root, cx)
     }
 }
 
@@ -768,18 +735,17 @@ pub(crate) fn section(title: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap_3()
-        .rounded_md()
-        .border_1()
-        .border_color(cx.theme().border)
-        .p_3()
-        .child(div().text_base().font_semibold().child(title.into()))
+        .gap(px(GAP))
+        .rounded(px(design::CONTROL))
+        .bg(Tokens::read(cx).pill)
+        .p(px(INSET))
+        .child(title.into())
 }
 
 pub(crate) fn quiet(text: impl Into<SharedString>, cx: &App) -> Div {
     div()
         .text_size(px(13.))
-        .text_color(cx.theme().muted_foreground)
+        .text_color(Palette::read(cx).muted)
         .child(text.into())
 }
 
@@ -796,17 +762,40 @@ pub(crate) fn live_status(
 }
 
 pub(crate) fn notice(text: impl Into<SharedString>, error: bool, cx: &App) -> Stateful<Div> {
-    let text: SharedString = text.into();
-    let theme = cx.theme();
+    let text = text.into();
     div()
         .id(text.clone())
         .role(if error { Role::Alert } else { Role::Status })
         .aria_label(text.clone())
-        .rounded_md()
-        .border_1()
-        .bg(theme.muted)
-        .border_color(if error { theme.danger } else { theme.border })
-        .px_3()
-        .py_2()
+        .rounded(px(design::CONTROL))
+        .p(px(INSET))
+        .bg(Tokens::read(cx).pill)
+        .text_color(Palette::read(cx).text)
         .child(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn details_reserves_the_same_width_at_every_window_size() {
+        assert_eq!(library_width(MIN_WINDOW_WIDTH), 640.);
+        for width in [MIN_WINDOW_WIDTH, 1080., 1280., 1920., 2560., 3840.] {
+            assert_eq!(
+                library_width(width) + DETAILS_WIDTH + GAP + 2. * INSET,
+                width
+            );
+            assert_eq!(library_width(width + 1.), library_width(width) + 1.);
+        }
+    }
+
+    #[test]
+    fn four_region_cycle_is_reversible() {
+        use Region::*;
+        for pair in [Toolbar, Library, Details, Actions, Toolbar].windows(2) {
+            assert_eq!(pair[0].advance(false), pair[1]);
+            assert_eq!(pair[1].advance(true), pair[0]);
+        }
+    }
 }

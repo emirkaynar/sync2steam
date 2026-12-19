@@ -10,7 +10,7 @@ use gpui_kit::{Context, Window};
 use std::sync::Arc;
 use sync2steam_core::{Product, StoreProductId};
 use sync2steam_steam::{ManagedShortcut, Profile};
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", all(windows, test, debug_assertions)))]
 pub(crate) mod fixture;
 
 pub(crate) struct TargetState {
@@ -133,6 +133,10 @@ impl Scan {
 impl Desktop {
     #[cfg(windows)]
     pub fn initialize(&mut self, window: &Window, cx: &mut Context<Self>) {
+        #[cfg(all(test, debug_assertions))]
+        if crate::desktop::fixture_enabled() {
+            return;
+        }
         self.library_job(
             "Reading library…",
             "Couldn’t read the library",
@@ -183,6 +187,12 @@ impl Desktop {
 
     pub fn refresh(&mut self, window: &Window, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace() else {
+            #[cfg(all(windows, test, debug_assertions))]
+            if crate::desktop::fixture_enabled() {
+                self.update_library_projection(cx);
+                self.footer.report("Library refreshed", false);
+                return;
+            }
             #[cfg(windows)]
             self.initialize(window, cx);
             #[cfg(target_arch = "wasm32")]

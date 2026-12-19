@@ -2,15 +2,14 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName,
-    button::{Button, ButtonVariants},
-    checkbox::Checkbox,
+    ActiveTheme, Disableable, Icon, IconName, button::ButtonVariants, checkbox::Checkbox,
     spinner::Spinner,
 };
 use gpui_kit::{Context, Div, IntoElement, ParentElement, Styled, div};
 
 use super::{Operation, ReviewedWrite};
 use crate::backups::presentation::{backup_date, file_groups, update_description};
+use crate::desktop::controls::{button, section_start};
 use crate::desktop::shell::{Desktop, live_status, notice, quiet, section};
 
 impl Desktop {
@@ -93,7 +92,7 @@ impl Desktop {
                 .child(review_files(&file_groups(&plan.files), cx))
                 .child(
                     div().flex().justify_end().child(
-                        Button::new("review-restore")
+                        button("review-restore", cx)
                             .label("Continue to rollback")
                             .primary()
                             .disabled(
@@ -128,7 +127,7 @@ impl Desktop {
                 .child(review_files(&recovery.files, cx))
                 .children(self.review.confirmation.is_none().then(|| {
                     div().flex().justify_end().child(
-                        Button::new("confirm-recovery")
+                        button("confirm-recovery", cx)
                             .label("Review and recover…")
                             .primary()
                             .disabled(self.is_busy() || !self.writes_available)
@@ -174,16 +173,13 @@ impl Desktop {
                 ReviewedWrite::Recover(_) => "Confirm recovery",
                 ReviewedWrite::Restore(_) => "Roll back",
             };
-            return div()
+            return section_start(div())
                 .flex()
                 .items_center()
                 .justify_end()
                 .gap_2()
-                .pt_3()
-                .border_t_1()
-                .border_color(cx.theme().border)
                 .child(
-                    Button::new("cancel-commit")
+                    button("cancel-commit", cx)
                         .ghost()
                         .label("Cancel")
                         .track_focus(&commitment.cancel_focus)
@@ -192,7 +188,7 @@ impl Desktop {
                         ),
                 )
                 .child(
-                    Button::new("confirm-commit")
+                    button("confirm-commit", cx)
                         .primary()
                         .label(label)
                         .disabled(!commitment.steam_closed || self.is_busy())
@@ -202,23 +198,17 @@ impl Desktop {
                 );
         }
 
-        div()
-            .flex()
-            .justify_end()
-            .pt_3()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(
-                Button::new("back-to-backups")
-                    .label(if self.review.result.is_some() {
-                        "Done"
-                    } else {
-                        "Back"
-                    })
-                    .track_focus(&self.review_back_focus)
-                    .disabled(self.is_busy())
-                    .on_click(cx.listener(|this, _, window, cx| this.leave_review(window, cx))),
-            )
+        section_start(div()).flex().justify_end().child(
+            button("back-to-backups", cx)
+                .label(if self.review.result.is_some() {
+                    "Done"
+                } else {
+                    "Back"
+                })
+                .track_focus(&self.review_back_focus)
+                .disabled(self.is_busy())
+                .on_click(cx.listener(|this, _, window, cx| this.leave_review(window, cx))),
+        )
     }
 
     pub fn render_review(&self, cx: &Context<Self>) -> impl IntoElement {

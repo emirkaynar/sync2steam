@@ -1,94 +1,158 @@
+use std::ops::Range;
+
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{
-    Button as BareButton, Checkbox as SelectionCheckbox, CheckboxIndicator, CheckboxState,
-    Scrollbar, ScrollbarMode,
-};
-use gpui_kit::component::{
-    Disableable, Icon, Sizable,
-    button::{Button, ButtonVariants},
-    tooltip::Tooltip,
-};
+use gpui_kit::base::{Scrollbar, ScrollbarMode, StyledExt};
+use gpui_kit::component::{Icon, tooltip::Tooltip};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, Div, FocusHandle, InteractiveElement, IntoElement,
-    KeyDownEvent, KeyboardButton, ParentElement, Pixels, Role, ScrollStrategy,
-    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, black, div, point, px,
-    uniform_list, white,
+    AnyElement, Context, Div, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels,
+    Role, ScrollStrategy, Stateful, StatefulInteractiveElement, Styled, Toggled,
+    UniformListScrollHandle, Window, div, point, px, uniform_list,
 };
 use sync2steam_core::{Product, StoreProductId};
 use sync2steam_steam::ArtworkSlot;
 
-use crate::desktop::shell::{DETAILS_WIDTH, Desktop, INLINE_DETAILS_MIN_WIDTH, Palette, quiet};
-
-use super::{
-    grid::{CARD_GAP, GridLayout, grid_metrics},
-    list::LIST_ROW_HEIGHT,
-    model::{Filter, ShortcutIntent, SteamFilter},
+use crate::desktop::{
+    design::{CONTROL, GAP, INSET, Tokens, begin_frame, keyboard, ring},
+    shell::{Desktop, Palette},
 };
 
-const LIBRARY_PADDING: f32 = 16.;
-const SCROLL_GUTTER: f32 = 16.;
+use super::{
+    grid::GridLayout,
+    list::ROW_HEIGHT,
+    model::{Filter, ShortcutIntent, management_status},
+};
 
-fn library_content_width(width: Pixels) -> Pixels {
-    (width - px(2. * LIBRARY_PADDING)).max(px(0.))
+const SCROLL_GUTTER: f32 = 12.;
+const NOTICE_WIDTH: f32 = 472.;
+pub(crate) const MANAGED_SHORTCUT_HINT: &str = "This Steam shortcut is managed by Sync2Steam.";
+
+#[derive(Default)]
+pub(crate) struct Roving {
+    id: Option<StoreProductId>,
+    index: usize,
+    layout: Option<ResultsLayout>,
+    reflow_anchor: Option<(ScrollAnchor, Pixels)>,
 }
 
-pub(crate) struct GameFocus {
-    pub(super) details: FocusHandle,
-    checkbox: FocusHandle,
-}
-
-impl GameFocus {
-    fn is_focused(&self, window: &Window) -> bool {
-        self.details.is_focused(window) || self.checkbox.is_focused(window)
+impl Roving {
+    fn reconcile(&mut self, rows: usize, id_at: impl Fn(usize) -> Option<StoreProductId>) -> bool {
+        let Some(last) = rows.checked_sub(1) else {
+            return false;
+        };
+        let previous = (self.index, self.id.clone());
+        let index = if self.id.is_some() && id_at(self.index) != self.id {
+            (0..rows)
+                .find(|&index| id_at(index) == self.id)
+                .unwrap_or(self.index.min(last))
+        } else {
+            self.index.min(last)
+        };
+        self.index = index;
+        self.id = id_at(index);
+        previous != (self.index, self.id.clone())
     }
 }
 
-fn adjacent_game(index: usize, total: usize, columns: usize, key: &str) -> Option<usize> {
-    let last = total.checked_sub(1)?;
-    match key {
-        "up" => index.checked_sub(columns),
-        "down" if index / columns < last / columns => Some((index + columns).min(last)),
-        "left" if columns > 1 && !index.is_multiple_of(columns) => Some(index - 1),
-        "right" if columns > 1 && !(index + 1).is_multiple_of(columns) && index < last => {
-            Some(index + 1)
-        }
-        "home" => Some(0),
-        "end" => Some(last),
-        _ => None,
-    }
-}
-
-fn notice_scroll_rows(notice_height: Pixels, row_height: Pixels) -> usize {
-    (notice_height / row_height).ceil() as usize
-}
-
-fn scroll_to_result(
-    scroll: &UniformListScrollHandle,
-    row: usize,
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ResultsLayout {
+    grid: Option<GridLayout>,
     row_height: Pixels,
-    notice_height: Pixels,
-) {
-    let state = scroll.0.borrow();
-    let viewport = state.last_item_size.map(|size| size.item.height);
-    let offset = state.base_handle.offset();
-    drop(state);
-    let usable_height = viewport.map(|height| height - notice_height);
-    let top = row_height * row;
-    let bottom = top + row_height;
-    if usable_height.is_some_and(|height| row_height > height) {
-        // An oversized card cannot fit. Keep its top edge and checkbox in view.
-        scroll.scroll_to_item_strict(row, ScrollStrategy::Top);
-    } else if let Some(height) = usable_height
-        .filter(|&height| notice_height > px(0.) && top >= -offset.y && bottom > height - offset.y)
-    {
-        let mut state = scroll.0.borrow_mut();
-        state.deferred_scroll_to_item = None;
-        state
-            .base_handle
-            .set_offset(point(offset.x, height - bottom));
-    } else {
-        scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+}
+
+impl ResultsLayout {
+    fn new(grid: Option<GridLayout>, snap: impl Fn(Pixels) -> Pixels) -> Self {
+        Self {
+            grid,
+            // UniformList measures the row's device-pixel-snapped outer bounds.
+            row_height: snap(grid.map_or(px(ROW_HEIGHT), |grid| grid.row_height)),
+        }
     }
+
+    fn columns(self) -> usize {
+        self.grid.map_or(1, |grid| grid.columns)
+    }
+
+    fn row_height(self) -> Pixels {
+        self.row_height
+    }
+
+    fn slot(self) -> ArtworkSlot {
+        if self.grid.is_some() {
+            ArtworkSlot::Portrait
+        } else {
+            ArtworkSlot::Icon
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScrollAnchor {
+    index: usize,
+    row_fraction: f32,
+}
+
+impl ScrollAnchor {
+    fn capture(top: Pixels, layout: ResultsLayout, count: usize) -> Option<Self> {
+        let last_row = count.checked_sub(1)? / layout.columns();
+        let position = top.max(px(0.)) / layout.row_height();
+        let row = (position as usize).min(last_row);
+        let row_fraction = position - row as f32;
+        Some(Self {
+            index: row * layout.columns(),
+            row_fraction: if row_fraction < 1. { row_fraction } else { 0. },
+        })
+    }
+
+    fn top(self, layout: ResultsLayout) -> Pixels {
+        layout.row_height() * (self.index / layout.columns())
+            + layout.row_height() * self.row_fraction
+    }
+}
+
+pub(super) struct ResultItem<'a> {
+    pub product: &'a Product,
+    pub index: usize,
+}
+
+fn move_index(
+    index: usize,
+    count: usize,
+    columns: usize,
+    page_rows: usize,
+    key: &str,
+) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    let row = index / columns;
+    let column = index % columns;
+    let index = match key {
+        "left" if column > 0 => index - 1,
+        "right" if column + 1 < columns && index < last => index + 1,
+        "left" | "right" => index,
+        "up" if row > 0 => index - columns,
+        "down" if row < last / columns => ((row + 1) * columns + column).min(last),
+        "up" | "down" => index,
+        "home" => 0,
+        "end" => last,
+        "pageup" => index.saturating_sub(page_rows.saturating_mul(columns)),
+        "pagedown" => index.saturating_add(page_rows.saturating_mul(columns)),
+        _ => return None,
+    };
+    Some(index.min(last))
+}
+
+fn reveal_offset(top: Pixels, height: Pixels, row: usize, row_height: Pixels) -> Pixels {
+    let start = row_height * row;
+    let end = start + row_height;
+    if start < top || row_height > height {
+        start
+    } else {
+        top.max(end - height)
+    }
+}
+
+fn rows_for_notice(height: Pixels, row_height: Pixels) -> usize {
+    (height.to_f64() / row_height.to_f64()).ceil() as usize
 }
 
 impl Desktop {
@@ -124,628 +188,595 @@ impl Desktop {
         if let Some(snapshot) = &self.snapshot {
             self.library.project(&snapshot.products);
         }
-        self.library_scroll
-            .scroll_to_item_strict(0, ScrollStrategy::Top);
-        self.grid_scroll
-            .scroll_to_item_strict(0, ScrollStrategy::Top);
-        self.pending_game_focus = None;
         cx.notify();
     }
 
+    fn reconcile_roving(&mut self) -> bool {
+        let rows = &self.library.rows;
+        let snapshot = self.snapshot.as_ref();
+        self.roving.reconcile(rows.len(), |index| {
+            let row = *rows.get(index)?;
+            snapshot?.products.get(row).map(|game| game.id.clone())
+        })
+    }
+
+    fn result_product(&self, index: usize) -> Option<&Product> {
+        let row = *self.library.rows.get(index)?;
+        self.snapshot.as_ref()?.products.get(row)
+    }
+
     fn library_index(&self, id: &StoreProductId) -> Option<usize> {
+        if self
+            .result_product(self.roving.index)
+            .is_some_and(|game| &game.id == id)
+        {
+            return Some(self.roving.index);
+        }
         let snapshot = self.snapshot.as_ref()?;
         self.library
             .rows
             .iter()
-            .position(|&row| snapshot.products[row].id == *id)
+            .position(|&row| &snapshot.products[row].id == id)
     }
 
-    pub(super) fn move_game_focus(
-        &mut self,
-        from: &StoreProductId,
-        columns: usize,
-        event: &KeyDownEvent,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        let key = event.keystroke.key.as_str();
-        if self.is_busy()
-            || event.keystroke.modifiers != Default::default()
-            || !matches!(key, "up" | "down" | "home" | "end" | "left" | "right")
-            || (!self.grid && matches!(key, "left" | "right"))
-        {
+    pub(super) fn is_active_result(&self, id: &StoreProductId) -> bool {
+        self.roving.id.as_ref() == Some(id)
+    }
+
+    fn results_scroll(&self, layout: ResultsLayout) -> &UniformListScrollHandle {
+        if layout.grid.is_some() {
+            &self.grid_scroll
+        } else {
+            &self.library_scroll
+        }
+    }
+
+    fn reveal_result(&self, index: usize, layout: ResultsLayout) {
+        let handle = self.results_scroll(layout);
+        let row = index / layout.columns();
+        let base = handle.0.borrow().base_handle.clone();
+        let height = base.bounds().size.height;
+        if height <= px(0.) {
+            handle.scroll_to_item(row, ScrollStrategy::Nearest);
             return;
         }
-        cx.stop_propagation();
-        let Some(snapshot) = &self.snapshot else {
-            return;
-        };
-        let Some(current) = self.library_index(from) else {
-            return;
-        };
-        let Some(next) = adjacent_game(current, self.library.rows.len(), columns, key) else {
-            return;
-        };
-        let id = snapshot.products[self.library.rows[next]].id.clone();
-        self.focus_library_game(id, window, cx);
+        let available = (height - self.library_notice_height).max(px(1.));
+        let offset = reveal_offset(-base.offset().y, available, row, layout.row_height());
+        let total_rows = self.library.rows.len().div_ceil(layout.columns())
+            + rows_for_notice(self.library_notice_height, layout.row_height());
+        let max_offset = (layout.row_height() * total_rows - height).max(px(0.));
+        base.set_offset(point(px(0.), -offset.min(max_offset)));
     }
 
-    fn select_game(
+    pub(crate) fn reveal_focused_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reconcile_roving();
+        let _design_frame = begin_frame(window, self.high_contrast, cx);
+        if keyboard(cx)
+            && let Some(layout) = self.roving.layout.filter(|_| !self.library.rows.is_empty())
+        {
+            self.reveal_result(self.roving.index, layout);
+            window.refresh();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn change_view(&mut self, grid: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.grid == grid {
+            return;
+        }
+        self.grid = grid;
+        cx.notify();
+    }
+
+    fn reflow_results(&mut self, previous: ResultsLayout, layout: ResultsLayout) {
+        if previous == layout {
+            return;
+        }
+        let count = self.library.rows.len();
+        let base = self.results_scroll(previous).0.borrow().base_handle.clone();
+        let top = -base.offset().y;
+        if previous.grid.is_some() != layout.grid.is_some() {
+            self.roving.reflow_anchor = None;
+            if let Some(anchor) = ScrollAnchor::capture(top, previous, count) {
+                self.results_scroll(layout)
+                    .scroll_to_item_strict(anchor.index / layout.columns(), ScrollStrategy::Top);
+            }
+        } else if previous.columns() != layout.columns()
+            || previous.row_height() != layout.row_height()
+        {
+            // Reuse the same product through successive resize frames, even if a
+            // previous reflow moved it away from the first column. User scrolling
+            // establishes a new anchor. GPUI clamps the offset to the new extent.
+            let anchor = self
+                .roving
+                .reflow_anchor
+                .filter(|(anchor, requested)| {
+                    anchor.index < count
+                        && (top - (*requested).min(base.max_offset().y)).abs() < px(0.01)
+                })
+                .map(|(anchor, _)| anchor)
+                .or_else(|| ScrollAnchor::capture(top, previous, count));
+            self.roving.reflow_anchor = anchor.map(|anchor| {
+                let top = anchor.top(layout);
+                base.set_offset(point(px(0.), -top));
+                (anchor, top)
+            });
+        }
+    }
+
+    fn reveal_after_layout(&self, window: &Window, cx: &Context<Self>) {
+        let view = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                if !this.library_results_focus.is_focused(window) {
+                    return;
+                }
+                this.reveal_focused_result(window, cx);
+            });
+        });
+    }
+
+    fn activate_result(
         &mut self,
         id: &StoreProductId,
-        checked: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let removed_focus = (self.library.added_to_steam(id) == Some(checked)
-            && self.library.selected_only
-            && self
-                .game_focus
-                .get(id)
-                .is_some_and(|focus| focus.is_focused(window)))
-        .then(|| self.library_index(id))
-        .flatten();
         if self.is_busy() {
             return;
         }
+        if let Some(index) = self.library_index(id) {
+            self.roving.index = index;
+            self.roving.id = Some(id.clone());
+            self.open_game_details(id, window, cx);
+            window.focus(&self.library_results_focus, cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_result(&mut self, id: &StoreProductId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_busy() || self.library.added_to_steam(id).is_none() {
+            return;
+        }
+        if let Some(index) = self.library_index(id) {
+            self.roving.index = index;
+            self.roving.id = Some(id.clone());
+        }
+        window.focus(&self.library_results_focus, cx);
         self.clear_footer_success(cx);
+        let checked = !self.library.checked(id);
         self.library.set_checked(id, checked);
+        self.invalidate_preview();
         if self.library.selected_only {
             self.update_library_projection(cx);
-        }
-        if let Some(index) = removed_focus {
-            if let Some(id) = self.snapshot.as_ref().and_then(|snapshot| {
-                let index = index.min(self.library.rows.len().saturating_sub(1));
-                self.library
-                    .rows
-                    .get(index)
-                    .map(|&row| snapshot.products[row].id.clone())
-            }) {
-                self.focus_library_game(id, window, cx);
-            } else {
-                self.search.update(cx, |input, cx| input.focus(window, cx));
-            }
         }
         cx.notify();
     }
 
-    fn current_library_width(&self, window: &Window) -> Pixels {
-        let width = window.viewport_size().width;
-        if width >= px(INLINE_DETAILS_MIN_WIDTH) && self.current_product().is_some() {
-            width - px(DETAILS_WIDTH)
-        } else {
-            width
+    fn results_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.modified() || self.is_busy() {
+            return;
         }
-    }
-
-    fn focus_library_game(&mut self, id: StoreProductId, window: &Window, cx: &mut Context<Self>) {
-        if self.reveal_library_game(&id, self.current_library_width(window)) {
-            self.pending_game_focus = Some(id);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn reveal_focused_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if window.last_input_was_keyboard()
-            && let Some((id, _)) = self
-                .game_focus
-                .iter()
-                .find(|(_, focus)| focus.is_focused(window))
-            && self.reveal_library_game(id, self.current_library_width(window))
-        {
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn reveal_library_game(&self, id: &StoreProductId, width: Pixels) -> bool {
-        let Some(index) = self.library_index(id) else {
-            return false;
+        let Some(layout) = self.roving.layout else {
+            return;
         };
-        if self.grid {
-            let (columns, card_width) = grid_metrics(f32::from(library_content_width(width)));
-            scroll_to_result(
-                &self.grid_scroll,
-                index / columns,
-                self.grid_row_height(card_width),
-                self.library_notice_height,
-            );
-        } else {
-            scroll_to_result(
-                &self.library_scroll,
-                index,
-                px(LIST_ROW_HEIGHT),
-                self.library_notice_height,
-            );
+        self.reconcile_roving();
+        let Some(id) = self
+            .result_product(self.roving.index)
+            .map(|game| game.id.clone())
+        else {
+            return;
+        };
+        let key = event.keystroke.key.as_str();
+        if layout.grid.is_none() && matches!(key, "left" | "right") {
+            return;
         }
-        true
-    }
-
-    pub(super) fn inspect_button(
-        &self,
-        product: &Product,
-        tab_stop: bool,
-        cx: &Context<Self>,
-    ) -> BareButton {
-        let id = product.id.clone();
-        BareButton::new("game-details")
-            .track_focus(&self.game_focus[&id].details)
-            .tab_stop(tab_stop)
-            .accessibility_label(format!(
-                "Details for {}, {}, {}, {}",
-                product.title,
-                self.displayed_stores(product).into_iter().flatten().map(store_name).collect::<Vec<_>>().join(" and "),
-                self.library.installation(product),
-                added_label(self.added_to_steam(&id)),
-            ))
-            .disabled(self.is_busy())
-            .on_click(cx.listener(move |this, event, window, cx| {
-                if matches!(event, ClickEvent::Keyboard(click) if click.button == KeyboardButton::Space) {
-                    let selected = !this.library.checked(&id);
-                    this.select_game(&id, selected, window, cx);
-                } else {
-                    this.open_game_details(&id, window, cx);
+        match key {
+            "space" if !event.is_held => {
+                self.reveal_result(self.roving.index, layout);
+                self.toggle_result(&id, window, cx);
+            }
+            "enter" if !event.is_held => self.activate_result(&id, window, cx),
+            "space" | "enter" => {}
+            _ => {
+                let height = self
+                    .results_scroll(layout)
+                    .0
+                    .borrow()
+                    .base_handle
+                    .bounds()
+                    .size
+                    .height
+                    - self.library_notice_height;
+                let page_rows = (height.to_f64() / layout.row_height().to_f64()).floor() as usize;
+                let Some(index) = move_index(
+                    self.roving.index,
+                    self.library.rows.len(),
+                    layout.columns(),
+                    page_rows.max(1),
+                    key,
+                ) else {
+                    return;
+                };
+                if let Some(id) = self.result_product(index).map(|game| game.id.clone()) {
+                    self.roving.index = index;
+                    self.roving.id = Some(id);
+                    self.reveal_result(index, layout);
+                    cx.notify();
                 }
-            }))
+            }
+        }
+        window.prevent_default();
+        cx.stop_propagation();
     }
 
-    pub(super) fn game_checkbox(
+    pub(crate) fn result_steam_status(&self, id: &StoreProductId) -> &'static str {
+        match self.library.selected.get(id) {
+            Some(ShortcutIntent::Add) => "Pending addition",
+            Some(ShortcutIntent::Remove { .. }) => "Pending removal",
+            None => management_status(self.added_to_steam(id)),
+        }
+    }
+
+    pub(super) fn pending_result_icon(&self, id: &StoreProductId) -> Option<Icon> {
+        let icon = match self.library.selected.get(id)? {
+            ShortcutIntent::Add => IconName::CirclePlus,
+            ShortcutIntent::Remove { .. } => IconName::CircleMinus,
+        };
+        Some(Icon::new(icon).size(px(16.)))
+    }
+
+    pub(super) fn result_target(
         &self,
-        product: &Product,
-        on_cover: bool,
-        tab_stop: bool,
+        item: &ResultItem<'_>,
+        window: &Window,
         cx: &Context<Self>,
-    ) -> SelectionCheckbox {
-        let colors = Palette::read(cx);
-        let id = product.id.clone();
-        let selected = self.library.checked(&id);
-        let intent = self.library.intent(&id);
-        let disabled = self.is_busy() || intent.is_none();
-        let action = match intent {
-            Some(_) => "Include in Steam",
-            None => "Select",
-        };
-        let view = cx.entity().downgrade();
-        let (size, radius, edge, fill, focus) = if on_cover {
-            (
-                22.,
-                6.,
-                white().opacity(0.76),
-                black().opacity(0.76),
-                white(),
+    ) -> Stateful<Div> {
+        let game = item.product;
+        let id = game.id.clone();
+        let stores = self
+            .library
+            .displayed_stores(&id)
+            .into_iter()
+            .flatten()
+            .map(store_name)
+            .collect::<Vec<_>>()
+            .join(" and ");
+        let installation = Filter::from_installation(self.library.installation(game)).name();
+        let steam = self.result_steam_status(&id);
+        let tooltip = if steam == management_status(Some(true)) {
+            format!(
+                "{} · {installation} · {steam}\n{MANAGED_SHORTCUT_HINT}",
+                game.title
             )
         } else {
-            (
-                16.,
-                4.,
-                colors.text.opacity(0.55),
-                colors.surface,
-                colors.ring,
-            )
+            format!("{} · {installation} · {steam}", game.title)
         };
-        let hover = if on_cover {
-            white().opacity(0.18)
+        let inspected = if self.library.focused.as_ref() == Some(&id) {
+            " Details open."
         } else {
-            colors.accent.opacity(0.10)
+            ""
         };
-        let indicator = CheckboxIndicator::new()
-            .size(px(size))
-            .rounded(px(radius))
-            .border_1()
-            .border_color(edge)
-            .bg(fill)
-            .flex()
-            .items_center()
-            .justify_center()
-            .checked(selected)
-            .disabled(disabled)
-            .styles(|style| {
-                style
-                    .checked(|style| style.bg(colors.accent).border_color(colors.accent))
-                    .disabled(|style| style.opacity(0.55))
+        let description = format!("{stores}. {installation}. {steam}.{inspected}");
+        let active = self.library_results_focus.is_focused(window) && self.is_active_result(&id);
+        div()
+            .id(format!("details:{}", id.as_str()))
+            .role(Role::Button)
+            .aria_label(game.title.clone())
+            .aria_description(description)
+            .aria_keyshortcuts("Enter")
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .when(active, |target| target.aria_active_descendant())
+            .when(!self.is_busy(), |target| {
+                target
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.activate_result(&id, window, cx);
+                    }))
             })
-            .children(selected.then(|| {
-                Icon::new(IconName::Check)
-                    .size(px(if on_cover { 16. } else { 12. }))
-                    .text_color(colors.accent_text)
-            }));
-        let checkbox = SelectionCheckbox::new("game-selection")
-            .track_focus(&self.game_focus[&id].checkbox)
-            .tab_stop(tab_stop)
-            .size(px(32.))
+    }
+
+    pub(super) fn result_checkbox(
+        &self,
+        item: &ResultItem<'_>,
+        over_cover: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let game = item.product;
+        let id = game.id.clone();
+        let enabled = !self.is_busy() && self.added_to_steam(&id).is_some();
+        let checked = self.library.checked(&id);
+        let marked = self.library.selected.contains_key(&id);
+        let tokens = Tokens::read(cx);
+        let colors = Palette::read(cx);
+        div()
+            .id(format!("steam-selection:{}", id.as_str()))
+            .role(Role::CheckBox)
+            .aria_label(format!("Include {} in Steam", game.title))
+            .aria_description(if enabled {
+                self.result_steam_status(&id)
+            } else {
+                "Locked — Steam selection unavailable"
+            })
+            .aria_keyshortcuts("Space")
+            .aria_toggled(if checked {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .size(px(28.))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(8.))
-            .focus_visible(|style| {
-                style
-                    .bg(if on_cover {
-                        black().opacity(0.72)
-                    } else {
-                        hover
-                    })
-                    .border_1()
-                    .border_color(focus)
+            .rounded(px(CONTROL))
+            .when(over_cover, |target| {
+                target.bg(tokens.island).block_mouse_except_scroll()
             })
-            .checked(selected)
-            .disabled(disabled)
-            .accessibility_label(format!("{action}: {}", product.title))
-            .on_change(move |state, _, window, cx| {
-                let _ = view.update(cx, |this, cx| {
-                    this.select_game(&id, state == CheckboxState::Checked, window, cx);
-                });
+            .when(enabled, |target| {
+                target
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(tokens.hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.toggle_result(&id, window, cx);
+                    }))
             })
-            .child(if on_cover {
-                indicator.shadow_sm()
-            } else {
-                indicator
-            });
-        if disabled {
-            checkbox
-        } else {
-            checkbox.hover(|style| style.bg(hover))
-        }
-    }
-
-    fn games_view(&self, width: Pixels, cx: &Context<Self>) -> AnyElement {
-        if self.library.rows.is_empty() {
-            let has_library = self
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| !snapshot.products.is_empty());
-            let text = if self.is_busy() && self.snapshot.is_none() {
-                "Reading your library…"
-            } else if has_library {
-                "No games match your search and filters."
-            } else {
-                "No games found. Check Settings → Stores."
-            };
-            return div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(quiet(text, cx))
-                .children((has_library && !self.is_busy()).then(|| {
-                    Button::new("clear-library-filters")
-                        .small()
-                        .ghost()
-                        .label("Reset search and filters")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.library.stores.clear();
-                            this.library.filter = Filter::All;
-                            this.library.steam_filter = SteamFilter::All;
-                            this.library.query.clear();
-                            this.library.selected_only = false;
-                            this.search.update(cx, |input, cx| {
-                                input.set_value("", window, cx);
-                                input.focus(window, cx);
-                            });
-                            this.update_library_projection(cx);
-                        }))
-                }))
-                .into_any_element();
-        }
-        let entity = cx.entity();
-        let grid = self.grid;
-        let (columns, card_width) = if grid {
-            grid_metrics(f32::from(width))
-        } else {
-            (1, 0.)
-        };
-        let game_rows = self.library.rows.len().div_ceil(columns);
-        let row_height = if grid {
-            self.grid_row_height(card_width)
-        } else {
-            px(LIST_ROW_HEIGHT)
-        };
-        // The notice overlays live rows. Add enough scroll space to bring the last row above it.
-        let trailing_rows = notice_scroll_rows(self.library_notice_height, row_height);
-        let scroll = if grid {
-            &self.grid_scroll
-        } else {
-            &self.library_scroll
-        };
-        let list = uniform_list(
-            if grid { "library-grid" } else { "library-list" },
-            game_rows + trailing_rows,
-            move |range, window, cx| {
-                if range.is_empty() {
-                    return Vec::new();
-                }
-                entity.update(cx, |this, cx| {
-                    let Some(snapshot) = &this.snapshot else {
-                        return Vec::new();
-                    };
-                    let products = &snapshot.products;
-                    let visible = (range.start * columns).min(this.library.rows.len())
-                        ..(range.end * columns).min(this.library.rows.len());
-                    let needed = this.library.rows[visible.clone()]
-                        .iter()
-                        .map(|&index| products[index].id.clone())
-                        .collect::<Vec<_>>();
-                    for id in &needed {
-                        this.game_focus
-                            .entry(id.clone())
-                            .or_insert_with(|| GameFocus {
-                                details: cx.focus_handle(),
-                                checkbox: cx.focus_handle(),
-                            });
-                    }
-                    let pending = this
-                        .pending_game_focus
-                        .as_ref()
-                        .filter(|id| needed.contains(id));
-                    let focused = needed
-                        .iter()
-                        .find(|id| this.game_focus[*id].is_focused(window));
-                    if let Some(game) = pending.or(focused) {
-                        this.library_tab_game = Some(game.clone());
-                    }
-                    // Only one game's controls are in the Tab sequence. Arrow keys move
-                    // that pair across the virtualized collection, including offscreen games.
-                    let tab_game = this
-                        .library_tab_game
-                        .as_ref()
-                        .filter(|id| needed.contains(id))
-                        .or_else(|| needed.first())
-                        .cloned();
-                    if let Some(pending) = pending {
-                        let focus = this.game_focus[pending].details.clone();
-                        this.pending_game_focus = None;
-                        window.defer(cx, move |window, cx| window.focus(&focus, cx));
-                    }
-                    let artwork = this.library.rows[visible]
-                        .iter()
-                        .map(|&index| {
-                            let product = &products[index];
-                            (product.id.clone(), product.title.clone())
-                        })
-                        .collect();
-                    let slot = if grid {
-                        ArtworkSlot::Portrait
-                    } else {
-                        ArtworkSlot::Icon
-                    };
-                    this.defer_library_art(slot, artwork, window, cx);
-                    let snapshot = this
-                        .snapshot
-                        .clone()
-                        .expect("visible products require snapshot");
-                    range
-                        .map(|row| {
-                            if row >= game_rows {
-                                return div().h(row_height).into_any_element();
-                            }
-                            let indices = &this.library.rows
-                                [row * columns..((row + 1) * columns).min(this.library.rows.len())];
-                            let products = &snapshot.products;
-                            if grid {
-                                div()
-                                    .flex()
-                                    .gap(px(CARD_GAP))
-                                    .pb(px(CARD_GAP))
-                                    .children(indices.iter().map(|&index| {
-                                        let product = &products[index];
-                                        this.game_card(
-                                            product,
-                                            GridLayout {
-                                                columns,
-                                                width: card_width,
-                                            },
-                                            tab_game.as_ref() == Some(&product.id),
-                                            window,
-                                            cx,
-                                        )
-                                    }))
-                                    .into_any_element()
-                            } else {
-                                let product = &products[indices[0]];
-                                this.library_row(
-                                    product,
-                                    width,
-                                    tab_game.as_ref() == Some(&product.id),
-                                    cx,
-                                )
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                })
-            },
-        )
-        .track_scroll(scroll)
-        // The inset scrolls with the rows. The list still clips at the toolbar edge.
-        .pt_3()
-        .size_full();
-        div()
-            .flex()
-            .size_full()
-            .track_focus(&self.library_results_focus)
-            .child(div().flex_1().min_w_0().h_full().child(list))
             .child(
                 div()
-                    .relative()
-                    .w(px(SCROLL_GUTTER))
-                    .h_full()
-                    .flex_shrink_0()
-                    .child(
-                        Scrollbar::vertical(scroll)
-                            .viewport_from_layout()
-                            .mode(ScrollbarMode::Always),
-                    ),
+                    .size(px(18.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(crate::desktop::design::SMALL))
+                    .border_1()
+                    .border_color(if marked || checked {
+                        tokens.primary
+                    } else {
+                        colors.muted
+                    })
+                    .bg(if checked {
+                        tokens.primary
+                    } else {
+                        tokens.island
+                    })
+                    .opacity(if enabled { 1. } else { 0.55 })
+                    .when(checked, |box_| {
+                        box_.child(
+                            Icon::new(IconName::Check)
+                                .size(px(13.))
+                                .text_color(colors.accent_text),
+                        )
+                    }),
             )
-            .into_any_element()
     }
 
-    pub fn render_library(
+    fn virtual_rows(
+        &mut self,
+        range: Range<usize>,
+        layout: ResultsLayout,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let _design_frame = begin_frame(window, self.high_contrast, cx);
+        let columns = layout.columns();
+        let total = self.library.rows.len();
+        let row_height = layout.row_height();
+        let mut artwork = Vec::new();
+        let elements = range
+            .map(|row| {
+                let first = (row * columns).min(total);
+                if first == total {
+                    return div().h(row_height).into_any_element();
+                }
+                let last = (first + columns).min(total);
+                let items = (first..last).filter_map(|index| {
+                    let product = self.result_product(index)?;
+                    artwork.push((product.id.clone(), product.title.clone()));
+                    Some(ResultItem { product, index })
+                });
+                let band = div().w_full().h(row_height).px(px(INSET));
+                if let Some(grid) = layout.grid {
+                    // Fractional tracks distribute device-pixel rounding across
+                    // the row and keep the unused tracks on the right.
+                    band.grid()
+                        .grid_cols(grid.columns as u16)
+                        .gap(px(GAP))
+                        .py(px(GAP / 2.))
+                        .id(("cover-row", row))
+                        .role(Role::Row)
+                        .aria_row_index(row)
+                        .children(items.map(|item| self.game_card(&item, grid, window, cx)))
+                        .into_any_element()
+                } else {
+                    band.flex()
+                        .pt(px(4.))
+                        .children(items.map(|item| self.library_row(&item, window, cx)))
+                        .into_any_element()
+                }
+            })
+            .collect();
+        self.defer_library_art(layout.slot(), artwork, window, cx);
+        elements
+    }
+
+    pub(crate) fn render_library(
         &mut self,
         width: Pixels,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let colors = Palette::read(cx);
-        let viewport_width = library_content_width(width);
-        let notice = self.library_notice(cx);
-        if notice.is_none() {
-            self.library_notice_height = px(0.);
-        }
-        let view = cx.entity().downgrade();
-        div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .bg(colors.background)
-                    .pl(px(LIBRARY_PADDING))
-                    .pr(px(LIBRARY_PADDING - SCROLL_GUTTER))
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .relative()
-                            .flex_1()
-                            .min_h_0()
-                            .child(self.games_view(viewport_width, cx))
-                            .children(notice.map(|notice| {
-                                div()
-                                    .absolute()
-                                    .left(px(-LIBRARY_PADDING))
-                                    .right(px(SCROLL_GUTTER))
-                                    .bottom_0()
-                                    .child(notice)
-                                    .on_children_prepainted(move |bounds, _, cx| {
-                                        if let Some(bounds) = bounds.first() {
-                                            let _ = view.update(cx, |this, cx| {
-                                                if this.library_notice_height != bounds.size.height
-                                                {
-                                                    this.library_notice_height = bounds.size.height;
-                                                    cx.notify();
-                                                }
-                                            });
-                                        }
-                                    })
-                            })),
-                    ),
+    ) -> impl IntoElement + use<> {
+        let grid = self.grid.then(|| {
+            // The island border rounds to at least one physical pixel.
+            let border = window
+                .pixel_snap(px(1.))
+                .max(px(1. / window.scale_factor()));
+            let inset = window.pixel_snap(px(INSET));
+            let gutter = window.pixel_snap(px(SCROLL_GUTTER));
+            let usable = (window.pixel_snap(width) - (border + inset) * 2. - gutter).max(px(1.));
+            GridLayout::new(
+                usable,
+                self.settings.cover_size.preferred_width(),
+                self.settings.show_grid_titles,
+                window.pixel_snap(px(GAP)),
             )
-            .child(self.library_footer(window, cx))
-    }
-
-    fn library_footer(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let colors = Palette::read(cx);
-        let visible_selected = self.snapshot.as_ref().map_or(0, |snapshot| {
-            self.library
-                .rows
-                .iter()
-                .filter(|&&index| {
-                    self.library
-                        .selected
-                        .contains_key(&snapshot.products[index].id)
-                })
-                .count()
         });
-        let selected = self.library.selected.len();
-        let hidden = selected.saturating_sub(visible_selected);
-        let busy = self.is_busy();
-        let status = self.render_footer_status(hidden, window, cx);
-        div()
+        let layout = ResultsLayout::new(grid, |height| window.pixel_snap(height));
+        if let Some(previous) = self.roving.layout.replace(layout) {
+            self.reflow_results(previous, layout);
+        }
+        if self.reconcile_roving() {
+            self.roving.reflow_anchor = None;
+            if self.library_results_focus.is_focused(window) {
+                self.reveal_after_layout(window, cx);
+            }
+        }
+        if self.library.rows.is_empty() {
+            self.roving.reflow_anchor = None;
+        }
+
+        let palette = Palette::read(cx);
+        let notice = self.library_notice(cx);
+        let notice_height = if notice.is_some() {
+            self.library_notice_height
+        } else {
+            px(0.)
+        };
+        self.library_notice_height = notice_height;
+        let count = self.library.rows.len();
+        let mut results = div()
+            .id("library-results")
+            .role(if self.grid { Role::Grid } else { Role::List })
+            .aria_label(if self.grid {
+                "Library grid"
+            } else {
+                "Library list"
+            })
+            .aria_description(
+                "Use arrows to browse, Space to change Steam selection, and Enter for details.",
+            )
+            .track_focus(&self.library_results_focus)
+            .tab_stop(true)
+            .on_key_down(cx.listener(Self::results_key))
             .flex()
-            .flex_wrap()
-            .flex_shrink_0()
-            .items_center()
-            .gap_2()
-            .px(px(LIBRARY_PADDING))
-            .py_2()
-            .min_h(px(48.))
-            .bg(self.chrome_fill(&colors))
-            .border_t_1()
-            .border_color(colors.line)
-            .child(status)
-            .children((hidden > 0 || self.library.selected_only).then(|| {
-                self.chrome_button(Button::new("show-selected"))
-                    .small()
-                    .label(if self.library.selected_only {
-                        "Show results"
-                    } else {
-                        "Show selected"
-                    })
-                    .disabled(busy)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.library.selected_only = !this.library.selected_only;
-                        this.update_library_projection(cx);
-                    }))
-            }))
-            .child(
-                self.chrome_button(Button::new("select-all"))
-                    .small()
-                    .label("Add results")
-                    .disabled(
-                        busy || self.library.managed.is_none()
-                            || self.snapshot.as_ref().is_none_or(|snapshot| {
-                                self.library.rows.iter().all(|&index| {
-                                    self.library.checked(&snapshot.products[index].id)
-                                        || self.library.added_to_steam(&snapshot.products[index].id)
-                                            != Some(false)
-                                })
-                            }),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.clear_footer_success(cx);
-                        if let Some(snapshot) = &this.snapshot {
-                            let ids: Vec<_> = this
-                                .library
-                                .rows
-                                .iter()
-                                .map(|&index| snapshot.products[index].id.clone())
-                                .collect();
-                            for id in ids {
-                                if this.library.added_to_steam(&id) == Some(false) {
-                                    this.library.set_checked(&id, true);
-                                }
-                            }
-                        }
-                        cx.notify();
-                    })),
-            )
-            .child(
-                self.chrome_button(Button::new("select-none"))
-                    .small()
-                    .label("Clear")
-                    .accessibility_label("Clear selection")
-                    .disabled(busy || selected == 0)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.library.selected.clear();
-                        this.clear_footer_success(cx);
-                        if this.library.selected_only {
-                            this.library.selected_only = false;
-                            this.update_library_projection(cx);
-                        }
-                        cx.notify();
-                    })),
-            )
-            .children(
-                (selected > 0 && self.restart_note_shown())
-                    .then(|| quiet("Steam will restart", cx)),
-            )
-            .child(
-                Button::new("apply-shortcuts")
-                    .small()
-                    .primary()
-                    .label("Apply")
-                    .track_focus(&self.apply_focus)
-                    .disabled(!self.can_apply_shortcuts())
-                    .on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.apply_selected_shortcuts(window, cx)
+            .flex_1()
+            .min_h_0()
+            .min_w_0();
+
+        if count == 0 {
+            let (icon, title, hint) = if self.snapshot.is_none() && self.is_busy() {
+                (IconName::LibraryBig, "Loading your library…", "")
+            } else if self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| !snapshot.products.is_empty())
+            {
+                (
+                    IconName::Search,
+                    "No matching games",
+                    "Try another search or adjust your filters.",
+                )
+            } else {
+                (
+                    IconName::LibraryBig,
+                    "No games found",
+                    "Check your stores in Settings, then refresh.",
+                )
+            };
+            results = ring(results, CONTROL, cx)
+                .m(px(crate::desktop::design::RING_EXTENT))
+                .bg(Tokens::read(cx).island)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .justify_center()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(INSET))
+                        .text_center()
+                        .child(Icon::new(icon).size(px(28.)).text_color(palette.muted))
+                        .child(div().font_semibold().child(title))
+                        .when(!hint.is_empty(), |empty| {
+                            empty.child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(palette.muted)
+                                    .child(hint),
+                            )
                         }),
-                    ),
-            )
+                );
+        } else {
+            if self.grid {
+                results = results
+                    .aria_row_count(count.div_ceil(layout.columns()))
+                    .aria_column_count(layout.columns());
+            }
+            let scroll = self.results_scroll(layout).clone();
+            let rows = count.div_ceil(layout.columns())
+                + rows_for_notice(notice_height, layout.row_height());
+            let rows_view = cx.processor(move |this, range, window, cx| {
+                this.virtual_rows(range, layout, window, cx)
+            });
+            results = results
+                .child(
+                    uniform_list(
+                        if self.grid { "cover-rows" } else { "list-rows" },
+                        rows,
+                        rows_view,
+                    )
+                    .track_scroll(&scroll)
+                    .flex_1()
+                    .h_full()
+                    .min_w_0(),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .w(px(SCROLL_GUTTER))
+                        .h_full()
+                        .flex_shrink_0()
+                        .child(
+                            Scrollbar::vertical(&scroll)
+                                .viewport_from_layout()
+                                .mode(ScrollbarMode::Always),
+                        ),
+                );
+        }
+
+        let entity = cx.entity().downgrade();
+        div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(results)
+            .children(notice.map(|notice| {
+                div()
+                    .absolute()
+                    .left_0()
+                    .right(px(SCROLL_GUTTER))
+                    .bottom_0()
+                    .max_w(px(NOTICE_WIDTH))
+                    .on_children_prepainted(move |children, window, cx| {
+                        let height = children.first().map_or(px(0.), |bounds| bounds.size.height);
+                        let entity = entity.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = entity.update(cx, |this, cx| {
+                                if this.library_notice_height != height {
+                                    this.library_notice_height = height;
+                                    if this.library_results_focus.is_focused(window) {
+                                        this.reveal_after_layout(window, cx);
+                                    }
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    })
+                    .child(notice)
+            }))
     }
 }
 
@@ -756,75 +787,97 @@ pub(crate) fn store_name(store: &str) -> &str {
         .map_or(store, |entry| entry.name)
 }
 
-pub(super) fn installed_check() -> impl IntoElement {
-    const LABEL: &str = "Downloaded";
-    div()
-        .id("installation-check")
-        .flex()
-        .role(Role::Image)
-        .aria_label(LABEL)
-        .tooltip(|window, cx| Tooltip::new(LABEL).build(window, cx))
-        .child(Icon::new(IconName::Download).size(px(14.)))
-}
-
-fn added_label(added: Option<bool>) -> &'static str {
-    match added {
-        Some(true) => "Added to Steam",
-        Some(false) => "Not added to Steam",
-        None => "Steam status unavailable",
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::grid::MIN_CARD_WIDTH;
-    use super::{
-        CARD_GAP, UniformListScrollHandle, adjacent_game, grid_metrics, notice_scroll_rows, px,
-        scroll_to_result,
-    };
+    use super::*;
 
     #[test]
-    fn floating_notice_adds_enough_scroll_space_for_the_last_game() {
-        assert_eq!(notice_scroll_rows(px(0.), px(44.)), 0);
-        assert_eq!(notice_scroll_rows(px(88.), px(44.)), 2);
-        assert_eq!(notice_scroll_rows(px(89.), px(44.)), 3);
-        assert_eq!(notice_scroll_rows(px(89.), px(252.)), 1);
+    fn roving_keeps_identity_after_sort_and_uses_the_nearest_surviving_index() {
+        let [a, b, c] = ["a", "b", "c"].map(|name| StoreProductId::new("epic", name).unwrap());
+        let mut cursor = Roving {
+            id: Some(b.clone()),
+            index: 1,
+            ..Roving::default()
+        };
+        let reordered = [c.clone(), a.clone(), b.clone()];
+        assert!(cursor.reconcile(reordered.len(), |index| reordered.get(index).cloned()));
+        assert_eq!((cursor.index, cursor.id.clone()), (2, Some(b.clone())));
+        assert!(!cursor.reconcile(0, |_| None));
+        assert_eq!(cursor.id, Some(b));
+        let filtered = [c.clone(), a.clone()];
+        assert!(cursor.reconcile(filtered.len(), |index| filtered.get(index).cloned()));
+        assert_eq!((cursor.index, cursor.id), (1, Some(a)));
     }
 
     #[test]
-    fn keyboard_scroll_places_the_entire_card_just_above_the_notice() {
-        let scroll = UniformListScrollHandle::new();
-        scroll
-            .0
-            .borrow_mut()
-            .last_item_size
-            .get_or_insert_default()
-            .item
-            .height = px(400.);
-        scroll_to_result(&scroll, 1, px(300.), px(90.));
-        assert_eq!(scroll.0.borrow().base_handle.offset().y, px(-290.));
+    fn navigation_stays_within_horizontal_edges_and_clamps_to_a_short_last_row() {
+        assert_eq!(move_index(1, 8, 3, 2, "right"), Some(2));
+        assert_eq!(move_index(2, 8, 3, 2, "right"), Some(2));
+        assert_eq!(move_index(3, 8, 3, 2, "left"), Some(3));
+        assert_eq!(move_index(4, 8, 3, 2, "left"), Some(3));
+        assert_eq!(move_index(7, 8, 3, 2, "right"), Some(7));
+        assert_eq!(move_index(5, 8, 3, 2, "down"), Some(7));
+        assert_eq!(move_index(7, 8, 3, 2, "up"), Some(4));
+        assert_eq!(move_index(1, 8, 3, 2, "pagedown"), Some(7));
+        assert_eq!(move_index(7, 8, 3, 2, "pageup"), Some(1));
+        assert_eq!(move_index(3, 8, 3, 2, "home"), Some(0));
+        assert_eq!(move_index(3, 8, 3, 2, "end"), Some(7));
+        assert_eq!(move_index(0, 0, 1, 2, "end"), None);
+    }
+
+    fn grid_layout(width: f32, preferred: f32, captions: bool) -> ResultsLayout {
+        ResultsLayout::new(
+            Some(GridLayout::new(px(width), preferred, captions, px(GAP))),
+            |height| height.round(),
+        )
     }
 
     #[test]
-    fn grid_arrows_respect_row_edges_and_reach_a_short_final_row() {
-        assert_eq!(adjacent_game(4, 12, 5, "right"), None);
-        assert_eq!(adjacent_game(5, 12, 5, "left"), None);
-        assert_eq!(adjacent_game(9, 12, 5, "down"), Some(11));
-        assert_eq!(adjacent_game(11, 12, 5, "down"), None);
-        assert_eq!(adjacent_game(11, 12, 5, "up"), Some(6));
-        assert_eq!(adjacent_game(6, 12, 5, "home"), Some(0));
-        assert_eq!(adjacent_game(6, 12, 5, "end"), Some(11));
+    fn reflow_keeps_the_top_product_and_fraction_through_successive_column_changes() {
+        let initial = grid_layout(602., 152., true);
+        let resized = grid_layout(742., 152., true);
+        let larger_covers = grid_layout(742., 216., true);
+        assert_eq!(
+            (
+                initial.columns(),
+                resized.columns(),
+                larger_covers.columns()
+            ),
+            (4, 5, 3)
+        );
+
+        let top = initial.row_height() * 7.25;
+        let anchor = ScrollAnchor::capture(top, initial, 200).unwrap();
+        assert_eq!(anchor.index, 28);
+        assert!((anchor.top(resized) - resized.row_height() * 5.25).abs() < px(0.001));
+        assert!((anchor.top(larger_covers) - larger_covers.row_height() * 9.25).abs() < px(0.001));
+        assert!((anchor.top(initial) - top).abs() < px(0.001));
+        assert_eq!(
+            move_index(anchor.index, 200, resized.columns(), 2, "down"),
+            Some(33)
+        );
+        assert_eq!(
+            move_index(anchor.index, 200, larger_covers.columns(), 2, "up"),
+            Some(25)
+        );
     }
 
     #[test]
-    fn grid_columns_fit_the_width_left_after_padding_and_scrollbar() {
-        for width in [318., 467.5, 468., 654., 668.5, 1068.] {
-            let (columns, card_width) = grid_metrics(width);
-            let filled = columns as f32 * card_width + (columns - 1) as f32 * CARD_GAP;
-            assert!((filled - width).abs() < 0.01);
-            assert!(card_width >= MIN_CARD_WIDTH);
-        }
-        assert_eq!(grid_metrics(467.5).0, 2);
-        assert_eq!(grid_metrics(468.).0, 3);
+    fn an_anchor_in_notice_space_clamps_to_the_last_real_row() {
+        let layout = grid_layout(602., 152., false);
+        let anchor = ScrollAnchor::capture(layout.row_height() * 4, layout, 9).unwrap();
+        assert_eq!(anchor.index, 8);
+        assert_eq!(anchor.top(layout), layout.row_height() * 2);
+        assert!(ScrollAnchor::capture(px(0.), layout, 0).is_none());
+    }
+
+    #[test]
+    fn reveal_moves_only_until_the_row_fits_and_reserves_notice_space() {
+        assert_eq!(reveal_offset(px(32.), px(100.), 1, px(52.)), px(32.));
+        assert_eq!(reveal_offset(px(32.), px(100.), 0, px(52.)), px(0.));
+        assert_eq!(reveal_offset(px(32.), px(100.), 2, px(52.)), px(56.));
+        assert_eq!(reveal_offset(px(32.), px(30.), 2, px(52.)), px(104.));
+        assert_eq!(rows_for_notice(px(120.), px(52.)), 3);
+        assert_eq!(rows_for_notice(px(0.), px(52.)), 0);
     }
 }

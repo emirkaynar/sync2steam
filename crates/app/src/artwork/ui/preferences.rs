@@ -4,7 +4,6 @@ use std::{collections::BTreeMap, path::PathBuf};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     Disableable, Icon, Selectable, Sizable,
-    button::{Button, ButtonGroup},
     menu::{DropdownMenu, PopupMenuItem},
 };
 use gpui_kit::{Context, IntoElement, ParentElement, Styled, div, px};
@@ -12,6 +11,7 @@ use gpui_kit::{Context, IntoElement, ParentElement, Styled, div, px};
 use sync2steam_core::StoreProductId;
 use sync2steam_steam::ArtworkSlot;
 
+use crate::desktop::controls::button;
 use crate::{
     artwork::SLOTS,
     desktop::Desktop,
@@ -88,24 +88,23 @@ impl Desktop {
                     ))
                     .child(setting_divider(cx))
                     .child(
-                        div().flex().py_1().child(
-                            ButtonGroup::new("artwork-type").small().compact().children(
-                                SLOTS
-                                    .into_iter()
-                                    .zip(["Portrait", "Landscape", "Hero", "Logo", "Icon"])
-                                    .map(|(choice, label)| {
-                                        Button::new(label)
-                                            .label(label)
-                                            .accessibility_label(slot_label(choice))
-                                            .selected(choice == slot)
-                                            .toggled(choice == slot)
-                                            .disabled(disabled)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.preferences_slot = choice;
-                                                cx.notify();
-                                            }))
-                                    }),
-                            ),
+                        div().flex().flex_wrap().gap_2().py_1().children(
+                            SLOTS
+                                .into_iter()
+                                .zip(["Portrait", "Landscape", "Hero", "Logo", "Icon"])
+                                .map(|(choice, label)| {
+                                    button(label, cx)
+                                        .small()
+                                        .label(label)
+                                        .accessibility_label(slot_label(choice))
+                                        .selected(choice == slot)
+                                        .toggled(choice == slot)
+                                        .disabled(disabled)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.preferences_slot = choice;
+                                            cx.notify();
+                                        }))
+                                }),
                         ),
                     )
                     .child(setting_row(
@@ -183,7 +182,7 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let view = cx.entity().downgrade();
-        Button::new(id)
+        button(id, cx)
             .label(label)
             .small()
             .child(Icon::new(IconName::ChevronDown).size(px(12.)))

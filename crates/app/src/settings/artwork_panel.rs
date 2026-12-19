@@ -11,6 +11,7 @@ use gpui_kit::{
 };
 
 use crate::artwork::cache::{ArtworkCachePlan, ArtworkCacheScope};
+use crate::desktop::controls::{button, section_start};
 
 use crate::{
     desktop::shell::{Desktop, Page, live_status, quiet},
@@ -210,7 +211,7 @@ impl Desktop {
         let mut section = setting_group("Artwork cache", cx)
             .child(setting_row(
                 "Use current preferences",
-                Button::new("refresh-downloaded-artwork")
+                button("refresh-downloaded-artwork", cx)
                     .label("Refresh downloaded artwork…")
                     .disabled(disabled || !online || unsaved || refresh_running)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -234,7 +235,7 @@ impl Desktop {
             .child(setting_divider(cx))
             .child(setting_row(
                 "Free local storage",
-                Button::new("open-artwork-cache-clear")
+                button("open-artwork-cache-clear", cx)
                     .label("Clear artwork cache…")
                     .track_focus(&self.artwork_settings.clear_opener)
                     .disabled(disabled || !cache_ready)
@@ -257,7 +258,7 @@ impl Desktop {
             .children((refresh_running && !disabled).then(|| {
                 setting_row(
                     "Artwork refresh in progress",
-                    Button::new("stop-artwork-refresh-in-settings")
+                    button("stop-artwork-refresh-in-settings", cx)
                         .label("Stop refresh")
                         .on_click(cx.listener(|this, _, _, cx| this.stop_cached_art_refresh(cx))),
                 )
@@ -267,7 +268,7 @@ impl Desktop {
             CacheClear::Closed => {}
             CacheClear::Selecting => {
                 section = section.child(
-                    self.cache_clear_panel(cx)
+                    self.cache_clear_panel()
                         .child(quiet("Choose which games to clear. Manual artwork and files published to Steam are kept.", cx))
                         .child(
                             div()
@@ -279,7 +280,7 @@ impl Desktop {
                                     ArtworkCacheScope::All,
                                     ArtworkCacheScope::NotAddedToSteam,
                                 ].map(|scope| {
-                                    Button::new(cache_scope_label(scope))
+                                    button(cache_scope_label(scope), cx)
                                         .label(cache_scope_label(scope))
                                         .disabled(disabled || !cache_ready)
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -292,7 +293,7 @@ impl Desktop {
             CacheClear::Reviewed(plan) => {
                 let has_targets = plan.files > 0;
                 section = section.child(
-                    self.cache_clear_panel(cx)
+                    self.cache_clear_panel()
                         .child(div().font_semibold().child(cache_scope_label(plan.scope)))
                         .child(live_status(
                             "artwork-cache-review-summary",
@@ -315,7 +316,7 @@ impl Desktop {
                                 .gap_2()
                                 .child(self.cache_clear_cancel(disabled, cx))
                                 .child(
-                                    Button::new("change-artwork-cache-scope")
+                                    button("change-artwork-cache-scope", cx)
                                         .label("Change scope")
                                         .disabled(disabled)
                                         .on_click(cx.listener(|this, _, window, cx| {
@@ -325,7 +326,7 @@ impl Desktop {
                                         })),
                                 )
                                 .children(has_targets.then(|| {
-                                    Button::new("confirm-artwork-cache-clear")
+                                    button("confirm-artwork-cache-clear", cx)
                                         .label("Clear downloaded artwork")
                                         .danger()
                                         .disabled(disabled || !cache_ready)
@@ -343,8 +344,8 @@ impl Desktop {
             .gap_4()
             .child(
                 setting_group("Artwork in Steam", cx).child(setting_row(
-                    "Use current preferences for games already added to Steam",
-                    Button::new("apply-steam-artwork-preferences")
+                    "Use current preferences for managed games",
+                    button("apply-steam-artwork-preferences", cx)
                         .label("Apply preferences")
                         .disabled(
                             disabled
@@ -363,20 +364,17 @@ impl Desktop {
             .child(section)
     }
 
-    fn cache_clear_panel(&self, cx: &Context<Self>) -> Stateful<Div> {
-        div()
+    fn cache_clear_panel(&self) -> Stateful<Div> {
+        section_start(div())
             .id("artwork-cache-review")
             .anchor_scroll(Some(self.artwork_settings.clear_anchor.clone()))
             .flex()
             .flex_col()
             .gap_2()
-            .pt_2()
-            .border_t_1()
-            .border_color(crate::desktop::shell::Palette::read(cx).line)
     }
 
     fn cache_clear_cancel(&self, disabled: bool, cx: &Context<Self>) -> Button {
-        Button::new("cancel-artwork-cache-clear")
+        button("cancel-artwork-cache-clear", cx)
             .label("Cancel")
             .accessibility_label("Cancel clearing artwork cache")
             .track_focus(&self.artwork_settings.clear_cancel)
@@ -468,7 +466,7 @@ impl Desktop {
             "Show advanced artwork settings"
         };
         let mut section = div().flex().flex_col().gap_2().child(
-            Button::new("artwork-advanced-settings")
+            button("artwork-advanced-settings", cx)
                 .label("Download tuning")
                 .icon(if open {
                     IconName::ChevronDown
@@ -490,7 +488,7 @@ impl Desktop {
                     .child(self.artwork_limit(ArtworkLimit::Downloads, disabled, cx))
                     .child(
                         div().flex().justify_end().child(
-                            Button::new("restore-artwork-tuning")
+                            button("restore-artwork-tuning", cx)
                                 .label("Restore defaults")
                                 .ghost()
                                 .disabled(disabled)
@@ -523,7 +521,7 @@ impl Desktop {
             .flex_col()
             .child(setting_row(
                 label,
-                Button::new(limit.id())
+                button(limit.id(), cx)
                     .label(saved.to_string())
                     .accessibility_label(format!("{label}, saved value {saved}"))
                     .small()
@@ -559,7 +557,7 @@ impl Desktop {
 fn cache_scope_label(scope: ArtworkCacheScope) -> &'static str {
     match scope {
         ArtworkCacheScope::All => "All games",
-        ArtworkCacheScope::NotAddedToSteam => "Games not added to Steam",
+        ArtworkCacheScope::NotAddedToSteam => "Unmanaged games",
     }
 }
 

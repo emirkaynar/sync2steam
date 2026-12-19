@@ -1,28 +1,27 @@
 use std::{collections::BTreeSet, time::Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::{Scrollbar, ScrollbarMode, StyledExt};
-use gpui_kit::component::{
-    Disableable, Icon, Sizable,
-    button::{Button, ButtonVariants},
-    skeleton::Skeleton,
-};
+use gpui_kit::base::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::{Disableable, Icon, Sizable, button::ButtonVariants, skeleton::Skeleton};
 use gpui_kit::{
     AnyElement, AppContext, Context, Div, InteractiveElement, IntoElement, ObjectFit,
-    ParentElement, Role, StatefulInteractiveElement, Styled, Window, div, point, px, uniform_list,
+    ParentElement, Role, StatefulInteractiveElement, Styled, Window, div, point,
+    prelude::FluentBuilder as _, px, uniform_list,
 };
 
 use sync2steam_steam::ArtworkSlot;
 
 use crate::artwork::{ArtworkCandidate, ArtworkPageCursor};
+use crate::desktop::controls::button;
 use crate::desktop::{
     Desktop,
     appearance::Palette,
+    design::{CONTROL, GAP, INSET, Tokens, hint, ring},
     shell::{notice, quiet},
 };
 
 use super::super::image_preview::image_preview;
-use super::{artwork_tile, artwork_tile_with_fit, read_selected, slot_label};
+use super::{artwork_tile, artwork_tile_with_fit, detail_control, read_selected, slot_label};
 
 impl Desktop {
     pub(super) fn load_candidates(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -212,10 +211,10 @@ impl Desktop {
         div()
             .flex()
             .items_center()
-            .gap_3()
-            .rounded_md()
+            .gap(px(GAP))
+            .rounded(px(CONTROL))
             .p_2()
-            .bg(Palette::read(cx).raised)
+            .bg(Tokens::read(cx).pill)
             .child(artwork_tile(image, cx, 92., 54.))
             .child(
                 div()
@@ -244,10 +243,8 @@ impl Desktop {
             .items_center()
             .justify_between()
             .gap_2()
-            .px_4()
+            .px(px(INSET))
             .py_2()
-            .border_t_1()
-            .border_color(Palette::read(cx).line)
             .child(quiet(
                 if selected {
                     "Image selected"
@@ -257,7 +254,8 @@ impl Desktop {
                 cx,
             ))
             .child(
-                Button::new("commit artwork")
+                button("commit artwork", cx)
+                    .min_h(px(28.))
                     .label(label)
                     .primary()
                     .track_focus(&self.artwork.publish_focus)
@@ -285,13 +283,18 @@ impl Desktop {
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(div().font_semibold().child("Available artwork"))
+                .child(
+                    div()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child("Available artwork"),
+                )
                 .child(
                     div()
                         .flex()
                         .gap_1()
                         .child(
-                            Button::new("automatic-art")
+                            button("automatic-art", cx)
+                                .min_h(px(28.))
                                 .label("Use automatic")
                                 .ghost()
                                 .small()
@@ -305,7 +308,8 @@ impl Desktop {
                                 ),
                         )
                         .child(
-                            Button::new("import-art")
+                            button("import-art", cx)
+                                .min_h(px(28.))
                                 .label("Import file…")
                                 .small()
                                 .disabled(self.is_busy() || self.workspace.is_none())
@@ -327,7 +331,8 @@ impl Desktop {
         }
         let count = self.artwork.candidates.len();
         let more = self.artwork.gallery_next.map(|next| {
-            Button::new("load-more-artwork")
+            button("load-more-artwork", cx)
+                .min_h(px(28.))
                 .label(if self.artwork.gallery_loading {
                     "Loading more artwork…"
                 } else if self.artwork.gallery_error.is_some() {
@@ -354,7 +359,8 @@ impl Desktop {
             }
             if let Some(error) = &self.artwork.gallery_error {
                 return result.child(notice(error.clone(), true, cx)).child(
-                    Button::new("retry-artwork-gallery")
+                    button("retry-artwork-gallery", cx)
+                        .min_h(px(28.))
                         .label("Retry")
                         .small()
                         .on_click(
@@ -366,7 +372,7 @@ impl Desktop {
                 if self.artwork.gallery_loading || self.artwork.details_loading {
                     div()
                         .h(px(118.))
-                        .child(Skeleton::new().size_full().rounded_md())
+                        .child(Skeleton::new().size_full().rounded(px(CONTROL)))
                 } else {
                     div().child(quiet("No available artwork for this slot.", cx))
                 },
@@ -432,17 +438,15 @@ impl Desktop {
         .track_scroll(&self.artwork.gallery_scroll)
         .size_full();
         let keyboard_scroll = self.artwork.gallery_scroll.0.borrow().base_handle.clone();
-        let ring = Palette::read(cx).ring;
+
         result = result.child(
-            div()
-                .id("artwork-gallery-viewport")
+            ring(div().id("artwork-gallery-viewport"), CONTROL, cx)
                 .role(Role::Group)
                 .aria_label("Available artwork. Use arrow keys or Page Up and Page Down to scroll.")
                 .focusable()
                 .tab_stop(true)
                 .border_1()
                 .border_color(gpui_kit::transparent_black())
-                .focus_visible(move |style| style.border_color(ring))
                 .flex()
                 .flex_1()
                 .min_h_0()
@@ -502,7 +506,6 @@ impl Desktop {
         let id = asset.id;
         let current = self.artwork.picked_candidate == Some(id);
         let zoom = asset.clone();
-        let group = format!("candidate-{id}");
         let ready = self.artwork.thumbnails.get(&id).cloned();
         let failed = self.artwork.thumbnail_failed.contains(&id);
         let tile: AnyElement = if let Some((image, arrived)) = ready {
@@ -530,46 +533,73 @@ impl Desktop {
                 )
                 .into_any_element()
         } else {
-            Skeleton::new().size_full().rounded_md().into_any_element()
+            Skeleton::new()
+                .size_full()
+                .rounded(px(CONTROL))
+                .into_any_element()
         };
+        let tokens = Tokens::read(cx);
+        let selection_label = format!(
+            "Select {} image, {} by {} pixels",
+            slot_label(asset.slot),
+            asset.width,
+            asset.height
+        );
+        let disabled = self.is_busy();
+        let select = detail_control(
+            ("candidate-image", id as usize),
+            selection_label,
+            disabled,
+            cx,
+        )
+        .size_full()
+        .px_0()
+        .aria_selected(current)
+        .border_color(if current {
+            tokens.primary
+        } else {
+            tokens.border
+        })
+        .when(current, |control| control.border_2())
+        .child(
+            div()
+                .size_full()
+                .overflow_hidden()
+                .rounded(px(CONTROL))
+                .child(tile),
+        )
+        .when(!disabled, |control| {
+            control.on_click(cx.listener(move |this, _, _, cx| {
+                this.artwork.picked_candidate = Some(id);
+                cx.notify();
+            }))
+        });
+        let preview = detail_control(
+            ("preview-candidate", id as usize),
+            "Preview artwork",
+            disabled,
+            cx,
+        )
+        .w(px(28.))
+        .px_0()
+        .bg(tokens.pill)
+        .child("↗")
+        .when(!disabled, |control| {
+            control.on_click(cx.listener(move |this, _, window, cx| {
+                this.open_candidate_preview(zoom.clone(), window, cx);
+            }))
+        });
         div()
             .relative()
             .w(px(width))
             .h(px(height))
-            .group(group.clone())
+            .child(select)
             .child(
-                gpui_kit::base::Button::new(("candidate-image", id as usize))
-                    .size_full()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(if current { colors.accent } else { colors.line })
-                    .focus_visible(|style| style.border_color(colors.ring))
-                    .accessibility_label(format!(
-                        "Select {} image, {} by {} pixels",
-                        slot_label(asset.slot),
-                        asset.width,
-                        asset.height
-                    ))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.artwork.picked_candidate = Some(id);
-                        cx.notify();
-                    }))
-                    .child(div().size_full().overflow_hidden().rounded_md().child(tile)),
-            )
-            .child(
-                div().absolute().top_1().right_1().child(
-                    Button::new(("preview-candidate", id as usize))
-                        .label("↗")
-                        .tooltip("Preview artwork")
-                        .accessibility_label("Preview artwork")
-                        .xsmall()
-                        .opacity(0.)
-                        .group_hover(group, |style| style.opacity(1.))
-                        .focus_visible(|style| style.opacity(1.))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_candidate_preview(zoom.clone(), window, cx)
-                        })),
-                ),
+                div()
+                    .absolute()
+                    .top_1()
+                    .right_1()
+                    .child(hint(preview, "Preview artwork", cx)),
             )
     }
 }

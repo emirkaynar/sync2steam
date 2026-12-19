@@ -1,8 +1,9 @@
 use super::dialog::{Category, setting_field};
+use crate::desktop::controls::button;
 use crate::desktop::shell::{Desktop, Page, notice, quiet};
 use gpui_kit::component::{
     Disableable, IconName,
-    button::{Button, ButtonVariants},
+    button::ButtonVariants,
     input::{Input, InputContentType},
 };
 use gpui_kit::{Context, Div, ParentElement, Styled, Window, div};
@@ -129,7 +130,7 @@ impl Desktop {
                     .readonly(self.revealing_saved_artwork_key)
                     .disabled(disabled)
                     .suffix(
-                        Button::new("show-artwork-key")
+                        button("show-artwork-key", cx)
                             .icon(if is_masked {
                                 IconName::Eye
                             } else {
@@ -164,7 +165,7 @@ impl Desktop {
                             .flex()
                             .gap_2()
                             .child(
-                                Button::new("clear-key")
+                                button("clear-key", cx)
                                     .label("Clear key")
                                     .ghost()
                                     .disabled(disabled || !matches!(self.key_present, Ok(true)))
@@ -173,7 +174,7 @@ impl Desktop {
                                     })),
                             )
                             .child(
-                                Button::new("save-key")
+                                button("save-key", cx)
                                     .label("Save key")
                                     .disabled(disabled_save)
                                     .on_click(cx.listener(|this, _, window, cx| {

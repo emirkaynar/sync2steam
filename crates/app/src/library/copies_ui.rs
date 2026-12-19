@@ -1,21 +1,21 @@
-use gpui_kit::assets::IconName;
 use gpui_kit::base::input::{InputEvent, InputState};
-use gpui_kit::component::{
-    Disableable, Icon,
-    button::{Button, ButtonVariants},
-    input::Input,
-    menu::{DropdownMenu, PopupMenuItem},
+use gpui_kit::component::{Disableable, button::ButtonVariants, input::Input};
+use gpui_kit::{
+    AppContext, Context, Div, Entity, FocusHandle, ParentElement, Styled, Window, div, px,
 };
-use gpui_kit::{AppContext, Context, Div, Entity, FocusHandle, ParentElement, Styled, Window, div};
 use sync2steam_core::{Product, StoreProductId};
 
 use super::{
     copies::{CopyPreferences, StoreFirst, matching::candidates},
     view::store_name,
 };
+use crate::desktop::controls::button;
 use crate::{
-    desktop::shell::{Desktop, notice, quiet},
-    settings::dialog::{setting_group, setting_row, setting_switch},
+    desktop::{
+        design::{CONTROL, GAP, Tokens},
+        shell::{Desktop, notice, quiet},
+    },
+    settings::dialog::{setting_group, setting_switch},
     steam_sync::parse_source_id,
 };
 
@@ -80,7 +80,7 @@ impl Desktop {
                 (StoreFirst::Epic, "Epic first"),
             ]
             .map(|(first, label)| {
-                let button = Button::new(label)
+                let button = button(label, cx)
                     .label(label)
                     .toggled(order == first)
                     .disabled(disabled)
@@ -142,31 +142,43 @@ impl Desktop {
             ));
         }
         copies.sort_unstable_by_key(|(id, _)| *id);
-        let mut panel =
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .children(copies.iter().map(|(id, product)| {
-                    let store = id.split_once(':').map_or("", |(store, _)| store);
-                    let status = product.map_or_else(
-                        || "Unavailable".to_owned(),
-                        |game| game.installation.to_string(),
-                    );
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(self.store_badge(store, cx))
-                        .child(quiet(status, cx))
-                }));
+        let tokens = Tokens::read(cx);
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(GAP))
+            .children(copies.iter().map(|(id, product)| {
+                let store = id.split_once(':').map_or("", |(store, _)| store);
+                let status = product.map_or_else(
+                    || "Unavailable".to_owned(),
+                    |game| game.installation.to_string(),
+                );
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .rounded(px(CONTROL))
+                    .bg(tokens.pill)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(self.store_badge(store, cx))
+                            .child(quiet(status, cx)),
+                    )
+                    .children(product.map(|game| div().child(game.title.clone())))
+            }));
         if let Some(error) = &self.copy_editor.load_error {
             return Some(panel.child(notice(error.clone(), true, cx)));
         }
         if !matches!(current.id.store(), "epic" | "gog") || self.valid_account().is_none() {
             return Some(panel);
         }
+        let disabled = self.is_busy();
         if let Some((anchor, link)) = link {
             if self
                 .managed
@@ -174,55 +186,56 @@ impl Desktop {
                 .any(|shortcut| shortcut.source_id == link.other)
             {
                 panel = panel.child(quiet(
-                    "Both copies are already in Steam. Remove one shortcut to share an entry.",
+                    "Both copies have managed Steam shortcuts. Remove one shortcut to share an entry.",
                     cx,
                 ));
             }
-            let pin = link.pin.clone();
             let choices = [None, Some(anchor.to_owned()), Some(link.other.clone())];
-            let store_label =
-                |id: &str| store_name(id.split_once(':').map_or("", |(store, _)| store)).to_owned();
-            let label = pin
-                .as_deref()
-                .map_or_else(|| "Automatic".to_owned(), store_label);
-            let menu_anchor = anchor.to_owned();
-            let view = cx.entity().downgrade();
-            let menu = Button::new("preferred-copy")
-                .label(label)
-                .accessibility_label("Preferred store")
-                .child(Icon::new(IconName::ChevronDown).size(gpui_kit::px(12.)))
-                .disabled(self.is_busy())
-                .dropdown_menu(move |menu, _, cx| {
-                    let Some(view) = view.upgrade() else {
-                        return menu;
-                    };
-                    view.update(cx, |_, cx| {
-                        choices.iter().cloned().fold(menu, |menu, choice| {
-                            let label = choice
-                                .as_deref()
-                                .map_or_else(|| "Automatic".to_owned(), store_label);
-                            let selected = choice == pin;
-                            let anchor = menu_anchor.clone();
-                            menu.item(PopupMenuItem::new(label).checked(selected).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.edit_copy_link(
-                                        &anchor,
-                                        CopyEdit::Pin(choice.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            ))
-                        })
-                    })
-                });
+            let heading = div()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .child("Preferred store");
+            let buttons =
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(choices.into_iter().enumerate().map(|(index, choice)| {
+                        let label = choice
+                            .as_deref()
+                            .map_or("Automatic", |id| {
+                                store_name(id.split_once(':').map_or("", |(store, _)| store))
+                            })
+                            .to_owned();
+                        let selected = choice == link.pin;
+                        let anchor = anchor.to_owned();
+                        let button = button(("preferred-copy", index), cx)
+                            .min_h(px(28.))
+                            .label(label.clone())
+                            .accessibility_label(format!("Preferred store: {label}"))
+                            .toggled(selected)
+                            .disabled(disabled)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.edit_copy_link(
+                                    &anchor,
+                                    CopyEdit::Pin(choice.clone()),
+                                    window,
+                                    cx,
+                                );
+                            }));
+                        if selected {
+                            button.primary()
+                        } else {
+                            button.ghost()
+                        }
+                    }));
             let anchor = anchor.to_owned();
-            panel = panel.child(setting_row("Preferred store", menu)).child(
+            panel = panel.child(heading).child(buttons).child(
                 div().self_start().child(
-                    Button::new("unlink-copies")
+                    button("unlink-copies", cx)
+                        .min_h(px(28.))
                         .label("Unlink copies")
                         .ghost()
-                        .disabled(self.is_busy())
+                        .disabled(disabled)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.edit_copy_link(&anchor, CopyEdit::Unlink, window, cx);
                         })),
@@ -248,11 +261,11 @@ impl Desktop {
             } else {
                 "epic"
             };
-            let available = snapshot
+            if !snapshot
                 .products
                 .iter()
-                .any(|item| item.id.store() == other_store);
-            if !available {
+                .any(|item| item.id.store() == other_store)
+            {
                 return Some(panel);
             }
             if self.copy_editor.picking {
@@ -269,8 +282,33 @@ impl Desktop {
                     }),
                 );
                 panel = panel
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child(format!("Find a {} copy", store_name(other_store))),
+                            )
+                            .child(
+                                button("stop-copy-search", cx)
+                                    .min_h(px(28.))
+                                    .label("Cancel")
+                                    .ghost()
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.copy_editor.reset_picker();
+                                        window.focus(&this.copy_editor.link_focus, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
                     .child(quiet(
-                        "Link copies of the same edition. Steam will show one shortcut.",
+                        "Link copies of the same edition to share one Steam shortcut.",
                         cx,
                     ))
                     .child(
@@ -281,41 +319,48 @@ impl Desktop {
                             .is_empty()
                             .then(|| quiet("No matching title. Try searching by name.", cx)),
                     )
-                    .children(items.into_iter().enumerate().map(|(index, item)| {
+                    .children(items.into_iter().map(|item| {
                         let first = current.id.clone();
                         let other = item.id.clone();
-                        Button::new(("link-copy", index))
-                            .label(format!("Link {}", item.title))
-                            .disabled(self.is_busy())
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.link_game_copies(&first, &other, window, cx);
-                            }))
-                    }))
-                    .child(
-                        Button::new("stop-copy-search")
-                            .label("Cancel")
-                            .ghost()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.copy_editor.reset_picker();
-                                window.focus(&this.copy_editor.link_focus, cx);
-                                cx.notify();
-                            })),
-                    );
+                        let label = format!("Link {}", item.title);
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .p_2()
+                            .rounded(px(CONTROL))
+                            .bg(tokens.pill)
+                            .child(div().min_w_0().child(item.title.clone()))
+                            .child(
+                                button(format!("link-copy-{}", item.id.as_str()), cx)
+                                    .min_h(px(28.))
+                                    .label("Link")
+                                    .accessibility_label(label)
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.link_game_copies(&first, &other, window, cx);
+                                    })),
+                            )
+                    }));
             } else {
                 panel = panel.child(
-                    Button::new("start-copy-search")
-                        .label("Link a copy…")
-                        .track_focus(&self.copy_editor.link_focus)
-                        .ghost()
-                        .disabled(self.is_busy())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.copy_editor.picking = true;
-                            this.copy_editor.query.update(cx, |input, cx| {
-                                input.set_value("", window, cx);
-                                input.focus(window, cx);
-                            });
-                            cx.notify();
-                        })),
+                    div().self_start().child(
+                        button("start-copy-search", cx)
+                            .min_h(px(28.))
+                            .label(format!("Link a {} copy…", store_name(other_store)))
+                            .track_focus(&self.copy_editor.link_focus)
+                            .ghost()
+                            .disabled(disabled)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.copy_editor.picking = true;
+                                this.copy_editor.query.update(cx, |input, cx| {
+                                    input.set_value("", window, cx);
+                                    input.focus(window, cx);
+                                });
+                                cx.notify();
+                            })),
+                    ),
                 );
             }
         }
@@ -340,7 +385,8 @@ impl Desktop {
         let other_added = self.added_to_steam(other) == Some(true);
         if first_added && other_added {
             self.copy_editor.picker_error = Some(
-                "Both copies are already in Steam. Remove one shortcut before linking.".into(),
+                "Both copies have managed Steam shortcuts. Remove one shortcut before linking."
+                    .into(),
             );
             cx.notify();
             return;
