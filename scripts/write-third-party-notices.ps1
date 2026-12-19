@@ -65,7 +65,8 @@ try {
 
         $dir = Split-Path $p.manifest_path
         $files = @(Get-ChildItem -LiteralPath $dir -File | Where-Object {
-            $_.Name -match '^(licen[sc]e|unlicense|copying|copyright|notice|authors|contributors)([.-]|$)'
+            # LICENSE and COPYING contain an ASCII I, which folds differently in Turkish.
+            $_.Name.ToLowerInvariant() -cmatch '^(licen[sc]e|unlicense|copying|copyright|notice|authors|contributors)([.-]|$)'
         } | ForEach-Object Name)
         if ($p.license_file) { $files += $p.license_file }
         # These upstream packages carry additional notices below the root.

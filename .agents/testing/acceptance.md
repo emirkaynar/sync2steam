@@ -2,6 +2,8 @@
 
 ## Recorded checks
 
+- The 0.0.1 optimized Windows desktop ZIP passed extraction, x64 GUI identification, executable hash, file and product version checks, `--help` and `--version` under Turkish and English PowerShell cultures. Both notice inventories produced the same SHA-256 digest. The packager rejected a headless executable, an incorrect expected version and a mismatched archive digest. The initial Turkish run missed uppercase license filenames and an early GUI process return closed stdout. The [notice scan](../../scripts/write-third-party-notices.ps1) now uses invariant casing and the [smoke test](../../scripts/test-windows-package.ps1) waits for the process and output streams.
+
 - On 2026-12-20 the 0.0.1 workspace passed formatting and strict Windows Clippy, 252 workspace tests (one manual fixture ignored) and 108 headless app tests. Ubuntu 24.04 x64 under WSL passed strict headless Clippy, 110 tests, a locked offline release build, `--help` and `--version` on Rust 1.100.0. Unix CLI fixtures confirmed refusal of managed shortcut and collection writes without changing Steam files. No live Steam or store access was tested.
 - [Release checks](../../docs/contributing/release-plan.md) passed actionlint 1.7.12 and version tests covering malformed, mismatched, lightweight, older and off-branch tags, package drift and missing notes. Cargo Deny 0.22.0 found one maintenance advisory for Chrono and no vulnerability or yanked-package diagnostics in the Windows graph. The [policy](../../deny.toml) records the maintenance exception and the build-only MPL-2.0 exception. License and source checks passed. The Windows notice inventory includes 328 normal and 97 build-only registry packages.
 

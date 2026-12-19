@@ -6,6 +6,29 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+# PowerShell can return from a GUI-subsystem executable before it writes to stdout.
+function Invoke-PackagedCommand([string]$Executable, [string]$Flag) {
+    $start = [System.Diagnostics.ProcessStartInfo]::new($Executable, $Flag)
+    $start.UseShellExecute = $false
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $process = [System.Diagnostics.Process]::Start($start)
+    try {
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        if (!$process.WaitForExit(30000)) {
+            $process.Kill()
+            $process.WaitForExit()
+            throw "Packaged $Flag timed out."
+        }
+        if ($process.ExitCode -ne 0 -or $errors.Result) { throw "Packaged $Flag failed. $($errors.Result)" }
+        return $output.Result.TrimEnd()
+    } finally {
+        $process.Dispose()
+    }
+}
+
 $Archive = (Resolve-Path -LiteralPath $Archive).Path
 if ((Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash -ne $Sha256) {
     throw 'Archive checksum mismatch.'
@@ -47,10 +70,10 @@ try {
             throw "Unexpected $field version. Rebuild Sync2Steam $Version before packaging."
         }
     }
-    $reported = & $exe --version
-    if ($LASTEXITCODE -ne 0 -or "$reported" -cne "Sync2Steam $Version") { throw 'Unexpected CLI version.' }
-    $usage = & $exe --help
-    if ($LASTEXITCODE -ne 0 -or "$usage" -notmatch '^Usage: sync2steam') { throw 'CLI help failed.' }
+    $reported = Invoke-PackagedCommand $exe --version
+    if ($reported -cne "Sync2Steam $Version") { throw 'Unexpected CLI version.' }
+    $usage = Invoke-PackagedCommand $exe --help
+    if ($usage -notmatch '^Usage: sync2steam') { throw 'CLI help failed.' }
 } finally {
     foreach ($file in $files) { [System.IO.File]::Delete((Join-Path $temp $file)) }
     [System.IO.Directory]::Delete($temp)
