@@ -112,6 +112,7 @@ pub(super) fn game_context_target(
     target: Stateful<Div>,
     id: &StoreProductId,
     menu_open: bool,
+    tooltip_align: gpui_kit::base::Align,
     cx: &Context<Desktop>,
 ) -> Stateful<Div> {
     let game_id = id.clone();
@@ -130,7 +131,8 @@ pub(super) fn game_context_target(
 
     let desktop = cx.entity().downgrade();
     let id = id.clone();
-    crate::desktop::tooltips::hover_tooltip(target, move |_, cx| {
+    use crate::desktop::tooltips::{TooltipGroup, hover_tooltip};
+    hover_tooltip(target, tooltip_align, TooltipGroup::Games, move |_, cx| {
         cx.new(|_| GameSummaryTooltip {
             desktop: desktop.clone(),
             id: id.clone(),

@@ -110,6 +110,12 @@ impl Desktop {
                             .text_color(colors.muted),
                     ),
             );
-        game_context_target(row, &game.id, self.game_menu.is_some(), cx)
+        game_context_target(
+            row,
+            &game.id,
+            self.game_menu.is_some(),
+            gpui_kit::base::Align::End,
+            cx,
+        )
     }
 }

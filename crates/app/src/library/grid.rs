@@ -108,6 +108,7 @@ impl Desktop {
             self.result_target(item, window, cx),
             &game.id,
             self.game_menu.is_some(),
+            gpui_kit::base::Align::Center,
             cx,
         )
         .group(COVER_HOVER)
