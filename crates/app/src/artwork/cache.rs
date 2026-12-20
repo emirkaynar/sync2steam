@@ -89,7 +89,7 @@ impl Workspace {
         Ok(result)
     }
 
-    fn pinned_artwork(&self) -> Result<BTreeSet<PathBuf>, String> {
+    pub(super) fn pinned_artwork(&self) -> Result<BTreeSet<PathBuf>, String> {
         let directory = self.root.join("artwork/choices");
         state::safe_path(&directory).map_err(|error| format!("Artwork choices: {error}"))?;
         let mut pinned = BTreeSet::new();

@@ -56,6 +56,14 @@ impl Workspace {
         slots: &[ArtworkSlot],
         replace_manual: bool,
     ) -> Result<(), String> {
+        if replace_manual {
+            let _lock = self.lock_artwork()?;
+            self.resume_game_artwork(id)?;
+        }
+        let gate = self.game_artwork_gate(id)?;
+        if gate.paused {
+            return Ok(());
+        }
         let preferences = &settings.artwork_preferences;
         let explicit = self.explicit_artwork_match(id)?.map(|game| game.id);
         let mut pending = Vec::new();
@@ -113,7 +121,8 @@ impl Workspace {
                     return Ok(());
                 };
                 let _lock = self.wait_for_artwork_writer("cache.lock")?;
-                if self.read_choice(&path)? == current
+                if self.game_artwork_gate(id)? == gate
+                    && self.read_choice(&path)? == current
                     && self.explicit_artwork_match(id)?.map(|game| game.id) == explicit
                 {
                     let (mut choice, _) =

@@ -16,7 +16,7 @@ use crate::desktop::{
     shell::{Desktop, Palette},
 };
 
-use super::view::ResultItem;
+use super::{summary::game_context_target, view::ResultItem};
 
 const COVER_HOVER: &str = "library-cover";
 const CAPTION_GAP: f32 = 6.;
@@ -104,31 +104,41 @@ impl Desktop {
             );
 
         let cover = cover.when(active, |cover| ring_style(cover, RADIUS, cx));
-        let target = self
-            .result_target(item, !caption, window, cx)
-            .group(COVER_HOVER)
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .w_full()
-            .child(cover)
-            .when(caption, |target| {
-                target.child(
-                    div()
-                        .w_full()
-                        .h(px(CAPTION_HEIGHT))
-                        .pt(px(CAPTION_GAP))
-                        .truncate()
-                        .text_size(px(13.))
-                        .font_semibold()
-                        .child(title.clone()),
-                )
-            });
+        let target = game_context_target(
+            self.result_target(item, window, cx),
+            &game.id,
+            self.game_menu.is_some(),
+            cx,
+        )
+        .group(COVER_HOVER)
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .w_full()
+        .child(cover)
+        .when(caption, |target| {
+            target.child(
+                div()
+                    .w_full()
+                    .h(px(CAPTION_HEIGHT))
+                    .pt(px(CAPTION_GAP))
+                    .truncate()
+                    .text_size(px(13.))
+                    .font_semibold()
+                    .child(title.clone()),
+            )
+        });
 
         div()
             .id(format!("cover:{}", game.id.as_str()))
             .role(Role::GridCell)
-            .aria_column_index(item.index % layout.columns)
+            .aria_column_index(
+                (if item.index >= self.library.visible_count {
+                    item.index - self.library.visible_count
+                } else {
+                    item.index
+                }) % layout.columns,
+            )
             .aria_label(title)
             .aria_selected(inspected)
             .relative()

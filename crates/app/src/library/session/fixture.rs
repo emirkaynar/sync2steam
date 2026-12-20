@@ -175,6 +175,7 @@ fn scan_fixture(profile: u32, store_count: u8, title_count: Option<usize>) -> Sc
             },
         ]),
         target: Some(TargetState {
+            hidden: Ok(Default::default()),
             titles: Default::default(),
             managed,
             steam_running: Some(false),

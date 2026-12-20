@@ -19,6 +19,12 @@ The [shared comparison key](../../crates/app/src/library/name_sort.rs) ignores l
 
 Store a pending managed rename alongside the profile override. Review it against the existing shortcut identity and prior title, then update only the name and ownership record through closed-client Apply. An unmanaged rename never selects a game for publication.
 
+## Game actions
+
+The [game menu](../../crates/app/src/library/menu.rs) binds one product to the library snapshot, Steam root and account. [Hidden games](../../crates/app/src/library/hidden.rs) are profile-local display preferences keyed by store product ID. A combined row uses its anchor. Collapsing the group excludes hidden rows from bulk actions and preserves staged intent.
+
+[Per-game artwork](../../crates/app/src/artwork/ui/game_actions.rs) refreshes automatic choices and preserves manual pins. Only explicitly requested, verified shortcut publication can send non-icon slots to Steam. Confirmed local deletion affects the shared workspace cache across profiles. Its [refill setting](../../crates/app/src/artwork/game_cache.rs) prevents automatic repopulation until a new choice or refresh. Keep pending and shared originals, and leave published artwork untouched.
+
 ## Request flow
 
 The desktop [shell](../../crates/app/src/desktop/shell.rs) owns window navigation, focus and job lifecycle. The [library model](../../crates/app/src/library/model.rs) tracks filters and profile-bound selection intent. [Apply](../../crates/app/src/steam_sync/apply_selection.rs) freezes that intent and prepares guarded Steam transactions. [Backup review](../../crates/app/src/backups/review.rs) handles explicit recovery and restore.

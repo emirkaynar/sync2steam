@@ -132,6 +132,14 @@ impl Artwork {
         .detach();
         let title_input = cx.new(|cx| {
             let mut input = TextareaState::new(window, cx).submit_on_enter(true);
+            // GPUI treats zero alpha as an unset theme color. Stay below one display alpha step.
+            input.set_editor_style(gpui_kit::base::input::InputEditorStyle {
+                background: gpui_kit::Hsla {
+                    a: f32::EPSILON,
+                    ..transparent_black()
+                },
+                ..Default::default()
+            });
             input.set_accessibility(title_accessibility(None));
             input
         });
@@ -785,7 +793,7 @@ impl Desktop {
             .filter(|draft| &draft.id == id && draft.profile == self.settings.steam_profile)
     }
 
-    fn rename_disabled(&self) -> bool {
+    pub(crate) fn rename_disabled(&self) -> bool {
         self.is_busy()
             || self.valid_account().is_none()
             || (self.workspace.is_none()
@@ -865,12 +873,13 @@ impl Desktop {
         );
         let disabled = self.rename_disabled();
         let title_id = product.id.clone();
-        let pencil_id = product.id.clone();
+        let menu_id = product.id.clone();
+        let menu_disabled = self.is_busy();
         div()
             .relative()
             .flex()
             .w_full()
-            .items_start()
+            .items_center()
             .min_w_0()
             .max_w_full()
             .text_size(px(18.))
@@ -879,6 +888,7 @@ impl Desktop {
             .child(
                 div()
                     .id("details-game-title")
+                    .flex_1()
                     .min_w_0()
                     .when(draft.is_some(), |title| title.invisible())
                     .child(title.to_owned())
@@ -900,14 +910,25 @@ impl Desktop {
                     .min_h(px(28.))
                     .when(draft.is_none(), |slot| {
                         slot.child(
-                            detail_control("rename-title", "Rename game", disabled, cx)
+                            detail_control("game-actions", "Game actions", menu_disabled, cx)
                                 .w(px(ACTION_WIDTH))
-                                .child(Icon::new(IconName::Pencil).size(px(14.)))
-                                .when(!disabled, |control| {
+                                .child(Icon::new(IconName::Ellipsis).size(px(18.)))
+                                .when(!menu_disabled, |control| {
                                     control.track_focus(&self.artwork.title_focus).on_click(
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.begin_rename(&pencil_id, window, cx);
-                                        }),
+                                        cx.listener(
+                                            move |this,
+                                                  event: &gpui_kit::ClickEvent,
+                                                  window,
+                                                  cx| {
+                                                window.focus(&this.artwork.title_focus, cx);
+                                                this.open_game_menu(
+                                                    &menu_id,
+                                                    event.position(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        ),
                                     )
                                 }),
                         )

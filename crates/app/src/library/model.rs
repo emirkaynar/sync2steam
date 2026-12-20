@@ -129,6 +129,13 @@ impl NameSort {
 pub(crate) struct LibraryState {
     pub(super) title_settings: super::titles::TitleSettings,
     pub rows: Vec<usize>,
+    pub(super) hidden_ids: BTreeSet<String>,
+    #[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
+    pub(super) hidden_error: Option<String>,
+    pub(super) hidden_expanded: bool,
+    pub(super) hidden_total: usize,
+    pub(super) hidden_matches: usize,
+    pub(super) visible_count: usize,
     pub stores: BTreeSet<String>,
     pub filter: Filter,
     pub steam_filter: SteamFilter,
@@ -251,6 +258,7 @@ impl LibraryState {
         let count = self.selected.len();
         if self.destination != destination {
             self.selected.clear();
+            self.hidden_expanded = false;
         } else if let Some(managed) = &managed {
             self.selected.retain(|id, intent| {
                 let current = managed.get(id.as_str()).unwrap_or(&ShortcutIntent::Add);
@@ -347,6 +355,12 @@ impl LibraryState {
             self.selected_only = false;
         }
         self.linked_count = hidden.len();
+        self.hidden_total = products
+            .iter()
+            .filter(|product| {
+                !hidden.contains(&product.id) && self.hidden_ids.contains(product.id.as_str())
+            })
+            .count();
         let query = self.query.trim().to_lowercase();
         let mut rows: Vec<_> = products
             .iter()
@@ -379,7 +393,15 @@ impl LibraryState {
         if self.sort == NameSort::Descending {
             rows.reverse();
         }
-        self.rows = rows;
+        let (mut visible, hidden): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .partition(|&index| !self.hidden_ids.contains(products[index].id.as_str()));
+        self.visible_count = visible.len();
+        self.hidden_matches = hidden.len();
+        if self.hidden_expanded {
+            visible.extend(hidden);
+        }
+        self.rows = visible;
     }
 
     pub fn installation(&self, product: &Product) -> InstallationState {
@@ -418,6 +440,54 @@ impl LibraryState {
 mod tests {
     use super::*;
     use sync2steam_core::{AccessEvidence, InstallationEvidence, ProductEvidence};
+
+    #[test]
+    fn hidden_projection_preserves_pending_and_independent_copy_flags() {
+        let [first, second] = [
+            StoreProductId::new("epic", "store:item:release").unwrap(),
+            StoreProductId::new("gog", "12345").unwrap(),
+        ];
+        let products = [("Alpha", first.clone()), ("Beta", second.clone())].map(|(title, id)| {
+            let mut game = product(
+                title,
+                InstallationState::Installed,
+                InstallationEvidence::VerifiedManifest,
+                ProductEvidence::LocalManifest,
+            );
+            game.id = id;
+            game
+        });
+        let mut state = LibraryState {
+            managed: Some(BTreeMap::new()),
+            hidden_ids: BTreeSet::from([second.to_string()]),
+            ..Default::default()
+        };
+        state.select(&first);
+        state.copies.link(&first, &second).unwrap();
+        state.project(&products);
+        assert_eq!(state.rows, [0]);
+        assert_eq!(state.hidden_total, 0);
+        state.hidden_ids.insert(first.to_string());
+        state.project(&products);
+        assert!(state.rows.is_empty());
+        assert_eq!(state.hidden_matches, 1);
+        assert_eq!(state.selected.get(&first), Some(&ShortcutIntent::Add));
+
+        state.hidden_expanded = true;
+        state.project(&products);
+        assert_eq!(state.rows, [0]);
+        state.hidden_ids.remove(first.as_str());
+        state.copies.unlink(first.as_str());
+        state.project(&products);
+        assert_eq!(state.rows, [0, 1]);
+        assert_eq!(state.visible_count, 1);
+        state.query = "Alpha".into();
+        state.project(&products);
+        assert_eq!(state.rows, [0]);
+        assert_eq!((state.hidden_matches, state.hidden_total), (0, 1));
+        state.update_destination(Some((PathBuf::from("another-root"), 42)), None);
+        assert!(!state.hidden_expanded);
+    }
 
     #[test]
     fn linked_game_is_one_entry_with_both_search_names_and_uses_the_anchor_for_apply() {

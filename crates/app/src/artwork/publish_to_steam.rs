@@ -116,6 +116,7 @@ impl Workspace {
         }
         if !icons.is_empty() {
             self.with_background_policy_lock(|| {
+                let _cache = self.lock_artwork()?;
                 current()?;
                 let mut pending = self.pending_icons(settings, profile)?;
                 for (source, path) in &icons {

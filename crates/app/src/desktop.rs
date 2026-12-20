@@ -75,7 +75,14 @@ icon_assets!(
         CirclePlus,
         CircleMinus,
         Gamepad2,
-        LibraryBig
+        LibraryBig,
+        Minus,
+        Plus,
+        Image,
+        Store,
+        Link,
+        Unlink,
+        Trash
     ]
 );
 
@@ -207,6 +214,18 @@ mod tests {
             IconName::CircleMinus,
             IconName::Gamepad2,
             IconName::LibraryBig,
+            IconName::Minus,
+            IconName::Plus,
+            IconName::Image,
+            IconName::Store,
+            IconName::Link,
+            IconName::Unlink,
+            IconName::Trash,
+            IconName::Eye,
+            IconName::EyeOff,
+            IconName::Ellipsis,
+            IconName::ChevronLeft,
+            IconName::ChevronRight,
             IconName::X,
         ] {
             let path = icon.path();

@@ -94,6 +94,7 @@ impl SelectItem for ProfileItem {
 }
 
 pub(crate) struct Desktop {
+    pub(crate) game_menu: Option<crate::library::menu::GameMenu>,
     pub(crate) material_active: bool,
     pub(crate) high_contrast: bool,
     pub(crate) badge_settings: crate::library::store_badges::BadgeSettings,
@@ -226,6 +227,7 @@ impl Desktop {
         .detach();
         let settings_scroll = ScrollHandle::new();
         let view = Self {
+            game_menu: None,
             material_active,
             high_contrast: material.contrast.is_some(),
             badge_settings: crate::library::store_badges::BadgeSettings::new(window, cx),
@@ -727,6 +729,9 @@ impl Render for Desktop {
         );
         let content = content.child(design::ring(details, RADIUS, cx));
         root = root.child(content).child(self.render_pills(window, cx));
+        if let Some(menu) = self.render_game_menu(window, cx) {
+            root = root.child(menu);
+        }
         if self.page != Page::Library {
             root = root.child(self.modal(window, cx).into_any_element());
         }

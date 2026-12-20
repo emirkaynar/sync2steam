@@ -1,6 +1,7 @@
 use sync2steam_steam::ArtworkSlot;
 
 mod details;
+mod game_actions;
 mod image_preview;
 mod preferences;
 mod viewport;

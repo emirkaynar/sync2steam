@@ -216,6 +216,12 @@ impl Workspace {
             return choice.bytes().ok().map(|bytes| (bytes, true));
         }
         let fingerprint = super::preferences_fingerprint(settings, slot).ok()?;
+        if let Some(choice) = &selection
+            && self.choice_uses_preferences(id, slot, &fingerprint) == Ok(true)
+            && let Ok(bytes) = choice.bytes()
+        {
+            return Some((bytes, true));
+        }
         let derived = self.thumbnail_record(id, slot).and_then(|record| {
             let current = record.preferences == fingerprint;
             if (!current
@@ -251,6 +257,9 @@ impl Workspace {
         title: &str,
         slot: ArtworkSlot,
     ) -> Result<LibraryArtworkPlan, String> {
+        if self.game_artwork_gate(id)?.paused {
+            return Ok(LibraryArtworkPlan::Skip);
+        }
         let choice = self.artwork_choice(id, slot)?;
         if choice.as_ref().is_some_and(|choice| !choice.automatic) {
             return Ok(LibraryArtworkPlan::Skip);
@@ -294,9 +303,10 @@ impl Workspace {
         title: &str,
         slot: ArtworkSlot,
     ) -> Result<LibraryArtworkPlan, String> {
-        if self
-            .artwork_choice(id, slot)?
-            .is_some_and(|choice| !choice.automatic)
+        if self.game_artwork_gate(id)?.paused
+            || self
+                .artwork_choice(id, slot)?
+                .is_some_and(|choice| !choice.automatic)
         {
             return Ok(LibraryArtworkPlan::Skip);
         }
@@ -380,7 +390,8 @@ impl Workspace {
                     LibraryArtworkOutcome::Retry(LibraryArtworkLookup::Title)
                 }
                 LookupOutcome::Found(_) | LookupOutcome::Unmapped => {
-                    match self.save_library_thumbnail(&request.id, slot, settings, None, None) {
+                    match self.save_library_thumbnail(&request.id, slot, settings, None, None, None)
+                    {
                         Ok(_) => LibraryArtworkOutcome::Finished,
                         Err(error) => LibraryArtworkOutcome::Failed(error),
                     }
@@ -403,6 +414,10 @@ impl Workspace {
         {
             return choice.bytes().map(Some);
         }
+        let gate = self.game_artwork_gate(id)?;
+        if gate.paused {
+            return Ok(None);
+        }
         let Some((asset, bytes)) =
             first_available_artwork(&platform::Network, download.0.iter().cloned(), true)?
         else {
@@ -413,7 +428,14 @@ impl Workspace {
             game: (asset.game_id != 0).then_some(asset.game_id),
             image: asset.image.to_string(),
         };
-        self.save_library_thumbnail(id, slot, settings, Some(candidate), Some(&bytes))
+        self.save_library_thumbnail(
+            id,
+            slot,
+            settings,
+            Some(candidate),
+            Some(&bytes),
+            Some(gate),
+        )
     }
 
     pub(crate) fn refresh_library_artwork(
@@ -427,7 +449,8 @@ impl Workspace {
         let Some(current) = self.read_choice(&path)? else {
             return self.download_library_artwork(settings, id, slot, download);
         };
-        if current.automatic_preferences.is_none() {
+        let gate = self.game_artwork_gate(id)?;
+        if gate.paused || current.automatic_preferences.is_none() {
             return Ok(None);
         }
         let Some((asset, bytes)) =
@@ -437,7 +460,9 @@ impl Workspace {
         };
         {
             let _lock = self.wait_for_artwork_writer("cache.lock")?;
-            if self.read_choice(&path)?.as_ref() != Some(&current) {
+            if self.game_artwork_gate(id)? != gate
+                || self.read_choice(&path)?.as_ref() != Some(&current)
+            {
                 return Ok(None);
             }
             let (mut choice, _) = self.cache(&bytes, Some((asset.game_id, asset.id)), false)?;
@@ -451,7 +476,14 @@ impl Workspace {
             game: (asset.game_id != 0).then_some(asset.game_id),
             image: asset.image.to_string(),
         };
-        self.save_library_thumbnail(id, slot, settings, Some(candidate), Some(&bytes))
+        self.save_library_thumbnail(
+            id,
+            slot,
+            settings,
+            Some(candidate),
+            Some(&bytes),
+            Some(gate),
+        )
     }
 
     fn save_library_thumbnail(
@@ -461,11 +493,16 @@ impl Workspace {
         settings: &Settings,
         candidate: Option<Candidate>,
         bytes: Option<&[u8]>,
+        expected: Option<super::game_cache::ArtworkGate>,
     ) -> Result<Option<Vec<u8>>, String> {
         let encoded = bytes
             .map(|bytes| encode_thumbnail(slot, bytes))
             .transpose()?;
         let _lock = self.wait_for_artwork_writer("library-cache.lock")?;
+        let gate = self.game_artwork_gate(id)?;
+        if gate.paused || expected.is_some_and(|expected| expected != gate) {
+            return Ok(None);
+        }
         let preferences = super::preferences_fingerprint(settings, slot)?;
         let record_path = self.library_art_path(id, &format!("{}.json", slot_name(slot)));
         if encoded.is_none()
@@ -498,6 +535,97 @@ impl Workspace {
         state::write_json(&record_path, &record)
             .map_err(|error| format!("Save thumbnail index: {error}"))?;
         Ok(encoded)
+    }
+
+    #[cfg(all(windows, feature = "desktop"))]
+    pub(crate) fn refresh_game_artwork(
+        &self,
+        settings: &Settings,
+        id: &StoreProductId,
+        title: &str,
+    ) -> Result<(Vec<super::ArtworkSelection>, usize), String> {
+        if settings.offline_artwork {
+            return Err("Online artwork is disabled.".into());
+        }
+        let key = active_key(settings)?;
+        self.refresh_game_artwork_with(&platform::Network, &key, settings, id, title)
+    }
+
+    #[cfg(all(windows, feature = "desktop"))]
+    fn refresh_game_artwork_with(
+        &self,
+        transport: &impl super::Transport,
+        key: &str,
+        settings: &Settings,
+        id: &StoreProductId,
+        title: &str,
+    ) -> Result<(Vec<super::ArtworkSelection>, usize), String> {
+        let gate = {
+            let _library = self.wait_for_artwork_writer("library-cache.lock")?;
+            let _choices = self.wait_for_artwork_writer("cache.lock")?;
+            self.set_game_artwork_pause(id, false)?;
+            self.game_artwork_gate(id)?
+        };
+        let manual = self.manual_artwork_match(id)?;
+        let game = match manual {
+            Some(game) => Some(game),
+            None => {
+                let fresh = match_game(transport, key, id, title)?;
+                if let Some(game) = fresh {
+                    self.save_artwork_match(id, title, Some(game), false)?;
+                }
+                fresh
+            }
+        };
+        let game = game.ok_or("No SteamGridDB match was found. Existing artwork was kept.")?;
+        let mut updated = Vec::new();
+        let mut unavailable = 0;
+        for slot in super::SLOTS {
+            let path = self.choice_path(id, slot);
+            let Ok(current) = self.read_choice(&path) else {
+                unavailable += 1;
+                continue;
+            };
+            if current
+                .as_ref()
+                .is_some_and(|choice| choice.automatic_preferences.is_none())
+            {
+                continue;
+            }
+            let refresh = || {
+                let assets = super::provider::candidates(
+                    transport,
+                    key,
+                    game,
+                    slot,
+                    &settings.artwork_preferences,
+                )?;
+                let Some((asset, bytes)) = first_available_artwork(transport, assets, false)?
+                else {
+                    return Ok::<_, String>(None);
+                };
+                let _library = self.wait_for_artwork_writer("library-cache.lock")?;
+                let _choices = self.wait_for_artwork_writer("cache.lock")?;
+                if self.game_artwork_gate(id)? != gate
+                    || self.read_choice(&path)? != current
+                    || self.manual_artwork_match(id)? != manual
+                {
+                    return Ok(None);
+                }
+                let (mut choice, _) = self.cache(&bytes, Some((asset.game_id, asset.id)), false)?;
+                choice.automatic_preferences =
+                    Some(super::preferences_fingerprint(settings, slot)?);
+                choice.automatic_content = Some(ContentPolicy::from_settings(settings));
+                state::write_json(&path, &choice)
+                    .map_err(|error| format!("Save refreshed artwork: {error}"))?;
+                Ok(Some(self.artwork_selection(choice, slot)))
+            };
+            match refresh() {
+                Ok(Some(choice)) => updated.push(choice),
+                Ok(None) | Err(_) => unavailable += 1,
+            }
+        }
+        Ok((updated, unavailable))
     }
 
     pub(crate) fn resolve_artwork_match(
@@ -549,7 +677,8 @@ impl Workspace {
         }
         let _lock = self.wait_for_artwork_writer("cache.lock")?;
         state::write_json(&self.library_art_path(id, "manual-match.json"), game)
-            .map_err(|error| format!("Save artwork match: {error}"))
+            .map_err(|error| format!("Save artwork match: {error}"))?;
+        self.resume_game_artwork(id)
     }
 
     #[cfg(any(feature = "desktop", feature = "web-preview", test))]
@@ -708,7 +837,7 @@ mod tests {
             })) if id == "FakeArtifact"
         ));
         workspace
-            .save_library_thumbnail(&id, slot, &settings, None, Some(&png([12, 25, 45])))
+            .save_library_thumbnail(&id, slot, &settings, None, Some(&png([12, 25, 45])), None)
             .unwrap();
         assert!(matches!(
             workspace
@@ -815,7 +944,7 @@ mod tests {
             root: dir.path().to_owned(),
         };
         workspace
-            .save_library_thumbnail(&id, slot, &settings, None, Some(&original))
+            .save_library_thumbnail(&id, slot, &settings, None, Some(&original), None)
             .unwrap();
         let workspace = Workspace {
             root: dir.path().to_owned(),
@@ -862,7 +991,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.artwork_preferences.adult = true;
         workspace
-            .save_library_thumbnail(&id, slot, &settings, None, Some(&png([12, 25, 45])))
+            .save_library_thumbnail(&id, slot, &settings, None, Some(&png([12, 25, 45])), None)
             .unwrap();
         let mut legacy = workspace.thumbnail_record(&id, slot).unwrap();
         legacy.content = None;
@@ -873,7 +1002,7 @@ mod tests {
             .unwrap();
         settings.artwork_preferences.slot_mut(slot).style = "alternate".into();
         workspace
-            .save_library_thumbnail(&id, slot, &settings, None, None)
+            .save_library_thumbnail(&id, slot, &settings, None, None, None)
             .unwrap();
         assert!(matches!(
             workspace.cached_library_preview(&settings, &id, slot),
@@ -934,6 +1063,65 @@ mod tests {
                 content_type: Some("application/json".into()),
             })
         }
+    }
+
+    #[cfg(all(windows, feature = "desktop"))]
+    #[test]
+    fn game_refresh_rechecks_the_match_and_preserves_choices_when_no_art_is_available() {
+        struct NoArt;
+        impl Transport for NoArt {
+            fn get(&self, request: Request<'_>) -> Result<Response, String> {
+                assert_eq!(request.key, Some("fixture-key"));
+                let body = if request.path == "/api/v2/games/egs/FakeArtifact" {
+                    r#"{"success":true,"data":{"id":42,"name":"Fresh match"}}"#
+                } else {
+                    assert!(request.path.contains("/game/42?"), "{}", request.path);
+                    assert!(!request.path.starts_with("/api/v2/heroes/"), "manual pin");
+                    r#"{"success":true,"data":[]}"#
+                };
+                Ok(Response {
+                    status: 200,
+                    content_type: Some("application/json".into()),
+                    retry_after: None,
+                    body: body.as_bytes().to_vec(),
+                })
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let workspace = Workspace {
+            root: root.path().to_owned(),
+        };
+        let id = StoreProductId::new("epic", "namespace:item:FakeArtifact").unwrap();
+        let settings = Settings::default();
+        let original = png([12, 25, 45]);
+        workspace
+            .save_artwork(&id, ArtworkSlot::Hero, &original, None)
+            .unwrap();
+        workspace
+            .save_artwork(&id, ArtworkSlot::Portrait, &original, None)
+            .unwrap();
+        let path = workspace.choice_path(&id, ArtworkSlot::Portrait);
+        let mut choice = workspace.read_choice(&path).unwrap().unwrap();
+        choice.automatic_preferences =
+            Some(super::super::preferences_fingerprint(&settings, ArtworkSlot::Portrait).unwrap());
+        state::write_json(&path, &choice).unwrap();
+        workspace
+            .save_artwork_match(&id, "Example", Some(7), false)
+            .unwrap();
+
+        let (updated, unavailable) = workspace
+            .refresh_game_artwork_with(&NoArt, "fixture-key", &settings, &id, "Example")
+            .unwrap();
+        assert!(updated.is_empty());
+        assert_eq!(unavailable, 4);
+        assert!(workspace.read_choice(&path).unwrap() == Some(choice));
+        assert!(
+            !workspace
+                .artwork_choice(&id, ArtworkSlot::Hero)
+                .unwrap()
+                .unwrap()
+                .automatic
+        );
     }
 
     #[test]

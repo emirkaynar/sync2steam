@@ -3,6 +3,16 @@ use gpui_kit::{App, Context, ScrollHandle, Window, point, px};
 use std::time::Instant;
 
 pub(super) fn prepare(window: &mut Window, cx: &mut Context<super::Desktop>) {
+    if std::env::var_os("SYNC2STEAM_FIXTURE_GAME_MENU").is_some() {
+        let desktop = cx.entity();
+        let list = std::env::var("SYNC2STEAM_FIXTURE_GAME_MENU").as_deref() == Ok("list");
+        window.on_next_frame(move |window, cx| {
+            desktop.update(cx, |view, cx| view.change_view(!list, window, cx));
+            window.focus(&desktop.read(cx).library_results_focus.clone(), cx);
+            let count = desktop.read(cx).library.rows.len();
+            exercise_menu(desktop, 0, count, window);
+        });
+    }
     let probe = std::env::var_os("SYNC2STEAM_FIXTURE_SCROLL").is_some();
     let dpi = match std::env::var("SYNC2STEAM_FIXTURE_DPI").as_deref() {
         Ok("96") => Some(96),
@@ -86,5 +96,47 @@ fn sample_frame(scroll: ScrollHandle, window: &Window, mut times: Vec<u128>, las
         }
         window.refresh();
         sample_frame(scroll, window, times, now);
+    });
+}
+
+// Dispatch through GPUI so the native fixture exercises focus and key routing.
+fn exercise_menu(
+    desktop: gpui_kit::Entity<super::Desktop>,
+    step: usize,
+    count: usize,
+    window: &mut Window,
+) {
+    window.on_next_frame(move |window, cx| {
+        let view = desktop.read(cx);
+        assert!(view.workspace.is_none());
+        let menu = view.game_menu.is_some();
+        let rows = view.library.rows.len();
+        eprintln!("Game menu step {step}: menu={menu} rows={rows}");
+        match step {
+            1..=5 => assert!(menu),
+            6..=9 => assert!(!menu),
+            _ => {}
+        }
+        assert_eq!(rows, count - usize::from(step >= 7));
+        if step == 8 {
+            assert!(view.current_product().is_some());
+        }
+        let keys = [
+            "shift-f10",
+            "a",
+            "left",
+            "s",
+            "escape",
+            "escape",
+            "ctrl-h",
+            "f2",
+            "escape",
+        ];
+        if let Some(key) = keys.get(step) {
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse(key).unwrap(), cx);
+            exercise_menu(desktop, step + 1, count, window);
+        } else {
+            window.remove_window();
+        }
     });
 }

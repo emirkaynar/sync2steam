@@ -233,7 +233,8 @@ impl Workspace {
         let _lock = self.lock_artwork()?;
         let (choice, _) = self.cache(bytes, ids, false)?;
         state::write_json(&self.choice_path(id, slot), &choice)
-            .map_err(|error| format!("Save artwork selection: {error}"))
+            .map_err(|error| format!("Save artwork selection: {error}"))?;
+        self.resume_game_artwork(id)
     }
 
     pub(super) fn lock_artwork(&self) -> Result<File, String> {
