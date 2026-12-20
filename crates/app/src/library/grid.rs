@@ -65,7 +65,7 @@ impl Desktop {
             && self.is_active_result(&game.id)
             && self.library_results_focus.is_focused(window);
         let caption = self.settings.show_grid_titles;
-        let title = game.title.clone();
+        let title = self.library.display_title(game).to_owned();
         let cover_radius = px(RADIUS);
         let hover_border = colors.muted;
 
@@ -105,7 +105,7 @@ impl Desktop {
 
         let cover = cover.when(active, |cover| ring_style(cover, RADIUS, cx));
         let target = self
-            .result_target(item, window, cx)
+            .result_target(item, !caption, window, cx)
             .group(COVER_HOVER)
             .flex()
             .flex_col()
@@ -206,7 +206,7 @@ impl Desktop {
                             .line_clamp(3)
                             .text_size(px(13.))
                             .font_medium()
-                            .child(game.title.clone()),
+                            .child(self.library.display_title(game).to_owned()),
                     )
                     .child(
                         div()

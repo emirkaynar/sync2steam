@@ -196,7 +196,9 @@ impl ManagedProfile {
         if requested.iter().any(|request| {
             !matches!(
                 request,
-                ChangeRequest::Upsert(_) | ChangeRequest::Remove { .. }
+                ChangeRequest::Upsert(_)
+                    | ChangeRequest::Remove { .. }
+                    | ChangeRequest::Rename { .. }
             ) && !matches!(request, ChangeRequest::RefreshArtwork { artwork, .. }
                     if artwork.len() == 1 && artwork[0].slot == ArtworkSlot::Icon)
         }) {
@@ -308,6 +310,7 @@ impl ManagedProfile {
             let (source_id, kind) = match request {
                 ChangeRequest::Upsert(desired) => (&desired.source_id, EXCLUSIVE_REQUEST),
                 ChangeRequest::Remove { source_id }
+                | ChangeRequest::Rename { source_id, .. }
                 | ChangeRequest::RefreshStatusTag { source_id, .. } => {
                     (source_id, EXCLUSIVE_REQUEST)
                 }
@@ -356,6 +359,19 @@ impl ManagedProfile {
                         &mut document,
                         &mut plan,
                         &artwork_index,
+                    )?;
+                }
+                ChangeRequest::Rename {
+                    source_id,
+                    old_title,
+                    title,
+                } => {
+                    self.rename(
+                        source_id,
+                        (old_title, title),
+                        &mut ledger,
+                        &mut document,
+                        &mut plan,
                     )?;
                 }
                 ChangeRequest::RefreshStatus { source_id, status } => {

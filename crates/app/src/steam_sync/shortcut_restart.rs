@@ -6,7 +6,9 @@ use gpui_kit::component::{
     WindowExt, button::ButtonVariants, checkbox::Checkbox, dialog::DialogEntrance,
 };
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::{Context, ParentElement, Styled, Window, div, px};
+use gpui_kit::{
+    Context, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
+};
 use sync2steam_core::StoreProductId;
 use sync2steam_steam::{ChangeKind, Installation, PlannedChange};
 
@@ -22,7 +24,7 @@ use crate::{
     },
 };
 
-use super::apply_ui::steam_running;
+use super::{apply_selection::RenameSelection, apply_ui::steam_running};
 
 type Selection = BTreeMap<StoreProductId, ShortcutIntent>;
 pub(crate) type ShortcutArtworkProgress = Arc<Mutex<Option<(usize, usize)>>>;
@@ -44,6 +46,11 @@ fn prepare_selected_artwork(
 }
 
 pub(crate) enum ShortcutPrompt {
+    Review {
+        plan: Box<ShortcutSelection>,
+        selection: Selection,
+        session: Option<LiveSteamSession>,
+    },
     Restart {
         plan: Box<ShortcutSelection>,
         selection: Selection,
@@ -62,8 +69,27 @@ fn expected_draft(selection: &Selection) -> LibraryDraft {
     let mut draft = LibraryDraft::default();
     for (id, intent) in selection {
         match intent {
-            ShortcutIntent::Add => draft.additions.insert(id.to_string()),
-            ShortcutIntent::Remove { .. } => draft.removals.insert(id.to_string()),
+            ShortcutIntent::Add => {
+                draft.additions.insert(id.to_string());
+            }
+            ShortcutIntent::Remove { .. } => {
+                draft.removals.insert(id.to_string());
+            }
+            ShortcutIntent::Rename {
+                title,
+                desired,
+                saved,
+                ..
+            } => {
+                draft.renames.insert(
+                    id.to_string(),
+                    RenameSelection {
+                        old_title: title.clone(),
+                        title: desired.clone(),
+                        saved: saved.clone(),
+                    },
+                );
+            }
         };
     }
     draft
@@ -76,12 +102,29 @@ fn matches_selection(selection: &Selection, changes: &[PlannedChange]) -> bool {
         .collect();
     let mut covered = BTreeSet::new();
     for change in changes {
-        if !matches!(change.kind, ChangeKind::Add | ChangeKind::Remove) {
+        if !matches!(change.kind, ChangeKind::Add | ChangeKind::Remove)
+            && !(change.kind == ChangeKind::Update && change.artwork_changes == 0)
+        {
             continue;
         }
         let id = change.source_id.as_str();
         let matches = match (expected.get(id), change.kind) {
             (Some(ShortcutIntent::Add), ChangeKind::Add) => true,
+            (
+                Some(ShortcutIntent::Rename {
+                    app_id,
+                    token,
+                    desired,
+                    dispatcher,
+                    ..
+                }),
+                ChangeKind::Update,
+            ) => {
+                *app_id == change.app_id
+                    && *token == change.token
+                    && *desired == change.title
+                    && *dispatcher == change.dispatcher
+            }
             (
                 Some(ShortcutIntent::Remove {
                     app_id,
@@ -323,11 +366,28 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match restart_action(
+        let action = restart_action(
             session.is_some(),
             self.settings.ask_before_steam_restart,
             restart_noted,
-        ) {
+        );
+        if action != RestartAction::Confirm
+            && selection
+                .values()
+                .any(|intent| matches!(intent, ShortcutIntent::Rename { .. }))
+        {
+            self.open_shortcut_prompt(
+                ShortcutPrompt::Review {
+                    plan: Box::new(plan),
+                    selection,
+                    session,
+                },
+                window,
+                cx,
+            );
+            return;
+        }
+        match action {
             RestartAction::Confirm => {
                 if let Some(session) = session {
                     self.open_shortcut_prompt(
@@ -542,7 +602,14 @@ impl Desktop {
         if !reopened {
             notes.push("Open Steam to see your changes");
         }
-        let message = outcome_counts(result.additions, result.removals);
+        let message = match (result.additions + result.removals, result.renames) {
+            (_, 0) => outcome_counts(result.additions, result.removals),
+            (0, n) => format!("{n} renamed"),
+            (_, n) => format!(
+                "{} · {n} renamed",
+                outcome_counts(result.additions, result.removals)
+            ),
+        };
         let label = if notes.is_empty() {
             message
         } else {
@@ -601,17 +668,46 @@ impl Desktop {
 
     fn shortcut_prompt_content(&self, cx: &Context<Self>) -> (&'static str, gpui_kit::Div) {
         let (additions, removals) = self.library.counts();
+        let renames = self
+            .library
+            .selected
+            .values()
+            .filter_map(|intent| match intent {
+                ShortcutIntent::Rename { title, desired, .. } => {
+                    Some(format!("{title} → {desired}"))
+                }
+                _ => None,
+            });
         let body = div()
             .flex()
             .flex_col()
             .gap_3()
             .px_1()
             .pb_1()
-            .child(format!("{additions} to add · {removals} to remove"))
+            .when(additions != 0 || removals != 0, |body| {
+                body.child(format!("{additions} to add · {removals} to remove"))
+            })
+            .when(self.library.rename_count() > 0, |body| {
+                body.child(
+                    div()
+                        .id("review-title-changes")
+                        .max_h(px(180.))
+                        .overflow_y_scroll()
+                        .children(renames.map(|title| div().pb_1().child(title))),
+                )
+            })
             .when(self.profiles.len() > 1, |body| {
                 body.child(quiet(self.target_label(), cx))
             });
         let (title, action, body) = match &self.shortcut_prompt {
+            Some(ShortcutPrompt::Review {
+                session: Some(_), ..
+            }) => (
+                "Review Steam changes",
+                "Restart Steam and apply",
+                body.child("Steam will close briefly and reopen when your changes are saved."),
+            ),
+            Some(ShortcutPrompt::Review { .. }) => ("Review Steam changes", "Apply changes", body),
             Some(ShortcutPrompt::Restart { remember, .. }) => (
                 "Restart Steam to apply changes?",
                 "Restart Steam and apply",
@@ -663,6 +759,15 @@ impl Desktop {
                         window.close_dialog(cx);
                         window.focus(&this.apply_focus, cx);
                         match prompt {
+                            Some(ShortcutPrompt::Review {
+                                plan,
+                                selection,
+                                session,
+                            }) => {
+                                this.start_shortcut_write(
+                                    *plan, selection, session, false, window, cx,
+                                );
+                            }
                             Some(ShortcutPrompt::Restart {
                                 plan,
                                 selection,

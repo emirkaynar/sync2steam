@@ -17,6 +17,9 @@ pub struct LibraryDraft {
     pub additions: BTreeSet<String>,
     pub updates: BTreeSet<String>,
     pub removals: BTreeSet<String>,
+    #[cfg(all(windows, feature = "desktop"))]
+    #[serde(skip)]
+    pub(super) renames: BTreeMap<String, super::apply_selection::RenameSelection>,
     pub status: bool,
     pub artwork: bool,
     pub collections: bool,
@@ -164,6 +167,7 @@ impl Workspace {
         let mut warnings = Vec::new();
         let mut bytes = 0;
         let mut covered = BTreeSet::new();
+        let mut title_inputs = BTreeMap::new();
         let current = BTreeSet::from_iter(managed.iter().map(|g| g.source_id.as_str()));
         if !draft.additions.is_disjoint(&draft.removals)
             || draft.additions.iter().any(|s| current.contains(s.as_str()))
@@ -176,10 +180,13 @@ impl Workspace {
             return Err("The queued games no longer match this Steam profile. Update the draft and review again.".into());
         }
         if !draft.additions.is_empty() {
+            let titles = self.title_overrides(settings, profile)?;
             let snapshot = self.scan_epic(&observed.source);
             warnings.extend(snapshot.warnings.iter().cloned());
             for source in &draft.additions {
                 let product = Self::selected_product(&snapshot, &parse_source_id(source)?)?;
+                let title = titles.get(&product.id).cloned();
+                title_inputs.insert(product.id.clone(), title.clone());
                 let mut art =
                     self.review_assets(settings, source, &mut choices, &mut bytes, &mut warnings)?;
                 let grayscale = portrait_inputs
@@ -193,7 +200,7 @@ impl Workspace {
                 }
                 requests.push(ChangeRequest::Upsert(DesiredShortcut {
                     source_id: source.clone(),
-                    title: product.title.clone(),
+                    title: title.unwrap_or_else(|| product.title.clone()),
                     dispatcher: dispatcher.clone(),
                     token: state::hash(source.as_bytes()),
                     status: confirmed
@@ -276,6 +283,7 @@ impl Workspace {
             status_inputs: None,
             portrait_inputs,
             gog_inputs: Vec::new(),
+            title_inputs,
             #[cfg(all(windows, feature = "desktop"))]
             shortcut_selection: None,
             unified: Some(Box::new(ReviewedLibrary {
@@ -311,6 +319,7 @@ impl Workspace {
             {
                 return Err("Installation status changed. Review the updated library.".into());
             }
+            self.validate_title_inputs(&settings, profile, &preview.title_inputs)?;
             if let Some(observed) = &preview.portrait_inputs
                 && self.review_portrait_installation(&settings, profile, &review.draft.additions)?
                     != *observed

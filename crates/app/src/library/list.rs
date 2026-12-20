@@ -63,7 +63,7 @@ impl Desktop {
             .when(active, |row| ring_style(row, CONTROL, cx))
             .id(format!("list:{}", game.id.as_str()))
             .role(Role::ListItem)
-            .aria_label(game.title.clone())
+            .aria_label(self.library.display_title(game).to_owned())
             .aria_position_in_set(item.index)
             .aria_size_of_set(self.library.rows.len())
             .aria_selected(inspected)
@@ -91,7 +91,7 @@ impl Desktop {
             })
             .child(self.result_checkbox(item, false, cx))
             .child(
-                self.result_target(item, window, cx)
+                self.result_target(item, false, window, cx)
                     .min_w_0()
                     .flex_1()
                     .h_full()
@@ -107,7 +107,7 @@ impl Desktop {
                             .truncate()
                             .text_size(px(13.))
                             .font_semibold()
-                            .child(game.title.clone()),
+                            .child(self.library.display_title(game).to_owned()),
                     )
                     .child(
                         div()

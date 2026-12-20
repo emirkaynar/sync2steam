@@ -53,6 +53,7 @@ pub struct Preview {
     status_inputs: Option<StatusInputs>,
     portrait_inputs: Option<ReviewedPortraits>,
     gog_inputs: Vec<Product>,
+    title_inputs: BTreeMap<StoreProductId, Option<String>>,
     unified: Option<Box<cli_drafts::ReviewedLibrary>>,
     #[cfg(all(windows, feature = "desktop"))]
     shortcut_selection: Option<Box<apply_selection::ReviewedSelection>>,
@@ -267,6 +268,12 @@ impl Workspace {
             warnings.extend(snapshot.warnings.iter().cloned());
         }
         let mut gog_inputs = Vec::new();
+        let mut title_inputs = BTreeMap::new();
+        let titles = if additions.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.title_overrides(settings, profile)?
+        };
         let mut requests = Vec::new();
         for id in additions {
             let product = match id.store() {
@@ -315,10 +322,17 @@ impl Workspace {
                 }
             }
             let existing = managed.iter().find(|entry| entry.source_id == id.as_str());
+            let title = if let Some(existing) = existing {
+                existing.title.clone()
+            } else {
+                let saved = titles.get(id).cloned();
+                title_inputs.insert(id.clone(), saved.clone());
+                saved.unwrap_or_else(|| product.title.clone())
+            };
             let confirmed = confirmed_status(product);
             requests.push(ChangeRequest::Upsert(DesiredShortcut {
                 source_id: id.to_string(),
-                title: product.title.clone(),
+                title,
                 dispatcher: dispatcher.clone(),
                 token: state::hash(id.as_str().as_bytes()),
                 status: confirmed.unwrap_or_else(|| {
@@ -351,6 +365,7 @@ impl Workspace {
             status_inputs: None,
             portrait_inputs,
             gog_inputs,
+            title_inputs,
             #[cfg(all(windows, feature = "desktop"))]
             shortcut_selection: None,
         })
@@ -406,6 +421,7 @@ impl Workspace {
             }),
             portrait_inputs: None,
             gog_inputs: Vec::new(),
+            title_inputs: BTreeMap::new(),
             #[cfg(all(windows, feature = "desktop"))]
             shortcut_selection: None,
         })
@@ -449,6 +465,11 @@ impl Workspace {
                 return Err("Installation evidence or artwork settings changed. Review the Steam update again.".into());
             }
         }
+        let target = Settings {
+            steam_root: preview.plan.root().to_owned(),
+            ..Settings::default()
+        };
+        self.validate_title_inputs(&target, preview.profile, &preview.title_inputs)?;
         for change in preview
             .plan
             .changes()
@@ -469,11 +490,9 @@ impl Workspace {
             || !preview.gog_inputs.is_empty()
             || copy_additions().next().is_some()
         {
-            let target = Settings {
-                steam_root: preview.plan.root().to_owned(),
-                ..Settings::default()
-            };
             planner.apply_unified_with_check(&preview.plan, &BTreeMap::new(), || {
+                self.validate_title_inputs(&target, preview.profile, &preview.title_inputs)
+                    .map_err(std::io::Error::other)?;
                 self.validate_copy_additions(&target, preview.profile, copy_additions())
                     .map_err(std::io::Error::other)?;
                 if let Some(inputs) = &preview.portrait_inputs {
@@ -509,6 +528,24 @@ impl Workspace {
             planner.apply(&preview.plan)
         };
         outcome.map_err(|error| format!("Apply Steam preview: {error}"))
+    }
+
+    fn validate_title_inputs(
+        &self,
+        settings: &Settings,
+        profile: u32,
+        inputs: &BTreeMap<StoreProductId, Option<String>>,
+    ) -> Result<(), String> {
+        if !inputs.is_empty() {
+            let titles = self.title_overrides(settings, profile)?;
+            if inputs
+                .iter()
+                .any(|(id, title)| titles.get(id) != title.as_ref())
+            {
+                return Err("A display title changed. Review again.".into());
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn profile_state_file(

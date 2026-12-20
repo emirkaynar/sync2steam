@@ -5,14 +5,15 @@ use std::{
 };
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::input::{InputEvent, InputState};
+use gpui_kit::base::input::{InputAccessibility, InputEvent, InputState, TextareaState};
 use gpui_kit::base::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::{Icon, tooltip::Tooltip};
 use gpui_kit::{
-    App, AppContext, Context, Div, ElementId, FocusHandle, InteractiveElement, IntoElement,
-    ObjectFit, ParentElement, Pixels, Point, RenderImage, Role, ScrollHandle, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, StyledImage, UniformListScrollHandle, Window,
-    div, img, point, prelude::FluentBuilder as _, px, transparent_black,
+    App, AppContext, Context, Div, ElementId, EntityInputHandler, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, Point, RenderImage, Role,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement, Styled, StyledImage,
+    UniformListScrollHandle, Window, deferred, div, img, point, prelude::FluentBuilder as _, px,
+    transparent_black,
 };
 use sync2steam_core::{Product, StoreProductId};
 use sync2steam_steam::ArtworkSlot;
@@ -63,7 +64,18 @@ impl DetailsTab {
     }
 }
 
+struct TitleDraft {
+    id: StoreProductId,
+    profile: Option<u32>,
+    original: String,
+    error: Option<String>,
+}
+
 pub(crate) struct Artwork {
+    title_input: gpui_kit::Entity<TextareaState>,
+    title_focus: FocusHandle,
+    rename_scope: FocusHandle,
+    title_draft: Option<TitleDraft>,
     pub product: Option<StoreProductId>,
     details_loading: bool,
     details_error: Option<String>,
@@ -118,7 +130,47 @@ impl Artwork {
             }
         })
         .detach();
+        let title_input = cx.new(|cx| {
+            let mut input = TextareaState::new(window, cx).submit_on_enter(true);
+            input.set_accessibility(title_accessibility(None));
+            input
+        });
+        cx.subscribe_in(
+            &title_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::PressEnter {
+                    secondary: false,
+                    shift: false,
+                } => {
+                    this.commit_title_input(window, cx);
+                }
+                InputEvent::Change => {
+                    if let Some(draft) = &mut this.artwork.title_draft
+                        && draft.error.take().is_some()
+                    {
+                        this.artwork.title_input.update(cx, |input, _| {
+                            input.set_accessibility(title_accessibility(None));
+                        });
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        let rename_scope = cx.focus_handle();
+        cx.on_focus_out(&rename_scope, window, |this, _, _, cx| {
+            if this.artwork.title_draft.take().is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
+            title_input,
+            title_focus: cx.focus_handle().tab_stop(true),
+            rename_scope,
+            title_draft: None,
             product: None,
             details_loading: false,
             details_error: None,
@@ -191,6 +243,7 @@ impl Desktop {
         if self.is_busy() || self.library.focused.take().is_none() {
             return;
         }
+        self.artwork.title_draft = None;
         self.details_generation = self.details_generation.wrapping_add(1);
         self.artwork.product = None;
         self.artwork.editing = false;
@@ -225,6 +278,7 @@ impl Desktop {
         if self.library.focused.as_ref() == Some(id) {
             return;
         }
+        self.artwork.title_draft = None;
         self.details_generation = self.details_generation.wrapping_add(1);
         self.copy_editor.reset_picker();
         self.artwork.details_tab = DetailsTab::Artwork;
@@ -652,6 +706,7 @@ impl Desktop {
                     .flex()
                     .flex_col()
                     .min_w_0()
+                    .flex_1()
                     .gap_1()
                     .child(
                         div()
@@ -669,15 +724,269 @@ impl Desktop {
                                 },
                             )),
                     )
-                    .child(
-                        div()
-                            .text_size(px(18.))
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child(product.title.clone()),
-                    )
+                    .child(self.details_title(product, cx))
                     .children(editing.then(|| quiet(slot_label(self.artwork.slot), cx))),
             )
             .child(hint_for(close, &self.artwork.entry_focus, label, cx))
+    }
+
+    pub(crate) fn begin_rename(
+        &mut self,
+        id: &StoreProductId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.rename_disabled() {
+            return;
+        }
+        if !self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.products.iter().any(|product| product.id == *id))
+        {
+            return;
+        }
+        self.open_game_details(id, window, cx);
+        if self.active_title_draft(id).is_some() {
+            return;
+        }
+        let Some(title) = self
+            .current_product()
+            .map(|p| self.library.display_title(p).to_owned())
+        else {
+            return;
+        };
+        self.artwork.title_input.update(cx, |input, cx| {
+            input.set_value(title.clone(), window, cx);
+            input.set_accessibility(title_accessibility(None));
+        });
+        self.artwork.title_draft = Some(TitleDraft {
+            id: id.clone(),
+            profile: self.settings.steam_profile,
+            original: title,
+            error: None,
+        });
+        let id = id.clone();
+        cx.on_next_frame(window, move |this, window, cx| {
+            if this.active_title_draft(&id).is_some() {
+                this.artwork.title_input.update(cx, |input, cx| {
+                    window.focus(&Focusable::focus_handle(input, cx), cx);
+                    input.select_all(window, cx);
+                });
+            }
+        });
+        cx.notify();
+    }
+
+    fn active_title_draft(&self, id: &StoreProductId) -> Option<&TitleDraft> {
+        self.artwork
+            .title_draft
+            .as_ref()
+            .filter(|draft| &draft.id == id && draft.profile == self.settings.steam_profile)
+    }
+
+    fn rename_disabled(&self) -> bool {
+        self.is_busy()
+            || self.valid_account().is_none()
+            || (self.workspace.is_none()
+                && !crate::desktop::fixture_enabled()
+                && !cfg!(target_arch = "wasm32"))
+    }
+
+    pub(crate) fn cancel_title_rename(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let active = self
+            .library
+            .focused
+            .as_ref()
+            .is_some_and(|id| self.active_title_draft(id).is_some());
+        self.artwork.title_draft = None;
+        if !active {
+            return false;
+        }
+        window.focus(&self.artwork.title_focus, cx);
+        cx.notify();
+        true
+    }
+
+    fn commit_title_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.artwork.title_input.update(cx, |input, cx| {
+            input
+                .marked_text_range(window, cx)
+                .is_none()
+                .then(|| input.value().to_string())
+        });
+        if let Some(value) = value {
+            self.finish_rename(Some(value), window, cx);
+        }
+    }
+
+    fn finish_rename(
+        &mut self,
+        value: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = self.library.focused.clone() else {
+            return;
+        };
+        if self.is_busy() || self.active_title_draft(&id).is_none() {
+            return;
+        }
+        match self.save_display_title(&id, value, cx) {
+            Ok(()) => {
+                self.cancel_title_rename(window, cx);
+                self.reveal_renamed_game(&id);
+            }
+            Err(error) => {
+                self.artwork.title_input.update(cx, |input, cx| {
+                    input.set_accessibility(title_accessibility(Some(&error)));
+                    cx.notify();
+                });
+                if let Some(draft) = &mut self.artwork.title_draft {
+                    draft.error = Some(error);
+                }
+                let focus = self.artwork.title_input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    fn details_title(&self, product: &Product, cx: &Context<Self>) -> impl IntoElement {
+        const ACTION_WIDTH: f32 = 36.;
+        let draft = self.active_title_draft(&product.id);
+        let title = draft.map_or_else(
+            || self.library.display_title(product),
+            |draft| draft.original.as_str(),
+        );
+        let disabled = self.rename_disabled();
+        let title_id = product.id.clone();
+        let pencil_id = product.id.clone();
+        div()
+            .relative()
+            .flex()
+            .w_full()
+            .items_start()
+            .min_w_0()
+            .max_w_full()
+            .text_size(px(18.))
+            .line_height(px(24.))
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .child(
+                div()
+                    .id("details-game-title")
+                    .min_w_0()
+                    .when(draft.is_some(), |title| title.invisible())
+                    .child(title.to_owned())
+                    .when(!disabled && draft.is_none(), |title| {
+                        title.on_click(cx.listener(
+                            move |this, event: &gpui_kit::ClickEvent, window, cx| {
+                                if event.click_count() == 2 {
+                                    this.begin_rename(&title_id, window, cx);
+                                }
+                            },
+                        ))
+                    }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .ml_2()
+                    .w(px(ACTION_WIDTH))
+                    .min_h(px(28.))
+                    .when(draft.is_none(), |slot| {
+                        slot.child(
+                            detail_control("rename-title", "Rename game", disabled, cx)
+                                .w(px(ACTION_WIDTH))
+                                .child(Icon::new(IconName::Pencil).size(px(14.)))
+                                .when(!disabled, |control| {
+                                    control.track_focus(&self.artwork.title_focus).on_click(
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.begin_rename(&pencil_id, window, cx);
+                                        }),
+                                    )
+                                }),
+                        )
+                    }),
+            )
+            .children(draft.map(|draft| {
+                div()
+                    .id("rename-title-editor")
+                    .track_focus(&self.artwork.rename_scope)
+                    .capture_action(cx.listener(
+                        |this, _: &gpui_kit::base::input::Escape, window, cx| {
+                            if this.artwork.title_input.update(cx, |input, cx| {
+                                input.marked_text_range(window, cx).is_none()
+                            }) {
+                                this.cancel_title_rename(window, cx);
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .gap_2()
+                    .items_start()
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .min_w_0()
+                            .rounded(px(CONTROL))
+                            .shadow(crate::desktop::design::focus_shadows(cx))
+                            .child(self.artwork.title_input.clone()),
+                    )
+                    .child(
+                        detail_control("save-title", "Save game title", disabled, cx)
+                            .w(px(44.))
+                            .px_0()
+                            .text_sm()
+                            .child("Save")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.commit_title_input(window, cx);
+                            })),
+                    )
+                    .when(
+                        self.library.display_titles.contains_key(&product.id),
+                        |row| {
+                            row.child(
+                                detail_control("reset-title", "Reset to store title", disabled, cx)
+                                    .text_sm()
+                                    .px_1()
+                                    .child("Reset")
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Reset to store title").build(window, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.finish_rename(None, window, cx);
+                                    })),
+                            )
+                        },
+                    )
+                    .children(draft.error.as_ref().map(|error| {
+                        deferred(
+                            div()
+                                .absolute()
+                                .top_full()
+                                .mt_1()
+                                .left_0()
+                                .w_full()
+                                .rounded(px(CONTROL))
+                                .bg(Palette::read(cx).background)
+                                .text_size(px(12.))
+                                .line_height(px(15.))
+                                .font_weight(gpui_kit::FontWeight::NORMAL)
+                                .px_2()
+                                .child(error.clone()),
+                        )
+                        .with_priority(1)
+                    }))
+            }))
     }
 
     fn details_tabs(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -862,6 +1171,7 @@ impl Desktop {
 
     fn render_library_summary(&self, cx: &Context<Self>) -> Div {
         let (add, remove) = self.library.counts();
+        let rename = self.library.rename_count();
         let mut stores = BTreeMap::new();
         let mut titles = BTreeMap::new();
         let mut managed = 0;
@@ -882,7 +1192,7 @@ impl Desktop {
             for product in &snapshot.products {
                 *stores.entry(product.id.store()).or_insert(0) += 1;
                 if self.library.selected.contains_key(&product.id) {
-                    titles.insert(&product.id, &product.title);
+                    titles.insert(&product.id, self.library.display_title(product));
                 }
                 if !hidden.contains(product.id.as_str()) {
                     match self.added_to_steam(&product.id) {
@@ -934,7 +1244,7 @@ impl Desktop {
                             .child(summary_row(management_status(Some(false)), unmanaged, cx))
                     })),
             )
-            .children((add + remove > 0).then(|| {
+            .children((add + remove + rename > 0).then(|| {
                 div()
                     .flex()
                     .flex_col()
@@ -946,11 +1256,12 @@ impl Desktop {
                             .child("Pending changes"),
                     )
                     .child(quiet(
-                        match (add, remove) {
-                            (0, n) => format!("{n} to remove"),
-                            (n, 0) => format!("{n} to add"),
-                            _ => format!("{add} to add · {remove} to remove"),
-                        },
+                        [(add, "add"), (remove, "remove"), (rename, "rename")]
+                            .into_iter()
+                            .filter(|(count, _)| *count > 0)
+                            .map(|(count, action)| format!("{count} to {action}"))
+                            .collect::<Vec<_>>()
+                            .join(" · "),
                         cx,
                     ))
                     .children(self.library.selected.iter().enumerate().map(
@@ -958,12 +1269,17 @@ impl Desktop {
                             let product_id = id.clone();
                             let (title, action, undo) = match intent {
                                 ShortcutIntent::Add => (
-                                    titles.get(id).map_or(id.as_str(), |title| title.as_str()),
+                                    titles.get(id).copied().unwrap_or(id.as_str()),
                                     "Add",
                                     "Undo addition",
                                 ),
-                                ShortcutIntent::Remove { title, .. } => {
-                                    (title.as_str(), "Remove", "Undo removal")
+                                ShortcutIntent::Remove { title, .. } => (
+                                    titles.get(id).copied().unwrap_or(title),
+                                    "Remove",
+                                    "Undo removal",
+                                ),
+                                ShortcutIntent::Rename { title, desired, .. } => {
+                                    (desired.as_str(), title.as_str(), "Undo rename")
                                 }
                             };
                             div()
@@ -971,12 +1287,14 @@ impl Desktop {
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .child(title.to_owned())
-                                        .child(quiet(action, cx)),
-                                )
+                                .child(div().min_w_0().child(title.to_owned()).child(quiet(
+                                    if matches!(intent, ShortcutIntent::Rename { .. }) {
+                                        format!("Rename from {action}")
+                                    } else {
+                                        action.to_owned()
+                                    },
+                                    cx,
+                                )))
                                 .child(
                                     detail_control(
                                         format!("undo-{}", id.as_str()),
@@ -1015,9 +1333,15 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_busy() || self.library.selected.remove(id).is_none() {
+        if self.is_busy() || !self.library.selected.contains_key(id) {
             return;
         }
+        if let Err(error) = self.undo_display_titles(std::iter::once(id), cx) {
+            self.error = Some(error);
+            cx.notify();
+            return;
+        }
+        self.library.selected.remove(id);
         self.invalidate_preview();
         self.clear_footer_success(cx);
         if self.library.selected_only
@@ -1028,6 +1352,15 @@ impl Desktop {
         window.focus(&self.details_focus, cx);
         cx.notify();
     }
+}
+
+fn title_accessibility(error: Option<&str>) -> InputAccessibility {
+    InputAccessibility::new(Some(Role::TextInput))
+        .with_label(Some(error.map_or_else(
+            || "Game title".into(),
+            |error| format!("Game title. {error}").into(),
+        )))
+        .with_value_exposed(true)
 }
 
 fn details_scroll(panel: impl IntoElement, id: &'static str, scroll: &ScrollHandle) -> Div {

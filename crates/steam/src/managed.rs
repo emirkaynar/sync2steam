@@ -73,6 +73,11 @@ pub enum ChangeRequest {
     Remove {
         source_id: String,
     },
+    Rename {
+        source_id: String,
+        old_title: String,
+        title: String,
+    },
     RefreshStatus {
         source_id: String,
         status: InstallStatus,

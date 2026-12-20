@@ -11,6 +11,14 @@ Sync2Steam is a Windows-first, on-demand shortcut publisher. Epic and GOG use lo
 | [steam](../../crates/steam/src) | Validate a root and numbered profile. Decode and patch the supported VDF layout. Compare managed ownership evidence, render the exact change set and guard Steam writes, artwork changes, backups, restore and interrupted recovery. |
 | [app](../../crates/app/src/main.rs) | Routes desktop, CLI and headless launches into feature modules. Each feature owns its operations and presentation. The [source map](../../docs/contributing/source-map.md) identifies their entry points. [Platform bindings](../../crates/app/src/platform) handle Steam registry discovery, credentials, HTTP and launcher activation. |
 
+## Library names
+
+[Display titles](../../crates/app/src/library/titles.rs) are scoped to the Steam root, profile and store product ID. A linked entry uses its anchor's title regardless of launch preference. Retain each copy's override across unlinking. Search the displayed title and both original names. Keep store evidence, copy matching, artwork lookup and launch identity independent of edits.
+
+The [shared comparison key](../../crates/app/src/library/name_sort.rs) ignores leading English articles, trademark marks and punctuation for primary ordering. Compare digit runs naturally, treat eligible uppercase Roman numerals as sequel numbers and compare terminal edition descriptors after the base title. Preserve exact spelling for display and use stable product IDs to break ties. Keep the rules independent of game names.
+
+Store a pending managed rename alongside the profile override. Review it against the existing shortcut identity and prior title, then update only the name and ownership record through closed-client Apply. An unmanaged rename never selects a game for publication.
+
 ## Request flow
 
 The desktop [shell](../../crates/app/src/desktop/shell.rs) owns window navigation, focus and job lifecycle. The [library model](../../crates/app/src/library/model.rs) tracks filters and profile-bound selection intent. [Apply](../../crates/app/src/steam_sync/apply_selection.rs) freezes that intent and prepares guarded Steam transactions. [Backup review](../../crates/app/src/backups/review.rs) handles explicit recovery and restore.

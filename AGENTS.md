@@ -8,6 +8,8 @@ Sync2Steam publishes selected games from local stores as Steam shortcuts. Find t
 - Desktop · [UI standards](.agents/standards/ui.md)
 - Code, security and testing · [Engineering standards](.agents/standards/engineering.md)
 
+Keep temporary plans, scratch files and test artifacts under `target/`. Record durable project guidance, decisions and verification notes in the relevant Markdown files under `.agents/`.
+
 Use the pinned Windows x64 MSVC [development setup](CONTRIBUTING.md#development-setup).
 
 ```powershell

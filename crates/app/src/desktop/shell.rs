@@ -514,6 +514,9 @@ impl Desktop {
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.cancel_title_rename(window, cx) {
+            return true;
+        }
         match self.page {
             Page::Settings if !self.is_busy() => {
                 if !self.cancel_artwork_cache_confirmation(window, cx) {

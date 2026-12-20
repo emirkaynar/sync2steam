@@ -202,6 +202,43 @@ impl ManagedProfile {
         Ok(())
     }
 
+    pub(super) fn rename(
+        &self,
+        source_id: &str,
+        (old_title, title): (&str, &str),
+        ledger: &mut Ledger,
+        document: &mut Document,
+        plan: &mut Plan,
+    ) -> io::Result<()> {
+        if title.trim().is_empty() || title.len() > 1024 || title.chars().any(char::is_control) {
+            return Err(invalid(
+                "shortcut title is empty, too long, or contains a control character",
+            ));
+        }
+        let binding = ledger
+            .entries
+            .get_mut(source_id)
+            .ok_or_else(|| invalid("the selected source has no managed binding"))?;
+        let position = self.verify_binding(document, binding)?;
+        if binding.title != old_title || title == old_title {
+            return Err(conflict("the shortcut name changed since it was selected"));
+        }
+        if document.list()?.iter().any(|shortcut| {
+            shortcut.app_id != binding.app_id && shortcut.name.eq_ignore_ascii_case(title)
+        }) {
+            return Err(conflict(
+                "a shortcut already uses this title; choose a distinct display title",
+            ));
+        }
+        let mut fields = document.records[position].fields()?.to_vec();
+        shortcuts::set(&mut fields, "AppName", Value::Text(title.to_owned()));
+        document.records[position].value = Value::Object(fields);
+        binding.title = title.to_owned();
+        plan.changes
+            .push(binding.change(source_id, ChangeKind::Update, 0));
+        Ok(())
+    }
+
     pub(super) fn remove(
         &self,
         source_id: &str,

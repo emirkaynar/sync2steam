@@ -14,6 +14,7 @@ use sync2steam_steam::{ManagedShortcut, Profile};
 pub(crate) mod fixture;
 
 pub(crate) struct TargetState {
+    titles: super::titles::TitleSettings,
     managed: Vec<ManagedShortcut>,
     steam_running: Option<bool>,
     collections: Result<CollectionPreferences, String>,
@@ -51,6 +52,7 @@ impl TargetState {
 
     pub fn load(workspace: &Workspace, settings: &Settings, account: u32) -> Self {
         let managed = workspace.managed(settings, account);
+        let titles = workspace.title_settings(settings, account);
         let pending = workspace.pending_recovery(settings, account);
         let available = workspace.writes_available(settings, account);
         let error = managed
@@ -58,9 +60,11 @@ impl TargetState {
             .err()
             .or(pending.as_ref().err())
             .or(available.as_ref().err())
+            .or(titles.as_ref().err())
             .cloned();
         Self {
             managed: managed.unwrap_or_default(),
+            titles: titles.unwrap_or_default(),
             steam_running: crate::steam_sync::apply_ui::steam_running().ok(),
             collections: workspace.collection_preferences(settings, account),
             copies: workspace.copy_preferences(settings, account),
@@ -245,6 +249,7 @@ impl Desktop {
     pub fn accept_target(&mut self, target: Option<TargetState>) {
         let target_verified = target.as_ref().is_some_and(|target| target.error.is_none());
         if let Some(target) = target {
+            self.library.title_settings = target.titles;
             self.steam_running = target.steam_running;
             self.collections.saved = target.collections;
             self.copy_editor
@@ -255,6 +260,7 @@ impl Desktop {
             self.target_error = target.error;
         } else {
             self.managed.clear();
+            self.library.title_settings = Default::default();
             self.steam_running = None;
             self.collections.saved = Ok(CollectionPreferences::default());
             self.copy_editor

@@ -7,6 +7,8 @@ mod grid;
 mod list;
 #[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
 pub(crate) mod model;
+#[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
+mod name_sort;
 mod scan;
 #[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
 pub(crate) mod session;
@@ -14,6 +16,7 @@ pub(crate) mod session;
 pub(crate) mod store_badges;
 #[cfg(feature = "desktop")]
 pub(crate) mod stores;
+mod titles;
 #[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
 pub(crate) mod toolbar;
 #[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]

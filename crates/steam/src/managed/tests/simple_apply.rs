@@ -15,6 +15,55 @@ fn members(envelope: &Json) -> Json {
 }
 
 #[test]
+fn reviewed_rename_preserves_identity_and_rejects_title_conflicts() {
+    let fixture = fixture();
+    let profile = &fixture.profile;
+    seed_collection_namespace(profile);
+    foreign_record(profile, "Already used");
+    let names = ShortcutCollectionNames::default();
+    let initial = profile
+        .preview_add_remove(
+            &[ChangeRequest::Upsert(fixture.desired.clone())],
+            false,
+            &names,
+        )
+        .unwrap();
+    profile.apply_with(&initial, &closed).unwrap();
+    let binding = profile.verified_managed().unwrap().pop().unwrap();
+    let before_collections = entries(profile);
+    let request = |old: &str, title: &str| ChangeRequest::Rename {
+        source_id: binding.source_id.clone(),
+        old_title: old.into(),
+        title: title.into(),
+    };
+    for request in [
+        request(&binding.title, "already USED"),
+        request("Stale name", "New name"),
+        request(&binding.title, "Invalid\nname"),
+    ] {
+        assert!(
+            profile
+                .preview_add_remove(&[request], false, &names)
+                .is_err()
+        );
+    }
+    let mut expected = binding.clone();
+    expected.title = "Renamed game".into();
+    let plan = profile
+        .preview_add_remove(&[request(&binding.title, &expected.title)], false, &names)
+        .unwrap();
+    assert_eq!(plan.changes()[0].kind, ChangeKind::Update);
+    assert_eq!(plan.changes()[0].app_id, binding.app_id);
+    assert_eq!(plan.changes()[0].artwork_changes, 0);
+    assert!(plan.collection_changes().is_empty());
+    let running = || Err(io::Error::from(io::ErrorKind::WouldBlock));
+    assert!(profile.apply_with(&plan, &running).is_err());
+    profile.apply_with(&plan, &closed).unwrap();
+    assert_eq!(profile.verified_managed().unwrap(), [expected]);
+    assert_eq!(entries(profile), before_collections);
+}
+
+#[test]
 fn add_remove_renames_existing_epic_and_preserves_legacy_and_manual_collection_data() {
     let fixture = fixture();
     let profile = &fixture.profile;

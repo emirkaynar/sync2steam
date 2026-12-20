@@ -175,9 +175,7 @@ impl Desktop {
             );
             self.footer.clear_outcome();
         }
-        if let Some(snapshot) = &self.snapshot {
-            self.library.project(&snapshot.products);
-        }
+        self.restore_display_titles();
     }
 
     pub(crate) fn added_to_steam(&self, id: &StoreProductId) -> Option<bool> {
@@ -246,6 +244,16 @@ impl Desktop {
             + rows_for_notice(self.library_notice_height, layout.row_height());
         let max_offset = (layout.row_height() * total_rows - height).max(px(0.));
         base.set_offset(point(px(0.), -offset.min(max_offset)));
+    }
+
+    pub(crate) fn reveal_renamed_game(&mut self, id: &StoreProductId) {
+        if let Some(index) = self.library_index(id) {
+            self.roving.index = index;
+            self.roving.id = Some(id.clone());
+            if let Some(layout) = self.roving.layout {
+                self.reveal_result(index, layout);
+            }
+        }
     }
 
     pub(crate) fn reveal_focused_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -346,6 +354,9 @@ impl Desktop {
         self.clear_footer_success(cx);
         let checked = !self.library.checked(id);
         self.library.set_checked(id, checked);
+        if checked && self.library.added_to_steam(id) == Some(true) {
+            self.restore_display_titles();
+        }
         self.invalidate_preview();
         if self.library.selected_only {
             self.update_library_projection(cx);
@@ -414,6 +425,7 @@ impl Desktop {
         match self.library.selected.get(id) {
             Some(ShortcutIntent::Add) => "Pending addition",
             Some(ShortcutIntent::Remove { .. }) => "Pending removal",
+            Some(ShortcutIntent::Rename { .. }) => "Pending rename",
             None => management_status(self.added_to_steam(id)),
         }
     }
@@ -422,6 +434,7 @@ impl Desktop {
         let icon = match self.library.selected.get(id)? {
             ShortcutIntent::Add => IconName::CirclePlus,
             ShortcutIntent::Remove { .. } => IconName::CircleMinus,
+            ShortcutIntent::Rename { .. } => IconName::Pencil,
         };
         Some(Icon::new(icon).size(px(16.)))
     }
@@ -429,6 +442,7 @@ impl Desktop {
     pub(super) fn result_target(
         &self,
         item: &ResultItem<'_>,
+        show_tooltip: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -444,14 +458,7 @@ impl Desktop {
             .join(" and ");
         let installation = Filter::from_installation(self.library.installation(game)).name();
         let steam = self.result_steam_status(&id);
-        let tooltip = if steam == management_status(Some(true)) {
-            format!(
-                "{} · {installation} · {steam}\n{MANAGED_SHORTCUT_HINT}",
-                game.title
-            )
-        } else {
-            format!("{} · {installation} · {steam}", game.title)
-        };
+        let title = self.library.display_title(game);
         let inspected = if self.library.focused.as_ref() == Some(&id) {
             " Details open."
         } else {
@@ -462,10 +469,17 @@ impl Desktop {
         div()
             .id(format!("details:{}", id.as_str()))
             .role(Role::Button)
-            .aria_label(game.title.clone())
+            .aria_label(title.to_owned())
             .aria_description(description)
             .aria_keyshortcuts("Enter")
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .when(show_tooltip, |target| {
+                let mut tooltip = format!("{title} · {installation} · {steam}");
+                if steam == management_status(Some(true)) {
+                    tooltip.push('\n');
+                    tooltip.push_str(MANAGED_SHORTCUT_HINT);
+                }
+                target.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            })
             .when(active, |target| target.aria_active_descendant())
             .when(!self.is_busy(), |target| {
                 target
@@ -492,7 +506,10 @@ impl Desktop {
         div()
             .id(format!("steam-selection:{}", id.as_str()))
             .role(Role::CheckBox)
-            .aria_label(format!("Include {} in Steam", game.title))
+            .aria_label(format!(
+                "Include {} in Steam",
+                self.library.display_title(game)
+            ))
             .aria_description(if enabled {
                 self.result_steam_status(&id)
             } else {
