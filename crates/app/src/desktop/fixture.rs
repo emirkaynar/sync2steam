@@ -1,6 +1,9 @@
 //! Instrumentation for the ignored, workspace-free Windows test only.
-use gpui_kit::{App, Context, ScrollHandle, Window, point, px};
-use std::time::Instant;
+use gpui_kit::{
+    App, Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+    ScrollHandle, Window, base::TooltipTransition, point, px,
+};
+use std::time::{Duration, Instant};
 
 pub(super) fn prepare(window: &mut Window, cx: &mut Context<super::Desktop>) {
     if std::env::var_os("SYNC2STEAM_FIXTURE_GAME_MENU").is_some() {
@@ -10,7 +13,49 @@ pub(super) fn prepare(window: &mut Window, cx: &mut Context<super::Desktop>) {
             desktop.update(cx, |view, cx| view.change_view(!list, window, cx));
             window.focus(&desktop.read(cx).library_results_focus.clone(), cx);
             let count = desktop.read(cx).library.rows.len();
-            exercise_menu(desktop, 0, count, window);
+            let tooltips = super::design::hover_tooltips(window, cx).unwrap();
+            let observed = tooltips.fixture_transition.clone();
+            desktop.update(cx, |_, cx| {
+                cx.spawn_in(window, async move |desktop, cx| {
+                    // Wait for the view switch and GPUI's native focus to settle.
+                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                    let desktop_entity = desktop.upgrade().expect("fixture desktop");
+                    cx.update(|window, cx| {
+                        let position = desktop_entity.read(cx).fixture_menu_result(0).1;
+                        move_pointer(position, window, cx);
+                    }).unwrap();
+                    cx.background_executor().timer(Duration::from_millis(350)).await;
+                    assert!(observed.get().is_none(), "initial tooltip delay was skipped");
+                    cx.background_executor().timer(Duration::from_millis(600)).await;
+                    assert!(matches!(observed.get(), Some(TooltipTransition::Enter { .. })));
+                    cx.update(|window, cx| {
+                        let position = desktop_entity.read(cx).fixture_menu_result(1).1;
+                        move_pointer(position, window, cx);
+                    }).unwrap();
+                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                    assert!(matches!(observed.get(), Some(TooltipTransition::Switch { previous, current, .. }) if previous != current),
+                        "neighbor's tooltip should switch without another delay");
+                    eprintln!("Game tooltip: delayed entrance and immediate animated handoff");
+                    let (settings, refresh) = cx.update(|window, cx| {
+                        let view = desktop_entity.read(cx);
+                        let scroll = if view.grid { &view.grid_scroll } else { &view.library_scroll };
+                        let bounds = scroll.0.borrow().base_handle.bounds();
+                        let settings = point(bounds.right() - px(16.), bounds.top() - px(24.));
+                        let refresh = point(settings.x - px(40.), settings.y);
+                        move_pointer(settings, window, cx);
+                        (settings, refresh)
+                    }).unwrap();
+                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                    cx.update(|window, cx| move_pointer(refresh, window, cx)).unwrap();
+                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                    assert!(matches!(observed.get(), Some(TooltipTransition::Switch { previous, current, .. }) if previous.contains(&settings) && current.contains(&refresh)),
+                        "toolbar hints should also switch without another delay");
+                    eprintln!("Toolbar tooltip: immediate animated handoff between Settings and Refresh");
+                    cx.update(|window, _| {
+                        exercise_menu_pointer(desktop_entity, 0, count, window);
+                    }).unwrap();
+                }).detach();
+            });
         });
     }
     let probe = std::env::var_os("SYNC2STEAM_FIXTURE_SCROLL").is_some();
@@ -96,6 +141,66 @@ fn sample_frame(scroll: ScrollHandle, window: &Window, mut times: Vec<u128>, las
         }
         window.refresh();
         sample_frame(scroll, window, times, now);
+    });
+}
+
+fn move_pointer(position: gpui_kit::Point<gpui_kit::Pixels>, window: &mut Window, cx: &mut App) {
+    window.dispatch_event(
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position,
+            ..Default::default()
+        }),
+        cx,
+    );
+}
+
+// Exercise outside-click capture and the new target's bubble listener in the same dispatch.
+fn exercise_menu_pointer(
+    desktop: gpui_kit::Entity<super::Desktop>,
+    step: usize,
+    count: usize,
+    window: &mut Window,
+) {
+    window.on_next_frame(move |window, cx| {
+        let view = desktop.read(cx);
+        if step == 3 {
+            assert!(view.game_menu.is_none());
+            exercise_menu(desktop, 0, count, window);
+            return;
+        }
+        if step > 0 {
+            let (expected, _) = view.fixture_menu_result(2 - step);
+            let target = view
+                .game_menu
+                .as_ref()
+                .expect("right click should open a game menu");
+            assert_eq!(target.fixture_target(), &expected);
+            assert!(view.library.selected.is_empty());
+        }
+        if step == 2 {
+            window.dispatch_keystroke(gpui_kit::Keystroke::parse("escape").unwrap(), cx);
+        } else {
+            let (_, position) = view.fixture_menu_result(1 - step);
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Right,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Right,
+                    position,
+                    click_count: 1,
+                    ..Default::default()
+                }),
+                cx,
+            );
+        }
+        exercise_menu_pointer(desktop, step + 1, count, window);
     });
 }
 

@@ -526,6 +526,33 @@ impl Desktop {
         cx.notify();
     }
 
+    fn result_menu_position(&self, index: usize, layout: ResultsLayout) -> gpui_kit::Point<Pixels> {
+        let handle = self.results_scroll(layout).0.borrow();
+        let base = &handle.base_handle;
+        let bounds = base.bounds();
+        let group_index = if index >= self.library.visible_count {
+            index - self.library.visible_count
+        } else {
+            index
+        };
+        let column = group_index % layout.columns();
+        let row = self.result_row(index, layout);
+        point(
+            bounds.origin.x + bounds.size.width / layout.columns() as f32 * (column as f32 + 0.5),
+            bounds.origin.y + base.offset().y + layout.row_height() * (row as f32 + 0.5),
+        )
+    }
+
+    #[cfg(all(windows, test, debug_assertions))]
+    pub(crate) fn fixture_menu_result(
+        &self,
+        index: usize,
+    ) -> (StoreProductId, gpui_kit::Point<Pixels>) {
+        let result = self.result_product(index).expect("fixture result");
+        let layout = self.roving.layout.expect("rendered library layout");
+        (result.id.clone(), self.result_menu_position(index, layout))
+    }
+
     fn results_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.is_busy() {
             return;
@@ -562,20 +589,8 @@ impl Desktop {
                     "h" => self.game_toggle_hidden(&id, window, cx),
                     "f2" => self.begin_rename(&id, window, cx),
                     _ => {
-                        let base = self.results_scroll(layout).0.borrow().base_handle.clone();
-                        let bounds = base.bounds();
-                        let col = if self.roving.index >= self.library.visible_count {
-                            self.roving.index - self.library.visible_count
-                        } else {
-                            self.roving.index
-                        } % layout.columns();
-                        let x = bounds.origin.x
-                            + bounds.size.width / layout.columns() as f32 * (col as f32 + 0.5);
-                        let y = bounds.origin.y
-                            + base.offset().y
-                            + layout.row_height()
-                                * (self.result_row(self.roving.index, layout) as f32 + 0.5);
-                        self.open_game_menu(&id, point(x, y), window, cx);
+                        let position = self.result_menu_position(self.roving.index, layout);
+                        self.open_game_menu(&id, position, window, cx);
                     }
                 }
             }

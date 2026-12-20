@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{FocusableExt, Icon, Sizable, input::Input, tooltip::Tooltip};
+use gpui_kit::component::{FocusableExt, Icon, Sizable, input::Input};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     App, Context, Div, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
@@ -159,7 +159,7 @@ impl Desktop {
                     ),
             )
             .when(!search_keyboard_focused, |search| {
-                search.tooltip(|window, cx| Tooltip::new("Search games (Ctrl+F)").build(window, cx))
+                crate::desktop::tooltips::hover_hint(search, "Search games (Ctrl+F)")
             })
             .when(
                 search_keyboard_focused && window.is_window_active(),

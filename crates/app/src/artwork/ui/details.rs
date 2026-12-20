@@ -4,10 +4,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::desktop::tooltips::hover_hint;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::input::{InputAccessibility, InputEvent, InputState, TextareaState};
 use gpui_kit::base::{Scrollbar, ScrollbarMode};
-use gpui_kit::component::{Icon, tooltip::Tooltip};
+use gpui_kit::component::Icon;
 use gpui_kit::{
     App, AppContext, Context, Div, ElementId, EntityInputHandler, FocusHandle, Focusable,
     InteractiveElement, IntoElement, ObjectFit, ParentElement, Pixels, Point, RenderImage, Role,
@@ -723,14 +724,13 @@ impl Desktop {
                             .items_center()
                             .gap_2()
                             .child(self.store_label(product, cx))
-                            .child(quiet(status, cx).id("details-management-status").when(
-                                status == management_status(Some(true)),
-                                |label| {
-                                    label.tooltip(|window, cx| {
-                                        Tooltip::new(MANAGED_SHORTCUT_HINT).build(window, cx)
-                                    })
-                                },
-                            )),
+                            .child(
+                                quiet(status, cx)
+                                    .id("details-management-status")
+                                    .when(status == management_status(Some(true)), |label| {
+                                        hover_hint(label, MANAGED_SHORTCUT_HINT)
+                                    }),
+                            ),
                     )
                     .child(self.details_title(product, cx))
                     .children(editing.then(|| quiet(slot_label(self.artwork.slot), cx))),
@@ -980,9 +980,7 @@ impl Desktop {
                                     .text_sm()
                                     .px_1()
                                     .child("Reset")
-                                    .tooltip(|window, cx| {
-                                        Tooltip::new("Reset to store title").build(window, cx)
-                                    })
+                                    .map(|reset| hover_hint(reset, "Reset to store title"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.finish_rename(None, window, cx);
                                     })),

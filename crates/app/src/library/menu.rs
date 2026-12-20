@@ -5,9 +5,9 @@ use crate::desktop::{
     shell::{Page, Palette},
 };
 use gpui_kit::{
-    AnyElement, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
-    Pixels, Point, Role, StatefulInteractiveElement, Styled, Window, anchored, assets::IconName,
-    component::Icon, deferred, div, prelude::FluentBuilder, px,
+    AnyElement, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Pixels, Point, Role, StatefulInteractiveElement, Styled, Window, anchored,
+    assets::IconName, component::Icon, deferred, div, prelude::FluentBuilder, px,
 };
 use std::{path::PathBuf, sync::Arc};
 use sync2steam_core::StoreProductId;
@@ -38,6 +38,13 @@ pub(crate) struct GameMenu {
     trigger: FocusHandle,
     group: Option<Action>,
     index: usize,
+}
+
+impl GameMenu {
+    #[cfg(all(windows, test, debug_assertions))]
+    pub(crate) fn fixture_target(&self) -> &StoreProductId {
+        &self.id
+    }
 }
 
 impl Desktop {
@@ -316,11 +323,16 @@ impl Desktop {
             .border_color(tokens.border)
             .shadow_lg()
             .capture_key_down(cx.listener(Self::game_menu_key))
-            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                window.prevent_default();
-                cx.stop_propagation();
-                this.dismiss_game_menu(window, cx)
-            }))
+            .on_mouse_down_out(
+                cx.listener(|this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    this.dismiss_game_menu(window, cx);
+                    // The next game's trigger handles the same right press in the bubble phase.
+                    if event.button != MouseButton::Right {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .child(div().p_2().child(self.game_summary(&m.id, cx)));
         for (i, Item(action, icon, label, hint, enabled)) in
             self.menu_items(m).into_iter().enumerate()
@@ -358,11 +370,10 @@ impl Desktop {
                     .rounded(px(7.))
                     .text_size(px(13.))
                     .when(!enabled, |row| {
-                        row.text_color(colors.muted)
-                            .aria_description(reason)
-                            .tooltip(move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(reason).build(window, cx)
-                            })
+                        crate::desktop::tooltips::hover_hint(
+                            row.text_color(colors.muted).aria_description(reason),
+                            reason,
+                        )
                     })
                     .when(enabled, |row| {
                         row.cursor_pointer()

@@ -3,8 +3,8 @@ use gpui_kit::base::StyledExt;
 use gpui_kit::component::Icon;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Div, InteractiveElement, IntoElement, MouseButton,
-    ObjectFit, ParentElement, Render, Stateful, StatefulInteractiveElement, Styled, StyledImage,
-    WeakEntity, Window, div, img, px,
+    ObjectFit, ParentElement, Render, Role, Stateful, StatefulInteractiveElement, Styled,
+    StyledImage, WeakEntity, Window, div, img, px,
 };
 use sync2steam_core::{Product, StoreProductId};
 use sync2steam_steam::ArtworkSlot;
@@ -22,18 +22,19 @@ impl Desktop {
     }
 
     fn render_game_summary(&self, id: &StoreProductId, cx: &App) -> Div {
+        let colors = Palette::read(cx);
         let Some(game) = self
             .snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.products.iter().find(|game| &game.id == id))
         else {
-            return div().child("Game unavailable");
+            return div().text_color(colors.text).child("Game unavailable");
         };
-        let colors = Palette::read(cx);
         let installation = Filter::from_installation(self.library.installation(game)).name();
         let management = management_status(self.added_to_steam(id));
 
         div()
+            .text_color(colors.text)
             .flex()
             .items_center()
             .gap(px(GAP))
@@ -129,7 +130,7 @@ pub(super) fn game_context_target(
 
     let desktop = cx.entity().downgrade();
     let id = id.clone();
-    target.tooltip(move |_, cx| {
+    crate::desktop::tooltips::hover_tooltip(target, move |_, cx| {
         cx.new(|_| GameSummaryTooltip {
             desktop: desktop.clone(),
             id: id.clone(),
@@ -146,14 +147,16 @@ struct GameSummaryTooltip {
 impl Render for GameSummaryTooltip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(desktop) = self.desktop.upgrade() else {
-            return div();
+            return div().into_any_element();
         };
         let desktop = desktop.read(cx);
         if desktop.game_menu.is_some() {
-            return div();
+            return div().into_any_element();
         }
         let tokens = Tokens::read(cx);
         div()
+            .id("game-summary-tooltip")
+            .role(Role::Tooltip)
             .max_w(px(320.))
             .p(px(8.))
             .rounded(px(CONTROL))
@@ -161,5 +164,6 @@ impl Render for GameSummaryTooltip {
             .border_color(tokens.border)
             .bg(crate::desktop::design::Surface::Popover.fill(cx, desktop.material_active))
             .child(desktop.render_game_summary(&self.id, cx))
+            .into_any_element()
     }
 }

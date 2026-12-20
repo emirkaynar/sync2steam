@@ -21,6 +21,7 @@ pub(crate) mod material;
 pub(crate) mod notices;
 pub(crate) mod pills;
 pub(crate) mod shell;
+pub(crate) mod tooltips;
 pub(crate) use shell::Desktop;
 
 #[cfg(all(windows, test, debug_assertions))]
@@ -50,6 +51,7 @@ pub(crate) fn open_preview(font: Vec<u8>, stores: u8, cx: &mut gpui_kit::App) {
         .add_fonts(vec![Cow::Owned(font)])
         .expect("Load the preview font");
     gpui_kit::init(cx);
+    tooltips::install(cx);
     gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
         cx.new(|cx| {
             let mut desktop = Desktop::new(window, cx);
@@ -142,6 +144,7 @@ pub fn run() -> bool {
         .with_assets(DesktopAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            tooltips::install(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
