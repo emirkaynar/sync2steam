@@ -23,7 +23,24 @@ pub(crate) enum Event {
     },
     Outcome {
         operation: &'static str,
-        succeeded: bool,
+        elapsed_ms: u128,
+        failure: Option<&'static str>,
+    },
+    #[cfg(all(windows, feature = "desktop"))]
+    ShortcutBatch {
+        index: usize,
+        total: usize,
+        additions: usize,
+        removals: usize,
+        gog: usize,
+        epic: usize,
+    },
+    #[cfg(all(windows, feature = "desktop"))]
+    IoFailure {
+        stage: &'static str,
+        kind: io::ErrorKind,
+        code: Option<i32>,
+        reason: &'static str,
     },
     LibraryScan {
         source: &'static str,
@@ -65,10 +82,40 @@ impl Display for Event {
             Self::AppClosed { opened: false } => f.write_str("App | Could not open the window"),
             Self::Outcome {
                 operation,
-                succeeded,
+                elapsed_ms,
+                failure,
             } => {
-                let result = if *succeeded { "Completed" } else { "Failed" };
-                write!(f, "{operation} | {result}")
+                write!(f, "{operation} | ")?;
+                match failure {
+                    Some(reason) => write!(f, "Failed | {reason}")?,
+                    None => f.write_str("Completed")?,
+                }
+                write!(f, " | {elapsed_ms} ms")
+            }
+            #[cfg(all(windows, feature = "desktop"))]
+            Self::ShortcutBatch {
+                index,
+                total,
+                additions,
+                removals,
+                gog,
+                epic,
+            } => write!(
+                f,
+                "Apply batch {index}/{total} | add={additions} remove={removals} GOG={gog} Epic={epic}"
+            ),
+            #[cfg(all(windows, feature = "desktop"))]
+            Self::IoFailure {
+                stage,
+                kind,
+                code,
+                reason,
+            } => {
+                write!(f, "{stage} | Failed | {reason} | kind={kind:?}")?;
+                if let Some(code) = code {
+                    write!(f, " os_error={code}")?;
+                }
+                Ok(())
             }
             Self::LibraryScan {
                 source,
@@ -182,7 +229,90 @@ impl Display for Event {
     }
 }
 
+pub(crate) const UNKNOWN: &str = "Unclassified error (details withheld)";
+
+// Return constants only. Even an apparently familiar error can have a path,
+// title, credential or another log line appended to it.
+pub(crate) fn failure_reason(message: &str) -> &'static str {
+    let message = message
+        .strip_prefix("Could not save Steam changes: ")
+        .unwrap_or(message);
+    match message {
+        "Installation status changed. Try Apply again." => "Epic installation evidence changed",
+        "Cover installation evidence changed. Refresh and try Apply again." => {
+            "Cover installation evidence changed"
+        }
+        "The selected GOG games changed. Try Apply again." => "GOG product changed or missing",
+        "Steam settings changed. Try Apply again." => "Settings or linked copies changed",
+        "An artwork choice changed. Try Apply again." => "Artwork selection changed",
+        "An icon choice changed. Try Apply again." => "Pending icon changed",
+        "Steam or the selected games changed. Apply again to continue." => "Reviewed batch changed",
+        "Steam collections changed. Apply again to continue."
+        | "Steam collections changed during the transaction" => "Steam collections changed",
+        "This Steam library changed. Refresh and select the games again." => {
+            "Steam library changed"
+        }
+        "Steam, ownership, or artwork changed after review; preview again"
+        | "reviewed inputs changed while acquiring the write lock"
+        | "transaction input changed since preview" => "Reviewed Steam files changed",
+        "shortcuts changed during the transaction" | "shortcuts changed since preview" => {
+            "Shortcuts file changed"
+        }
+        "artwork changed after review" => "Steam artwork changed",
+        "another transaction needs recovery"
+        | "Open Settings → Advanced to recover the previous change." => {
+            "Previous transaction needs recovery"
+        }
+        "The Steam plan has an invalid launch binding." => "Invalid shortcut launch binding",
+        "The launch token is already registered for another product." => {
+            "Launch registration conflict"
+        }
+        "Steam executable is unavailable" => "Steam executable unavailable",
+        "Steam did not close. Close any running game, exit Steam, and try again." => {
+            "Steam did not close"
+        }
+        "Steam opened before the changes could be saved. Apply again." => {
+            "Steam reopened before write"
+        }
+        "Selected GOG game is unavailable. Refresh the library." => "Selected GOG game unavailable",
+        "Steam closed, restarted or switched profiles. Check the selected profile and apply again." => {
+            "Steam session changed"
+        }
+        "Steam opened while preparing changes. Apply again." => "Steam opened during preparation",
+        "Your Steam shortcuts changed. Refresh the Library and select the affected games again." => {
+            "Shortcut selection changed"
+        }
+        "Recover the interrupted Steam update in Backups, then try again." => {
+            "Previous transaction needs recovery"
+        }
+        "Switch to the selected Steam profile or exit Steam, then try again." => {
+            "Active Steam profile could not be verified"
+        }
+        "A background update is entering or finishing a Steam transaction. Try again shortly." => {
+            "Background transaction in progress"
+        }
+        "The Steam destination changed. Select the games again." => "Steam destination changed",
+        "Steam or its settings changed while preparing Apply." => {
+            "Steam settings changed during preparation"
+        }
+        "Two selected games would use the same Steam shortcut. Change the selection and try again." => {
+            "Shortcut identity collision"
+        }
+        _ => UNKNOWN,
+    }
+}
+
 impl Workspace {
+    #[cfg(all(windows, feature = "desktop"))]
+    pub(crate) fn log_io_failure(&self, stage: &'static str, error: &io::Error) {
+        self.log(Event::IoFailure {
+            stage,
+            kind: error.kind(),
+            code: error.raw_os_error(),
+            reason: failure_reason(&error.to_string()),
+        });
+    }
+
     pub(crate) fn log(&self, event: Event) {
         let date = Utc::now().format("%Y-%m-%d %H:%M:%S UTC");
         let line = format!("{date} | {event}\n");
@@ -190,15 +320,17 @@ impl Workspace {
         let _ = append(&self.root, line.as_bytes(), LOG_LIMIT);
     }
 
-    pub(crate) fn log_operation<T, E>(
+    pub(crate) fn log_operation<T>(
         &self,
         name: &'static str,
-        action: impl FnOnce() -> Result<T, E>,
-    ) -> Result<T, E> {
+        action: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let started = std::time::Instant::now();
         let result = action();
         self.log(Event::Outcome {
             operation: name,
-            succeeded: result.is_ok(),
+            elapsed_ms: started.elapsed().as_millis(),
+            failure: result.as_ref().err().map(|error| failure_reason(error)),
         });
         result
     }
@@ -279,6 +411,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn operation_diagnostics_explain_known_failures_and_never_echo_input() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = Workspace {
+            root: root.path().to_owned(),
+        };
+        for message in [
+            "Could not save Steam changes: The selected GOG games changed. Try Apply again.",
+            "C:/private/game?token=secret\nforged",
+        ] {
+            let result: Result<(), String> =
+                workspace.log_operation("Apply Steam changes", || Err(message.into()));
+            assert_eq!(result.unwrap_err(), message);
+        }
+        let log = fs::read_to_string(root.path().join("logs/sync2steam.log")).unwrap();
+        assert_eq!(log.lines().count(), 2);
+        assert!(log.contains("Failed | GOG product changed or missing"));
+        assert!(log.contains("details withheld"));
+        assert!(!log.contains("private") && !log.contains("secret"));
+    }
+
+    #[test]
     fn rotation_preserves_only_the_active_and_previous_history() {
         let root = tempfile::tempdir().unwrap();
         for line in [b"first\n".as_slice(), b"second\n", b"third\n"] {
@@ -301,7 +454,7 @@ mod tests {
         let workspace = Workspace {
             root: root.path().to_owned(),
         };
-        let action = workspace.log_operation("test", || Ok::<_, ()>(42));
+        let action = workspace.log_operation("test", || Ok(42));
         assert_eq!(action, Ok(42));
         assert_eq!(
             fs::read(root.path().join("logs/sync2steam.log")).unwrap(),

@@ -1,21 +1,17 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::StyledExt;
-use gpui_kit::component::{
-    Disableable, Sizable,
-    button::{Button, ButtonVariants},
-    input::Input,
-};
-use gpui_kit::{AppContext, Context, Div, ParentElement, Styled, Window, div};
+use gpui_kit::component::{Disableable, Sizable, button::ButtonVariants, input::Input};
+use gpui_kit::{AppContext, Context, Div, ParentElement, Styled, Window, div, px};
 
-#[cfg(windows)]
 use crate::artwork::publication_ui::ArtworkRequest;
+#[cfg(windows)]
+use crate::desktop::controls::button;
 use crate::{
     artwork::{ArtworkMatch, SLOTS},
     desktop::{
         Desktop,
-        appearance::Palette,
+        design::{CONTROL, GAP, Tokens},
         shell::{Page, live_status, notice, quiet},
     },
 };
@@ -141,68 +137,64 @@ impl Desktop {
     pub(super) fn match_controls(&self, cx: &Context<Self>) -> Div {
         let available = self.provider_available();
         let matched = self.artwork.game.as_ref().map(|(_, title)| title.as_str());
-        let label = matched
-            .map(|title| format!("{title} · SteamGridDB"))
-            .unwrap_or_else(|| {
-                if !available {
-                    "SteamGridDB is offline or needs an API key".into()
-                } else if self.artwork.details_loading {
-                    "Checking SteamGridDB…".into()
-                } else {
-                    "No confident match".into()
-                }
-            });
-        let mut group = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .border_t_1()
-            .pt_3()
-            .border_color(Palette::read(cx).line)
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(div().font_semibold().child("Artwork match"))
-                            .child(quiet(label, cx)),
-                    )
-                    .child(
-                        Button::new("change-art-match")
-                            .label(if available {
-                                if matched.is_some() {
-                                    "Change"
-                                } else {
-                                    "Find match"
-                                }
+        let label = matched.map(str::to_owned).unwrap_or_else(|| {
+            if !available {
+                "SteamGridDB is offline or needs an API key".into()
+            } else if self.artwork.details_loading {
+                "Checking SteamGridDB…".into()
+            } else {
+                "No confident match".into()
+            }
+        });
+        let mut group = div().flex().flex_col().gap_2().pt(px(GAP)).child(
+            div()
+                .flex()
+                .justify_between()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child("Artwork match"),
+                        )
+                        .child(quiet(label, cx)),
+                )
+                .child(
+                    button("change-art-match", cx)
+                        .min_h(px(28.))
+                        .label(if available {
+                            if matched.is_some() {
+                                "Change"
                             } else {
-                                "Settings"
-                            })
-                            .ghost()
-                            .disabled(self.is_busy())
-                            .track_focus(&self.artwork.settings_focus)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if available {
-                                    this.artwork.matching = !this.artwork.matching;
-                                    if this.artwork.matching {
-                                        this.search_provider(window, cx);
-                                        this.artwork
-                                            .query
-                                            .update(cx, |input, cx| input.focus(window, cx));
-                                    }
-                                    cx.notify();
-                                } else {
-                                    this.switch_page(Page::Settings, window, cx);
+                                "Find match"
+                            }
+                        } else {
+                            "Settings"
+                        })
+                        .ghost()
+                        .disabled(self.is_busy())
+                        .track_focus(&self.artwork.settings_focus)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if available {
+                                this.artwork.matching = !this.artwork.matching;
+                                if this.artwork.matching {
+                                    this.search_provider(window, cx);
+                                    this.artwork
+                                        .query
+                                        .update(cx, |input, cx| input.focus(window, cx));
                                 }
-                            })),
-                    ),
-            );
+                                cx.notify();
+                            } else {
+                                this.switch_page(Page::Settings, window, cx);
+                            }
+                        })),
+                ),
+        );
         if available && self.artwork.matching {
             group = group
                 .child(
@@ -214,7 +206,8 @@ impl Desktop {
                             Input::new(&self.artwork.query).aria_label("SteamGridDB game title"),
                         ))
                         .child(
-                            Button::new("search-art-match")
+                            button("search-art-match", cx)
+                                .min_h(px(28.))
                                 .label("Search")
                                 .icon(IconName::Search)
                                 .disabled(self.is_busy())
@@ -254,11 +247,12 @@ impl Desktop {
                         .justify_between()
                         .gap_2()
                         .p_2()
-                        .rounded_md()
-                        .bg(Palette::read(cx).raised)
+                        .rounded(px(CONTROL))
+                        .bg(Tokens::read(cx).pill)
                         .child(div().min_w_0().child(match_label(game)))
                         .child(
-                            Button::new(("link-art-match", game.id as usize))
+                            button(("link-art-match", game.id as usize), cx)
+                                .min_h(px(28.))
                                 .label("Match game")
                                 .small()
                                 .accessibility_label(format!("Match {}", match_label(game)))
@@ -272,7 +266,8 @@ impl Desktop {
         #[cfg(windows)]
         if self.artwork_product_managed() && !self.artwork.changed_match_slots.is_empty() {
             group = group.child(
-                Button::new("publish-matched-artwork")
+                button("publish-matched-artwork", cx)
+                    .min_h(px(28.))
                     .label("Use updated artwork in Steam")
                     .primary()
                     .disabled(self.is_busy() || self.pending_recovery)

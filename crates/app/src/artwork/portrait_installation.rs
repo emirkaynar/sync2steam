@@ -141,6 +141,7 @@ impl Evidence {
     }
 
     /// A recheck may cover just the batch about to be written.
+    #[cfg(windows)]
     pub(crate) fn confirms(&self, fresh: &Self) -> bool {
         self.sources == fresh.sources
             && fresh

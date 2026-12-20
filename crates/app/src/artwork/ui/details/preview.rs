@@ -1,20 +1,23 @@
 use std::{io::Cursor, sync::Arc};
 
+use super::detail_control;
+use gpui_kit::StatefulInteractiveElement;
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{
-    WindowExt,
-    button::{Button, ButtonVariants},
-    skeleton::Skeleton,
-};
+use gpui_kit::component::Icon;
+use gpui_kit::component::{WindowExt, skeleton::Skeleton};
 use gpui_kit::{
     AppContext, Context, Div, IntoElement, ObjectFit, ParentElement, Pixels, RenderImage, Size,
-    Styled, StyledImage, Window, div, img, px, rgba, size,
+    Styled, StyledImage, Window, div, img, px, size,
 };
 use image::ImageReader;
 
 use crate::{
     artwork::ArtworkCandidate,
-    desktop::{Desktop, shell::notice},
+    desktop::{
+        Desktop,
+        design::{CONTROL, Tokens, hint},
+        shell::notice,
+    },
 };
 
 use super::super::image_preview::render_artwork_image;
@@ -46,6 +49,8 @@ impl Desktop {
             let Some(view) = view.upgrade() else {
                 return dialog;
             };
+            let _design_frame =
+                crate::desktop::design::begin_frame(window, view.read(cx).high_contrast, cx);
             let (extent, content) = view.update(cx, |this, cx| {
                 this.preview_contents(window.viewport_size(), cx)
             });
@@ -56,7 +61,7 @@ impl Desktop {
                 .min_h_0()
                 .p_0()
                 .border_0()
-                .rounded_none()
+                .rounded(px(CONTROL))
                 .bg(gpui_kit::transparent_black())
                 .centered()
                 .close_button(false)
@@ -109,6 +114,7 @@ impl Desktop {
                     fitted,
                     img(image.clone())
                         .size_full()
+                        .rounded(px(CONTROL))
                         .object_fit(ObjectFit::Contain)
                         .into_any_element(),
                 )
@@ -119,30 +125,32 @@ impl Desktop {
             ),
             None => (
                 size(frame.width.min(px(240.)), frame.height.min(px(96.))),
-                Skeleton::new().size_full().rounded_md().into_any_element(),
+                Skeleton::new()
+                    .size_full()
+                    .rounded(gpui_kit::px(crate::desktop::design::CONTROL))
+                    .into_any_element(),
             ),
         };
-        let content = div().relative().size_full().child(image).child(
-            div()
-                .absolute()
-                .top_2()
-                .right_2()
-                .rounded_md()
-                .bg(rgba(0x121212db))
-                .child(
-                    Button::new("close-artwork-preview")
-                        .icon(IconName::X)
-                        .ghost()
-                        .tooltip("Close preview")
-                        .accessibility_label("Close artwork preview")
-                        .text_color(gpui_kit::white())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.artwork.preview = None;
-                            window.close_dialog(cx);
-                            cx.notify();
-                        })),
-                ),
-        );
+        let close = detail_control("close-artwork-preview", "Close artwork preview", false, cx)
+            .bg(Tokens::read(cx).pill)
+            .child(Icon::new(IconName::X).size(px(16.)))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.artwork.preview = None;
+                window.close_dialog(cx);
+                cx.notify();
+            }));
+        let content = div()
+            .relative()
+            .size_full()
+            .rounded(px(CONTROL))
+            .overflow_hidden()
+            .bg(Tokens::read(cx).island)
+            .child(image)
+            .child(div().absolute().top_2().right_2().child(hint(
+                close,
+                "Close artwork preview",
+                cx,
+            )));
         (extent, content)
     }
 }

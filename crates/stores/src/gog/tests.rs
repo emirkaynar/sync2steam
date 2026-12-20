@@ -4,7 +4,15 @@ use serde_json::json;
 
 #[test]
 fn joins_owned_gog_releases_with_verified_installs_and_ignores_linked_and_hidden_rows() {
-    let target = std::path::absolute(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target")).unwrap();
+    let target = std::env::var_os("SYNC2STEAM_TEST_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .canonicalize()
+                .unwrap()
+                .join("target/fixture-tmp")
+        });
     fs::create_dir_all(&target).unwrap();
     let fixture = tempfile::tempdir_in(target).unwrap();
     let root = fixture.path();

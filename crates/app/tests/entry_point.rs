@@ -10,6 +10,8 @@ fn help_lists_the_working_headless_commands() {
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
     for command in [
+        "--version",
+        "-V",
         "library",
         "profiles",
         "preview",
@@ -19,6 +21,42 @@ fn help_lists_the_working_headless_commands() {
         "manual-shortcut",
     ] {
         assert!(stdout.contains(command), "{stdout}");
+    }
+}
+
+#[test]
+fn version_flags_print_the_package_version_without_creating_state() {
+    let temp = tempfile::tempdir().unwrap();
+    for flag in ["--version", "-V"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_sync2steam"))
+            .env("LOCALAPPDATA", temp.path())
+            .env("XDG_STATE_HOME", temp.path())
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            concat!("Sync2Steam ", env!("CARGO_PKG_VERSION"), "\n")
+        );
+        assert!(output.stderr.is_empty());
+    }
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn version_flags_reject_extra_arguments_without_a_workspace() {
+    for flag in ["--version", "-V"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_sync2steam"))
+            .env_remove("LOCALAPPDATA")
+            .env_remove("XDG_STATE_HOME")
+            .env_remove("HOME")
+            .args([flag, "extra"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Usage: sync2steam"));
     }
 }
 

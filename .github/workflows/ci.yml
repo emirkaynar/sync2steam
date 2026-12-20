@@ -1,0 +1,187 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      tag_object: ${{ steps.check.outputs.tag_object }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: python3 -B -m unittest discover -s scripts -p 'test_release_version.py'
+      - id: check
+        name: Check workspace, changelog and release tag
+        run: |
+          args=()
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            args+=(--tag "$GITHUB_REF_NAME")
+            tag_object=$(git rev-parse "$GITHUB_REF")
+            echo "tag_object=$tag_object" >> "$GITHUB_OUTPUT"
+          fi
+          version=$(python3 scripts/release_version.py "${args[@]}")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo fetch --locked --target x86_64-unknown-linux-gnu
+      - run: cargo clippy --workspace --all-targets --no-default-features --locked --offline -- -D warnings
+      - name: Test headless workspace with synthetic roots
+        run: |
+          export SYNC2STEAM_TEST_ROOT="$(mktemp -d "$RUNNER_TEMP/fixtures.XXXXXXXX")"
+          export XDG_STATE_HOME="$(mktemp -d "$RUNNER_TEMP/state.XXXXXXXX")"
+          cargo test --workspace --no-default-features --locked --offline
+      - name: Build and smoke-test the Linux CLI
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cargo build --release --locked --offline --no-default-features -p sync2steam-app
+          ./target/release/sync2steam --help
+          reported=$(./target/release/sync2steam --version)
+          test "$reported" = "Sync2Steam $VERSION"
+
+  windows:
+    needs: version
+    outputs:
+      sha256: ${{ steps.digest.outputs.sha256 }}
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch pinned dependencies
+        run: cargo fetch --locked --target x86_64-pc-windows-msvc
+      - name: Check Windows advisories, licenses and sources
+        run: |
+          $tool = 'cargo-deny-0.22.0-x86_64-pc-windows-msvc'
+          $archive = Join-Path $env:RUNNER_TEMP "$tool.tar.gz"
+          Invoke-WebRequest "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.0/$tool.tar.gz" -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne 'a85b270b4aa28633d2cb2be97fccd4518ccb783014914e99463e75468cb3183c') {
+            throw 'Unexpected cargo-deny checksum.'
+          }
+          tar -xf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP/$tool/cargo-deny.exe" --locked --exclude-dev --target x86_64-pc-windows-msvc check advisories licenses sources
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+      - name: Use an NTFS root for write fixtures
+        run: |
+          # Hosted Windows workspaces can use ReFS. Steam write fixtures exercise NTFS transactions.
+          $fixtureDrive = (Get-Item -LiteralPath $env:LOCALAPPDATA).PSDrive.Name
+          if ((Get-Volume -DriveLetter $fixtureDrive).FileSystem -ne 'NTFS') {
+            throw 'The Windows transaction tests require an NTFS fixture root.'
+          }
+          $fixtureRoot = Join-Path $env:LOCALAPPDATA ('Sync2Steam-fixtures-{0}-{1}' -f $env:GITHUB_RUN_ID, $env:GITHUB_RUN_ATTEMPT)
+          "SYNC2STEAM_TEST_ROOT=$fixtureRoot" >> $env:GITHUB_ENV
+      - name: Test
+        run: cargo test --workspace --locked --offline
+      - name: Test without the desktop feature
+        run: cargo test -p sync2steam-app --no-default-features --locked --offline
+      - name: Build Windows release
+        run: cargo build --release --locked --offline -p sync2steam-app
+      - name: Package Windows release
+        run: ./scripts/package-windows.ps1
+      - name: Prepare verified archive for publication
+        if: github.ref_type == 'tag'
+        id: digest
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          python scripts/release_version.py --notes target/notes.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $hash = (Get-FileHash "target/sync2steam-$env:VERSION-windows-x64.zip").Hash.ToLowerInvariant()
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref_type == 'tag'
+        with:
+          name: release-windows
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            target/sync2steam-${{ needs.version.outputs.version }}-windows-x64.zip
+            target/SHA256SUMS
+            target/notes.md
+
+  publish:
+    needs: [version, linux, windows]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency: publish-release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows
+      - name: Verify the draft before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.version }}
+          TAG_OBJECT: ${{ needs.version.outputs.tag_object }}
+          SHA256: ${{ needs.windows.outputs.sha256 }}
+        run: |
+          tag="v$VERSION"
+          zip="sync2steam-$VERSION-windows-x64.zip"
+          check_tag() {
+            remote=$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq '.object.sha')
+            test "$remote" = "$TAG_OBJECT"
+          }
+          check_tag
+          printf '%s  %s\n' "$SHA256" "$zip" | cmp - SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+          gh release create "$tag" --verify-tag --draft --title "Sync2Steam $VERSION" \
+            --notes-file notes.md "$zip" SHA256SUMS
+          gh release download "$tag" --dir staged
+          test "$(ls -1A staged | sort)" = "$(printf 'SHA256SUMS\n%s' "$zip")"
+          cmp SHA256SUMS staged/SHA256SUMS
+          (cd staged && sha256sum --check --strict SHA256SUMS)
+          check_tag
+          gh release edit "$tag" --draft=false
+
+  verify-download:
+    needs: [version, windows, publish]
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check public release and extracted entry point
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          SHA256: ${{ needs.windows.outputs.sha256 }}
+        run: |
+          $name = "sync2steam-$env:VERSION-windows-x64.zip"
+          $url = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/releases/download/v$env:VERSION"
+          Invoke-WebRequest "$url/SHA256SUMS" -OutFile SHA256SUMS
+          if ((Get-Content SHA256SUMS -Raw).TrimEnd() -cne "$env:SHA256  $name") { throw 'Checksum file mismatch.' }
+          Invoke-WebRequest "$url/$name" -OutFile $name
+          ./scripts/test-windows-package.ps1 -Archive $name -Version $env:VERSION -Sha256 $env:SHA256
+          "Verified $name at $env:GITHUB_SHA with SHA-256 $env:SHA256" >> $env:GITHUB_STEP_SUMMARY

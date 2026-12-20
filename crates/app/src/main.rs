@@ -3,6 +3,7 @@
 use std::{ffi::OsString, process::ExitCode};
 
 mod artwork;
+#[cfg(windows)]
 mod background_updates;
 mod backups;
 mod cli;

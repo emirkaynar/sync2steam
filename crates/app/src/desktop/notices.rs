@@ -1,16 +1,18 @@
 use std::time::Duration;
 
-use crate::desktop::shell::{Desktop, INLINE_DETAILS_MIN_WIDTH, Page, Palette, quiet};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt;
-use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, Sizable,
-    button::{Button, ButtonVariants},
-};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, Sizable, button::ButtonVariants};
 use gpui_kit::{
     Animation, AnimationExt, AnyElement, Context, Div, InteractiveElement, IntoElement,
     ParentElement, Role, StatefulInteractiveElement, Styled, Window, div, px,
 };
+
+use super::{
+    controls::button,
+    shell::{Desktop, Page, Palette, quiet},
+};
+
 #[derive(Default)]
 pub(crate) struct LibraryFeedback {
     pub(crate) epoch: u64,
@@ -77,15 +79,7 @@ impl Desktop {
     }
 
     fn restore_library_notice_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if window.last_input_was_keyboard() {
-            if self.current_product().is_some()
-                && window.viewport_size().width < px(INLINE_DETAILS_MIN_WIDTH)
-            {
-                window.focus(&self.details_focus, cx);
-            } else {
-                self.search.update(cx, |input, cx| input.focus(window, cx));
-            }
-        }
+        window.focus(&self.status_focus, cx);
     }
 
     pub(crate) fn library_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -181,7 +175,7 @@ impl Desktop {
                 title: if retry {
                     "Some artwork could not be updated"
                 } else {
-                    "Apply the new look to games already added to Steam?"
+                    "Apply the new look to managed games?"
                 },
                 message: description.into(),
                 actions: if retry {
@@ -225,7 +219,7 @@ impl Desktop {
             .items_center()
             .gap_3()
             .p_3()
-            .rounded_md()
+            .rounded(gpui_kit::px(crate::desktop::design::CONTROL))
             .border_1()
             .border_color(colors.line)
             .bg(colors.surface)
@@ -234,7 +228,7 @@ impl Desktop {
                 div()
                     .size(px(32.))
                     .flex_shrink_0()
-                    .rounded_md()
+                    .rounded(gpui_kit::px(crate::desktop::design::CONTROL))
                     .bg(colors.raised)
                     .flex()
                     .items_center()
@@ -265,7 +259,7 @@ impl Desktop {
                     .gap_2()
                     .children(notice.actions.iter().enumerate().map(
                         |(index, &(label, action))| {
-                            let button = Button::new(("library-notice-action", index))
+                            let button = button(("library-notice-action", index), cx)
                                 .label(label)
                                 .small()
                                 .disabled(self.is_busy() || self.notice_action_blocked(action))

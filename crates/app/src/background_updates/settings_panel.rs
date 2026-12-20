@@ -2,15 +2,16 @@ use gpui_kit::{
     Context, Div, ParentElement, Window,
     component::{
         Disableable,
-        button::Button,
         menu::{DropdownMenu, PopupMenuItem},
-        switch::Switch,
     },
 };
 
 use crate::{
     background_updates::{BackgroundCadence, BackgroundSchedule, BackgroundState},
-    desktop::shell::{Desktop, quiet},
+    desktop::{
+        controls::{button, switch_control},
+        shell::{Desktop, quiet},
+    },
     settings::dialog::{setting_group, setting_row},
 };
 
@@ -195,25 +196,26 @@ impl Desktop {
         let group = group
             .child(setting_row(
                 SWITCH_LABEL,
-                Switch::new("enable-background")
-                    .accessibility_label(SWITCH_LABEL)
-                    .checked(opted_in)
-                    .disabled(
-                        disabled
-                            || state == BackgroundState::CleanupRequired
-                            || (!opted_in && !can_enable),
-                    )
-                    .on_change(cx.listener(|this, turn_on, window, cx| {
+                switch_control(
+                    "enable-background",
+                    SWITCH_LABEL,
+                    opted_in,
+                    disabled
+                        || state == BackgroundState::CleanupRequired
+                        || (!opted_in && !can_enable),
+                    cx.listener(|this, turn_on, window, cx| {
                         if *turn_on {
                             this.turn_background_on(window, cx);
                         } else {
                             this.turn_background_off(window, cx);
                         }
-                    })),
+                    }),
+                    cx,
+                ),
             ))
             .child(setting_row(
                 "Frequency",
-                Button::new("background-frequency")
+                button("background-frequency", cx)
                     .label(schedule.cadence.label())
                     .accessibility_label(format!("Frequency: {}", schedule.cadence.label()))
                     .disabled(disabled || requires_action)
@@ -249,11 +251,12 @@ impl Desktop {
             ))
             .child(setting_row(
                 "Check on battery",
-                Switch::new("check-on-battery")
-                    .accessibility_label("Check on battery")
-                    .checked(schedule.on_battery)
-                    .disabled(disabled || requires_action)
-                    .on_change(cx.listener(move |this, value, window, cx| {
+                switch_control(
+                    "check-on-battery",
+                    "Check on battery",
+                    schedule.on_battery,
+                    disabled || requires_action,
+                    cx.listener(move |this, value, window, cx| {
                         this.set_background_schedule(
                             BackgroundSchedule {
                                 on_battery: *value,
@@ -262,15 +265,18 @@ impl Desktop {
                             window,
                             cx,
                         );
-                    })),
+                    }),
+                    cx,
+                ),
             ))
             .child(setting_row(
                 "Check while locked",
-                Switch::new("check-while-locked")
-                    .accessibility_label("Check while locked")
-                    .checked(schedule.while_locked)
-                    .disabled(disabled || requires_action)
-                    .on_change(cx.listener(move |this, value, window, cx| {
+                switch_control(
+                    "check-while-locked",
+                    "Check while locked",
+                    schedule.while_locked,
+                    disabled || requires_action,
+                    cx.listener(move |this, value, window, cx| {
                         this.set_background_schedule(
                             BackgroundSchedule {
                                 while_locked: *value,
@@ -279,7 +285,9 @@ impl Desktop {
                             window,
                             cx,
                         );
-                    })),
+                    }),
+                    cx,
+                ),
             ))
             .child(quiet(
                 last_checked.map_or_else(
@@ -315,7 +323,7 @@ impl Desktop {
         };
         let cleanup = state == BackgroundState::CleanupRequired;
         group.child(
-            Button::new("fix-background-schedule")
+            button("fix-background-schedule", cx)
                 .label(action)
                 .disabled(disabled || (!cleanup && !can_enable))
                 .on_click(cx.listener(move |this, _, window, cx| {

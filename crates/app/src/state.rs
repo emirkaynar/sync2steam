@@ -18,24 +18,19 @@ pub(super) fn hash(value: &[u8]) -> String {
 }
 
 pub(super) fn absolute_local(path: &Path) -> bool {
-    if !path.is_absolute()
-        || path
-            .components()
-            .any(|part| matches!(part, Component::ParentDir))
-    {
-        return false;
-    }
     #[cfg(windows)]
     {
         use std::path::Prefix;
-        matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-            && path.components().all(|part| match part {
-                Component::Normal(part) => ordinary_windows_name(&part.to_string_lossy()),
-                _ => true,
-            })
+        if !matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+            || path.components().any(|part| matches!(part, Component::Normal(name) if !ordinary_windows_name(&name.to_string_lossy())))
+        {
+            return false;
+        }
     }
-    #[cfg(not(windows))]
-    true
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
 }
 
 #[cfg(windows)]

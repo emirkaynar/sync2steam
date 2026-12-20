@@ -57,12 +57,27 @@ impl PortraitSource {
     }
 }
 
+#[cfg(all(test, windows, feature = "desktop"))]
+thread_local! {
+    pub(crate) static FIXTURE: std::cell::RefCell<Option<sync2steam_core::Product>> = const { std::cell::RefCell::new(None) };
+}
+
 pub(crate) fn scan() -> Snapshot {
+    #[cfg(all(test, windows, feature = "desktop"))]
+    if let Some(product) = FIXTURE.with_borrow(Clone::clone) {
+        let mut snapshot = gog::discover(None, false);
+        snapshot.products.push(product);
+        return snapshot;
+    }
     let (root, use_registry) = source();
     gog::discover(root.as_deref(), use_registry)
 }
 
 fn source() -> (Option<PathBuf>, bool) {
+    #[cfg(all(test, windows, feature = "desktop"))]
+    if FIXTURE.with_borrow(Option::is_some) {
+        return (None, false);
+    }
     let explicit = std::env::var_os("SYNC2STEAM_GOG_GALAXY_DIR").map(PathBuf::from);
     let use_registry = explicit.is_none();
     (explicit.or_else(default_root), use_registry)
@@ -81,7 +96,17 @@ fn default_root() -> Option<PathBuf> {
 
 pub(crate) enum Action {
     Play(LocalLaunch),
-    GalaxyPlay(GogId, LocalLaunch),
+    GalaxyPlay(
+        GogId,
+        #[cfg_attr(
+            not(windows),
+            allow(
+                dead_code,
+                reason = "only the Windows Galaxy handoff uses the verified launch"
+            )
+        )]
+        LocalLaunch,
+    ),
     Install(GogId),
 }
 

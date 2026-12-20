@@ -21,11 +21,10 @@ pub(crate) struct Palette {
     pub text: Hsla,
     pub accent: Hsla,
     pub accent_text: Hsla,
-    pub ring: Hsla,
+
     pub muted: Hsla,
     pub raised: Hsla,
     pub active: Hsla,
-    pub nav_active: Hsla,
 }
 
 impl Palette {
@@ -38,11 +37,10 @@ impl Palette {
             text: theme.foreground,
             accent: theme.primary,
             accent_text: theme.primary_foreground,
-            ring: theme.ring,
+
             muted: theme.muted_foreground,
             raised: theme.secondary,
             active: theme.list_active,
-            nav_active: theme.sidebar_accent,
         }
     }
 }
@@ -67,7 +65,7 @@ const DARK: NeutralColors = NeutralColors {
     hover: 0x414141,
     line: 0x505050,
     text: 0xf5f5f5,
-    muted: 0xc6c6c6,
+    muted: 0xcfcfcf,
     fallback_accent: 0x60cdff,
     danger: 0xff918a,
 };
@@ -133,6 +131,7 @@ fn normal_focus_ring(colors: NeutralColors, accent: Accent) -> u32 {
         colors.background,
         colors.surface,
         colors.raised,
+        colors.hover,
         accent.selection,
     ];
     // GPUI's styled button paints its outer ring with 50% opacity.
@@ -321,6 +320,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn material_text_contrast_on_extreme_backdrops() {
+        use crate::desktop::design::Surface::*;
+        for (dark, palette) in [(true, DARK), (false, LIGHT)] {
+            for (kind, base) in [
+                (Panel, palette.surface),
+                (Pill, palette.raised),
+                (Dialog, palette.surface),
+                (Popover, palette.surface),
+            ] {
+                assert_eq!(kind.opacity_percent(dark, false), 100);
+                if matches!(kind, Dialog | Popover) {
+                    assert_eq!(kind.opacity_percent(dark, true), 100);
+                }
+                for desktop in [0, 0xffffff] {
+                    let fill = mix(desktop, base, kind.opacity_percent(dark, true));
+                    for ink in [palette.text, palette.muted] {
+                        assert!(contrast_ratio(fill, ink) >= 4.5, "{fill:06x} vs {ink:06x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn keep_usable_accents_and_adapt_low_contrast_shades() {
         assert_eq!(normal_accent(DARK, Some(0xffb86c)).fill, 0xffb86c);
         assert_eq!(normal_accent(LIGHT, Some(0x003b71)).fill, 0x003b71);
@@ -344,6 +367,7 @@ mod tests {
                 neutral.background,
                 neutral.surface,
                 neutral.raised,
+                neutral.hover,
                 accent.selection,
             ] {
                 assert!(contrast_ratio(fill, neutral.text) >= 4.5);

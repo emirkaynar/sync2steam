@@ -1,23 +1,10 @@
-use std::time::Duration;
-
-use gpui_kit::component::{
-    ActiveTheme, Sizable,
-    button::{Button, ButtonVariants},
-    menu::{DropdownMenu, PopupMenuItem},
-};
-use gpui_kit::{
-    Animation, AnimationExt, AnyElement, Context, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, px,
-};
-
 use crate::{
     artwork::ui::RefreshPhase,
-    desktop::shell::{Desktop, Page, live_status},
+    desktop::shell::{Desktop, Page},
 };
-
+use gpui_kit::{Context, Window};
+use std::time::Duration;
 const FEEDBACK_DURATION: Duration = Duration::from_secs(5);
-const TRANSITION_DURATION: Duration = Duration::from_millis(160);
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FooterPhase {
     Total,
@@ -28,7 +15,7 @@ enum FooterPhase {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum FooterAction {
+pub(crate) enum FooterAction {
     None,
     Dismiss,
     Refresh,
@@ -102,7 +89,7 @@ pub(crate) struct LibraryFooter {
     outcome: Option<FooterLine>,
     next_result: usize,
     shown: Option<FooterPhase>,
-    transition: usize,
+
     expiration: Option<gpui_kit::Task<()>>,
 }
 
@@ -203,129 +190,56 @@ impl Desktop {
         Some(FooterLine::progress(label, None))
     }
 
-    pub(crate) fn render_footer_status(
-        &mut self,
-        hidden_selection: usize,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let total = self
-            .snapshot
-            .as_ref()
-            .map_or(0, |snapshot| self.library.game_count(&snapshot.products));
+    fn footer_line(&self) -> FooterLine {
         let refresh = self
             .library_art
             .refresh_activity()
             .map(|activity| FooterLine {
                 phase: FooterPhase::Refresh(activity.id, activity.phase),
                 label: activity.summary,
-                action: if activity.running || activity.failed {
-                    FooterAction::Refresh
-                } else {
-                    FooterAction::None
-                },
+                action: FooterAction::Refresh,
                 transient: !activity.running && !activity.failed,
             });
-        let present = self.page == Page::Library;
-        let line = if present {
-            self.footer.resolve(
-                self.footer_progress(),
-                refresh,
-                total,
-                self.library.counts(),
-            )
-        } else {
-            self.footer.hide();
-            FooterLine::counts(total, self.library.counts())
-        };
-        if present && self.footer.shown != Some(line.phase) {
-            self.footer.shown = Some(line.phase);
-            self.footer.transition = self.footer.transition.wrapping_add(1);
-            self.footer.expiration = line.transient.then(|| {
-                let transition = self.footer.transition;
-                let phase = line.phase;
-                cx.spawn_in(window, async move |view, cx| {
-                    cx.background_executor().timer(FEEDBACK_DURATION).await;
-                    let _ = view.update_in(cx, |this, _, cx| {
-                        if this.footer.shown != Some(phase) || this.footer.transition != transition
-                        {
-                            return;
-                        }
-                        match phase {
-                            FooterPhase::Outcome(_) => {
-                                if this
-                                    .footer
-                                    .outcome
-                                    .as_ref()
-                                    .is_some_and(|line| line.phase == phase)
-                                {
-                                    this.footer.clear_outcome();
-                                }
-                            }
-                            FooterPhase::Refresh(id, _) => {
-                                if this.library_art.refresh_activity().is_some_and(|activity| {
-                                    activity.id == id && !activity.running && !activity.failed
-                                }) {
-                                    this.dismiss_refresh_activity(cx);
-                                }
-                            }
-                            _ => return,
-                        }
-                        cx.notify();
-                    });
-                })
-            });
-        }
-
-        let action = line.action;
-        let content = if action == FooterAction::None {
-            if present && self.artwork_refresh_focus.is_focused(window) {
-                let footer_focus = self.artwork_refresh_focus.clone();
-                let search = self.search.clone();
-                window.on_next_frame(move |window, cx| {
-                    if footer_focus.is_focused(window) || window.focused(cx).is_none() {
-                        search.update(cx, |input, cx| input.focus(window, cx));
-                    }
-                });
-            }
-            let accessible_label = match line.phase {
-                FooterPhase::Selection { .. } if hidden_selection > 0 => format!(
-                    "{}. {hidden_selection} pending outside the results",
-                    line.label
-                ),
-                _ => line.label.clone(),
-            };
-            live_status("library-footer-status", line.label, cx)
-                .aria_label(accessible_label)
-                .min_w_0()
-                .truncate()
-                .into_any_element()
-        } else {
-            self.footer_status_menu(line.label, action, cx)
-        };
-        let status = div()
-            .flex()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .justify_start()
-            .child(content);
-        if !present || cx.reduce_motion() {
-            status.into_any_element()
-        } else {
-            status
-                .with_animation(
-                    ("library-footer-transition", self.footer.transition),
-                    Animation::new(TRANSITION_DURATION),
-                    |status, progress| {
-                        let progress = 1. - (1. - progress).powi(3);
-                        status.opacity(0.78 + 0.22 * progress)
-                    },
-                )
-                .into_any_element()
-        }
+        let total = self
+            .snapshot
+            .as_ref()
+            .map_or(0, |scan| self.library.game_count(&scan.products));
+        self.footer.resolve(
+            self.footer_progress(),
+            refresh,
+            total,
+            self.library.counts(),
+        )
     }
 
+    pub(crate) fn library_footer_status(&self) -> (String, FooterAction) {
+        let line = self.footer_line();
+        (line.label, line.action)
+    }
+
+    pub(crate) fn update_footer_status(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::Library {
+            self.footer.hide();
+            return;
+        }
+        let line = self.footer_line();
+        if self.footer.shown == Some(line.phase) {
+            return;
+        }
+        self.footer.shown = Some(line.phase);
+        self.footer.expiration = line.transient.then(|| {
+            let timer = cx.background_executor().timer(FEEDBACK_DURATION);
+            cx.spawn(async move |view, cx| {
+                timer.await;
+                let _ = view.update(cx, |this, cx| {
+                    if this.footer.shown == Some(line.phase) {
+                        this.clear_footer_success(cx);
+                        cx.notify();
+                    }
+                });
+            })
+        });
+    }
     pub(crate) fn clear_footer_success(&mut self, cx: &mut Context<Self>) {
         self.footer.clear_success();
         if self
@@ -336,69 +250,7 @@ impl Desktop {
             self.dismiss_refresh_activity(cx);
         }
     }
-
-    fn footer_status_menu(
-        &self,
-        label: String,
-        action: FooterAction,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let view = cx.entity().downgrade();
-        let description = if action == FooterAction::Refresh {
-            "Artwork refresh actions"
-        } else {
-            "Dismiss feedback"
-        };
-        Button::new("library-footer-actions")
-            .ghost()
-            .small()
-            .px_0()
-            .min_w_0()
-            .max_w_full()
-            .text_size(px(13.))
-            .text_color(cx.theme().muted_foreground)
-            .track_focus(&self.artwork_refresh_focus)
-            .accessibility_label(format!("{label}. {description}"))
-            .child(div().min_w_0().truncate().child(label))
-            .dropdown_menu(move |menu, _, cx| {
-                let Some(view) = view.upgrade() else {
-                    return menu;
-                };
-                view.update(cx, |this, cx| {
-                    let activity = this.library_art.refresh_activity();
-                    if action == FooterAction::Refresh
-                        && activity.as_ref().is_some_and(|activity| activity.running)
-                    {
-                        return menu.item(PopupMenuItem::new("Stop refresh").on_click(
-                            cx.listener(|this, _, _, cx| this.stop_cached_art_refresh(cx)),
-                        ));
-                    }
-                    let menu = if action == FooterAction::Refresh
-                        && activity.is_some_and(|activity| activity.failed)
-                    {
-                        menu.item(PopupMenuItem::new("Retry failed").on_click(cx.listener(
-                            |this, _, window, cx| this.retry_cached_art_refresh(window, cx),
-                        )))
-                    } else {
-                        menu
-                    };
-                    menu.item(PopupMenuItem::new("Dismiss").on_click(cx.listener(
-                        move |this, _, window, cx| {
-                            match action {
-                                FooterAction::Refresh => this.dismiss_refresh_activity(cx),
-                                FooterAction::Dismiss => this.footer.clear_outcome(),
-                                FooterAction::None => return,
-                            }
-                            this.search.update(cx, |input, cx| input.focus(window, cx));
-                            cx.notify();
-                        },
-                    )))
-                })
-            })
-            .into_any_element()
-    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

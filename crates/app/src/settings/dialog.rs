@@ -1,23 +1,28 @@
 use std::path::PathBuf;
 
-use gpui_kit::base::{Button as NavigationButton, StyledExt};
+use gpui_kit::base::StyledExt;
 use gpui_kit::component::{
     Disableable, Icon, IconName, Sizable,
-    button::{Button, ButtonVariants},
+    button::ButtonVariants,
     input::Input,
     menu::{DropdownMenu, PopupMenuItem},
     spinner::Spinner,
-    switch::Switch,
 };
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     Context, Div, InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Role,
     StatefulInteractiveElement, Styled, Toggled, Window, div, point, px,
 };
 
-use super::{Appearance, Settings};
+use super::{Appearance, Settings, WindowMaterial, cover_size::CoverSizeSlider};
 use crate::library::session::{Scan, clear_destination};
 
-use crate::desktop::shell::{Desktop, Page, Palette, notice};
+use crate::desktop::{
+    appearance::Palette,
+    controls::{button, switch_control},
+    design::{CONTROL, GAP, INSET, PILL, RADIUS, Tokens, ring},
+    shell::{Desktop, Page, notice, quiet},
+};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) enum Category {
@@ -126,6 +131,13 @@ impl Desktop {
             }
             self.apply_appearance(window, cx);
             self.switch_page(Page::Library, window, cx);
+            return;
+        }
+        if crate::desktop::fixture_enabled() && self.workspace.is_none() {
+            self.settings.window_material = self.settings_draft.window_material;
+            self.settings.cover_size = self.settings_draft.cover_size;
+            self.apply_appearance(window, cx);
+            self.leave_settings(window, cx);
             return;
         }
         let Some(workspace) = self.workspace() else {
@@ -276,8 +288,11 @@ impl Desktop {
                         .child(Input::new(input).aria_label(label).disabled(disabled)),
                 )
                 .child(
-                    Button::new(id)
+                    button(id, cx)
                         .label("Browse…")
+                        .accessibility_label(format!("Browse for {label}"))
+                        .rounded(px(CONTROL))
+                        .min_h(px(28.))
                         .disabled(disabled)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.pick_folder(steam, window, cx)
@@ -294,8 +309,9 @@ impl Desktop {
             Appearance::Dark => "Dark",
         };
         let view = cx.weak_entity();
-        Button::new("appearance-theme")
+        button("appearance-theme", cx)
             .label(name)
+            .min_h(px(28.))
             .icon(IconName::ChevronsUpDown)
             .accessibility_label(format!("Theme: {name}"))
             .disabled(disabled)
@@ -322,6 +338,172 @@ impl Desktop {
             })
     }
 
+    fn material_choices(&self, disabled: bool, cx: &Context<Self>) -> Div {
+        let colors = Palette::read(cx);
+        let tokens = Tokens::read(cx);
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .p_1()
+            .rounded(px(PILL))
+            .bg(tokens.island)
+            .children(
+                [
+                    (WindowMaterial::Mica, "Mica"),
+                    (WindowMaterial::MicaAlt, "Mica Alt"),
+                    (WindowMaterial::Acrylic, "Acrylic"),
+                ]
+                .map(|(preference, name)| {
+                    let selected = self.settings_draft.window_material == preference;
+                    ring(
+                        div()
+                            .id(("window-material", preference as usize))
+                            .role(Role::Button)
+                            .when(!disabled, |choice| choice.focusable().tab_stop(true))
+                            .flex()
+                            .items_center()
+                            .justify_center(),
+                        PILL,
+                        cx,
+                    )
+                    .aria_label(format!("Window material: {name}"))
+                    .aria_toggled(toggled(selected))
+                    .child(name)
+                    .min_w(px(52.))
+                    .min_h(px(24.))
+                    .px_2()
+                    .rounded(px(PILL))
+                    .text_sm()
+                    .border_1()
+                    .border_color(if !selected && self.high_contrast {
+                        tokens.border
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .bg(if selected {
+                        tokens.primary
+                    } else {
+                        tokens.island
+                    })
+                    .text_color(if selected {
+                        colors.accent_text
+                    } else {
+                        colors.text
+                    })
+                    .when(!disabled, |choice| {
+                        choice
+                            .cursor_pointer()
+                            .hover(|style| {
+                                if selected {
+                                    style
+                                } else {
+                                    style.bg(tokens.hover)
+                                }
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.is_busy() {
+                                    this.settings_draft.window_material = preference;
+                                    cx.notify();
+                                }
+                            }))
+                    })
+                }),
+            )
+    }
+
+    fn open_settings_category(
+        &mut self,
+        category: Category,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.category == category {
+            return;
+        }
+        if self.category == Category::Artwork {
+            self.reset_artwork_key_input(window, cx);
+        }
+        if matches!(self.category, Category::Artwork | Category::Advanced) {
+            self.reset_artwork_cache_confirmation();
+        }
+        self.category = category;
+        self.settings_scroll.set_offset(point(px(0.), px(0.)));
+        self.load_active_settings_category(window, cx);
+        cx.notify();
+    }
+
+    fn settings_sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let colors = Palette::read(cx);
+        let tokens = Tokens::read(cx);
+
+        div()
+            .id("settings-navigation")
+            .role(Role::Navigation)
+            .aria_label("Settings categories")
+            .w(px(200.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(Category::ALL.map(|category| {
+                let selected = self.category == category;
+                let contrast_selection = selected && self.high_contrast;
+                ring(
+                    div()
+                        .id(("settings-category", category as usize))
+                        .role(Role::Button)
+                        .focusable()
+                        .tab_stop(!self.is_busy())
+                        .flex()
+                        .items_center()
+                        .cursor_pointer(),
+                    CONTROL,
+                    cx,
+                )
+                .when(category == Category::Appearance, |entry| {
+                    entry.track_focus(&self.settings_entry.clone().tab_stop(!self.is_busy()))
+                })
+                .aria_label(category.name())
+                .aria_toggled(toggled(selected))
+                .rounded(px(CONTROL))
+                .min_h(px(36.))
+                .p_2()
+                .gap_2()
+                .text_sm()
+                .justify_start()
+                .w_full()
+                .border_2()
+                .border_color(gpui_kit::transparent_black())
+                .bg(if contrast_selection {
+                    tokens.primary
+                } else if selected {
+                    tokens.selected
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .text_color(if contrast_selection {
+                    colors.accent_text
+                } else {
+                    colors.text
+                })
+                .hover(|style| {
+                    if selected {
+                        style
+                    } else {
+                        style.bg(tokens.hover)
+                    }
+                })
+                .child(Icon::new(category.icon()).size(px(16.)).flex_shrink_0())
+                .child(div().whitespace_nowrap().child(category.name()))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if !this.is_busy() {
+                        this.open_settings_category(category, window, cx);
+                    }
+                }))
+            }))
+    }
+
     pub(crate) fn load_active_settings_category(
         &mut self,
         window: &Window,
@@ -339,6 +521,12 @@ impl Desktop {
         let disabled = self.is_busy() || self.workspace.is_none();
         let appearance_disabled =
             self.is_busy() || (self.workspace.is_none() && !cfg!(target_arch = "wasm32"));
+        let retry_workspace = appearance_disabled
+            && self.workspace.is_none()
+            && !cfg!(target_arch = "wasm32")
+            && !crate::desktop::fixture_enabled();
+        let native_preferences_disabled =
+            self.is_busy() || (appearance_disabled && !crate::desktop::fixture_enabled());
         let dirty = self.artwork_refresh_has_unsaved_changes(cx)
             || self
                 .collections
@@ -349,30 +537,41 @@ impl Desktop {
         let destination_changed =
             self.steam_path_changed(&normalize_settings_path(&self.steam_path.read(cx).value()));
         let panel = match self.category {
-            Category::Appearance => div().flex().flex_col().gap_3()
-                .child(setting_group("Library", cx)
-                .child(setting_row(
-                    "Theme",
-                    self.theme_menu(appearance_disabled, cx),
-                ))
-                .child(setting_divider(cx))
-                .child(setting_switch(
-                    "show-grid-titles",
-                    "Show titles under covers",
-                    draft.show_grid_titles,
-                    appearance_disabled,
-                    |view, value| view.settings_draft.show_grid_titles = value,
-                    cx,
-                ))
-                .child(setting_divider(cx))
-                .child(setting_switch(
-                    "reduce-motion",
-                    "Reduce motion",
-                    draft.reduce_motion,
-                    appearance_disabled,
-                    |view, value| view.settings_draft.reduce_motion = value,
-                    cx,
-                )))
+            Category::Appearance => div()
+                .flex()
+                .flex_col()
+                .gap(px(GAP))
+                .child(
+                    setting_group("Window", cx)
+                        .child(setting_row("Theme", self.theme_menu(appearance_disabled, cx)))
+                        .child(setting_row(
+                            "Window material",
+                            self.material_choices(native_preferences_disabled, cx),
+                        )),
+                )
+                .child(
+                    setting_group("Library", cx)
+                        .child(setting_row(
+                            "Cover size",
+                            CoverSizeSlider::new(draft.cover_size, native_preferences_disabled, cx),
+                        ))
+                        .child(setting_switch(
+                            "show-grid-titles",
+                            "Show titles under covers",
+                            draft.show_grid_titles,
+                            appearance_disabled,
+                            |view, value| view.settings_draft.show_grid_titles = value,
+                            cx,
+                        ))
+                        .child(setting_switch(
+                            "reduce-motion",
+                            "Reduce motion",
+                            draft.reduce_motion,
+                            appearance_disabled,
+                            |view, value| view.settings_draft.reduce_motion = value,
+                            cx,
+                        )),
+                )
                 .child(self.store_badge_settings(appearance_disabled, cx)),
             Category::Steam => div()
                 .flex()
@@ -381,7 +580,6 @@ impl Desktop {
                 .child(
                     setting_group("Destination", cx)
                         .child(self.path_field(true, cx))
-                        .child(setting_divider(cx))
                         .child(setting_field("Steam profile", self.profile_select()))
                         .children(
                             self.profiles_error
@@ -414,7 +612,6 @@ impl Desktop {
                 .child(
                     setting_group("Epic Games", cx)
                         .child(self.path_field(false, cx))
-                        .child(setting_divider(cx))
                         .child(setting_switch(
                             "auto-close-epic",
                             "Close Epic after the game exits",
@@ -433,93 +630,43 @@ impl Desktop {
                         |view, value| view.settings_draft.close_galaxy_after_game = value,
                         cx,
                     ))
-                    .child(crate::desktop::shell::quiet("Applies when Sync2Steam opens Galaxy from Steam and can confirm sync and downloads are finished.", cx))),
+                    .child(quiet("Applies when Sync2Steam opens Galaxy from Steam and can confirm sync and downloads are finished.", cx))),
             Category::Background => self.background_settings(appearance_disabled, cx),
             Category::Advanced => self.render_advanced_settings(appearance_disabled, disabled, cx),
         };
 
-        let sidebar = div()
-            .w(px(188.))
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .pr_3()
-            .border_r_1()
-            .border_color(colors.line)
-            .children(Category::ALL.map(|category| {
-                let active = self.category == category;
-                NavigationButton::new(category.name())
-                    .accessibility_label(category.name())
-                    .aria_toggled(if active {
-                        Toggled::True
-                    } else {
-                        Toggled::False
-                    })
-                    .rounded_md()
-                    .min_h(px(32.))
-                    .py_1()
-                    .px_2()
-                    .gap_2()
-                    .text_sm()
-                    .justify_start()
-                    .w_full()
-                    .border_1()
-                    .border_color(gpui_kit::transparent_black())
-                    .bg(if active {
-                        colors.nav_active.opacity(0.15)
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .text_color(if active { colors.text } else { colors.muted })
-                    .hover(|style| {
-                        if active {
-                            style
-                        } else {
-                            style.bg(colors.raised).text_color(colors.text)
-                        }
-                    })
-                    .focus_visible(|style| style.border_color(colors.ring))
-                    .disabled(self.is_busy())
-                    .child(Icon::new(category.icon()).size(px(14.)).flex_shrink_0())
-                    .child(div().min_w_0().whitespace_nowrap().child(category.name()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.category != category {
-                            if this.category == Category::Artwork {
-                                this.reset_artwork_key_input(window, cx);
-                                this.reset_artwork_cache_confirmation();
-                            }
-                            if this.category == Category::Advanced {
-                                this.reset_artwork_cache_confirmation();
-                            }
-                            this.category = category;
-                            this.settings_scroll.set_offset(point(px(0.), px(0.)));
-                            this.load_active_settings_category(window, cx);
-                            cx.notify();
-                        }
-                    }))
-            }));
         div()
             .flex()
             .flex_1()
             .min_h_0()
             .flex_col()
-            .gap_3()
+            .gap(px(GAP))
+            .bg(colors.surface)
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .gap_4()
-                    .child(sidebar)
+                    .gap(px(GAP))
+                    .child(self.settings_sidebar(cx))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap_3()
-                            .child(div().text_xl().font_semibold().child(self.category.name()))
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("settings-category-heading")
+                                    .role(Role::Heading)
+                                    .aria_level(2)
+                                    .aria_label(self.category.name())
+                                    .px_1()
+                                    .text_xl()
+                                    .font_semibold()
+                                    .child(self.category.name()),
+                            )
                             .child(Self::scroll_panel(
                                 Self::panel("settings-panel").child(panel),
                                 &self.settings_scroll,
@@ -536,14 +683,18 @@ impl Desktop {
                     .items_center()
                     .justify_end()
                     .gap_2()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(colors.line)
+                    .pt_1()
                     .children(self.busy.map(|status| {
                         div()
                             .id("settings-progress")
                             .role(Role::Status)
                             .aria_label(status)
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .mr_auto()
+                            .text_sm()
                             .child(if cx.reduce_motion() {
                                 Icon::new(IconName::Loader)
                                     .small()
@@ -555,54 +706,63 @@ impl Desktop {
                                     .color(colors.muted)
                                     .into_any_element()
                             })
+                            .child(div().min_w_0().child(status))
                     }))
                     .child(
                         if dirty {
-                            Button::new("cancel-settings").label("Cancel").ghost()
+                            button("cancel-settings", cx).label("Cancel").ghost()
                         } else {
-                            Button::new("cancel-settings").label("Done")
+                            button("cancel-settings", cx).label("Done")
                         }
+                        .min_h(px(32.))
                         .disabled(self.is_busy())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.leave_settings(window, cx);
                         })),
                     )
-                    .children(
-                        (dirty || (self.workspace.is_none() && !cfg!(target_arch = "wasm32")))
-                            .then(|| {
-                                if self.workspace.is_none() && !cfg!(target_arch = "wasm32") {
-                                    Button::new("retry-workspace")
-                                        .label("Retry local storage")
-                                        .disabled(self.is_busy())
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.refresh(window, cx)
-                                        }))
-                                } else {
-                                    Button::new("save-settings")
-                                        .label("Save changes")
-                                        .primary()
-                                        .disabled(self.is_busy())
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.save_settings(window, cx)
-                                        }))
-                                }
-                            }),
-                    ),
+                    .children((dirty || retry_workspace).then(|| {
+                        if retry_workspace {
+                            button("retry-workspace", cx)
+                                .label("Retry local storage")
+                                .min_h(px(32.))
+                                .disabled(self.is_busy())
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.refresh(window, cx)),
+                                )
+                        } else {
+                            button("save-settings", cx)
+                                .label("Save changes")
+                                .min_h(px(32.))
+                                .primary()
+                                .disabled(self.is_busy())
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.save_settings(window, cx)
+                                    }),
+                                )
+                        }
+                    })),
             )
     }
 }
 
+fn toggled(selected: bool) -> Toggled {
+    if selected {
+        Toggled::True
+    } else {
+        Toggled::False
+    }
+}
+
 pub(crate) fn setting_group(title: &'static str, cx: &Context<Desktop>) -> Div {
-    let colors = Palette::read(cx);
+    let tokens = Tokens::read(cx);
     div()
         .flex()
         .flex_col()
-        .p_3()
+        .p(px(INSET))
         .gap_1()
-        .rounded_md()
-        .border_1()
-        .border_color(colors.line)
-        .bg(colors.raised)
+        .rounded(px(RADIUS))
+        .bg(tokens.pill)
         .child(div().text_sm().font_semibold().child(title))
 }
 
@@ -611,7 +771,7 @@ pub(crate) fn setting_row(label: &'static str, control: impl IntoElement) -> Div
         .flex()
         .items_center()
         .gap_2()
-        .min_h(px(42.))
+        .min_h(px(36.))
         .child(div().flex_1().min_w_0().text_sm().child(label))
         .child(control)
 }
@@ -621,13 +781,13 @@ pub(crate) fn setting_field(label: &'static str, control: impl IntoElement) -> D
         .flex()
         .items_center()
         .gap_2()
-        .min_h(px(42.))
+        .min_h(px(36.))
         .child(div().w(px(106.)).flex_shrink_0().text_sm().child(label))
         .child(div().flex_1().min_w_0().child(control))
 }
 
-pub(crate) fn setting_divider(cx: &Context<Desktop>) -> Div {
-    div().border_t_1().border_color(Palette::read(cx).line)
+pub(crate) fn setting_divider(_: &Context<Desktop>) -> Div {
+    div().h(px(4.))
 }
 
 pub(crate) fn setting_switch(
@@ -640,14 +800,17 @@ pub(crate) fn setting_switch(
 ) -> Div {
     setting_row(
         label,
-        Switch::new(id)
-            .checked(value)
-            .accessibility_label(label)
-            .disabled(disabled)
-            .on_change(cx.listener(move |view, value, _, cx| {
+        switch_control(
+            id,
+            label,
+            value,
+            disabled,
+            cx.listener(move |view, value, _, cx| {
                 apply(view, *value);
                 cx.notify();
-            })),
+            }),
+            cx,
+        ),
     )
 }
 

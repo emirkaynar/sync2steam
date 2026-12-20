@@ -16,7 +16,7 @@ I wanted something I could open, sync, and close. My games would be waiting in S
 - **Installed or not?** Use optional visual cues, such as grayscale covers or planned badge system.
 - **Sync on your terms.** Preview changes, preserve your existing shortcuts and customizations, and close the app when you're done.
 
-The plan is a lightweight Windows app built with Rust and GPUI. Some external stores may require account connections to retrieve uninstalled purchases.
+Sync2Steam is a Windows x64 app built with Rust and GPUI. See the [release notes](CHANGELOG.md) and [GitHub Releases](https://github.com/emirkaynar/sync2steam/releases) for portable builds. Keep `sync2steam.exe` in a permanent folder when upgrading. Run `sync2steam.exe --version` to check your build. Linux CI covers the headless code only.
 
 ## Why not use something else?
 

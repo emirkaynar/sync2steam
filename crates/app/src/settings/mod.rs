@@ -21,6 +21,11 @@ pub(crate) mod collections_panel;
     all(windows, feature = "desktop"),
     all(target_arch = "wasm32", feature = "web-preview")
 ))]
+mod cover_size;
+#[cfg(any(
+    all(windows, feature = "desktop"),
+    all(target_arch = "wasm32", feature = "web-preview")
+))]
 pub(crate) mod dialog;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -31,6 +36,37 @@ pub enum Appearance {
     Dark,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum WindowMaterial {
+    #[default]
+    Mica,
+    MicaAlt,
+    Acrylic,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub enum CoverSize {
+    Compact,
+    Small,
+    #[default]
+    Default,
+    Large,
+    ExtraLarge,
+}
+
+impl CoverSize {
+    #[cfg_attr(not(any(test, all(windows, feature = "desktop"))), allow(dead_code))]
+    pub(crate) fn preferred_width(self) -> f32 {
+        match self {
+            Self::Compact => 112.,
+            Self::Small => 132.,
+            Self::Default => 152.,
+            Self::Large => 180.,
+            Self::ExtraLarge => 216.,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Settings {
@@ -39,6 +75,8 @@ pub struct Settings {
     pub steam_profile: Option<u32>,
     pub offline_artwork: bool,
     pub appearance: Appearance,
+    pub window_material: WindowMaterial,
+    pub cover_size: CoverSize,
     pub show_grid_titles: bool,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub store_badge_colors: std::collections::BTreeMap<String, u32>,
@@ -61,6 +99,8 @@ impl Default for Settings {
             steam_profile: None,
             offline_artwork: false,
             appearance: Appearance::System,
+            window_material: WindowMaterial::default(),
+            cover_size: CoverSize::default(),
             show_grid_titles: true,
             store_badge_colors: Default::default(),
             reduce_motion: false,
@@ -146,5 +186,49 @@ impl Workspace {
         return self.with_background_policy_lock(save);
         #[cfg(not(windows))]
         save()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_settings_keep_existing_values_and_default_new_appearance_preferences() {
+        let settings: Settings =
+            serde_json::from_str(r#"{"appearance":"Dark","show_grid_titles":false}"#).unwrap();
+
+        assert_eq!(settings.appearance, Appearance::Dark);
+        assert!(!settings.show_grid_titles);
+        assert_eq!(settings.window_material, WindowMaterial::Mica);
+        assert_eq!(settings.cover_size, CoverSize::Default);
+        assert_eq!(settings.cover_size.preferred_width(), 152.);
+    }
+
+    #[test]
+    fn appearance_preferences_round_trip() {
+        for window_material in [
+            WindowMaterial::Mica,
+            WindowMaterial::MicaAlt,
+            WindowMaterial::Acrylic,
+        ] {
+            for (cover_size, width) in [
+                (CoverSize::Compact, 112.),
+                (CoverSize::Small, 132.),
+                (CoverSize::Default, 152.),
+                (CoverSize::Large, 180.),
+                (CoverSize::ExtraLarge, 216.),
+            ] {
+                let settings = Settings {
+                    window_material,
+                    cover_size,
+                    ..Settings::default()
+                };
+                let json = serde_json::to_string(&settings).unwrap();
+                let restored: Settings = serde_json::from_str(&json).unwrap();
+                assert_eq!(restored, settings);
+                assert_eq!(restored.cover_size.preferred_width(), width);
+            }
+        }
     }
 }

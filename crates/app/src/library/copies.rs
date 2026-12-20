@@ -329,7 +329,7 @@ impl Workspace {
                 .iter()
                 .any(|shortcut| shortcut.source_id == link.other)
             {
-                return Err("The second copy is already added to Steam. Remove that shortcut before linking.".into());
+                return Err("The second copy has a managed Steam shortcut. Remove that shortcut before linking.".into());
             }
         }
         let bytes =

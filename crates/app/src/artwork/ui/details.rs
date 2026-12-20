@@ -5,19 +5,16 @@ use std::{
 };
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::StyledExt;
 use gpui_kit::base::input::{InputEvent, InputState};
-use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, Sizable,
-    button::{Button, ButtonVariants},
-    skeleton::Skeleton,
-};
+use gpui_kit::base::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::{Icon, tooltip::Tooltip};
 use gpui_kit::{
-    AppContext, Context, Div, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
-    ObjectFit, ParentElement, Pixels, Point, RenderImage, Role, StatefulInteractiveElement, Styled,
-    StyledImage, UniformListScrollHandle, Window, div, img, point, px, rgba,
+    App, AppContext, Context, Div, ElementId, FocusHandle, InteractiveElement, IntoElement,
+    ObjectFit, ParentElement, Pixels, Point, RenderImage, Role, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement, Styled, StyledImage, UniformListScrollHandle, Window,
+    div, img, point, prelude::FluentBuilder as _, px, transparent_black,
 };
-use sync2steam_core::StoreProductId;
+use sync2steam_core::{Product, StoreProductId};
 use sync2steam_steam::ArtworkSlot;
 
 #[cfg(windows)]
@@ -27,7 +24,12 @@ use crate::{
     desktop::{
         Desktop,
         appearance::Palette,
-        shell::{DETAILS_WIDTH, INLINE_DETAILS_MIN_WIDTH, Page, live_status, notice, quiet},
+        design::{CONTROL, GAP, INSET, PILL, Tokens, hint_for, ring},
+        shell::{Page, notice, quiet},
+    },
+    library::{
+        model::{ShortcutIntent, management_status},
+        view::{MANAGED_SHORTCUT_HINT, store_name},
     },
 };
 
@@ -73,8 +75,8 @@ pub(crate) struct Artwork {
     tab_scroll: [Point<Pixels>; 2],
     tab_focus: [FocusHandle; 2],
     settings_focus: FocusHandle,
+    entry_focus: FocusHandle,
     publish_focus: FocusHandle,
-    retry_publish: bool,
     unpublished_slot: bool,
     selected: BTreeMap<ArtworkSlot, SelectedArtwork>,
     query: gpui_kit::Entity<InputState>,
@@ -122,14 +124,16 @@ impl Artwork {
             details_error: None,
             editing: false,
             slot: ArtworkSlot::Portrait,
-            pencil_focus: SLOTS.map(|slot| (slot, cx.focus_handle())).into(),
+            pencil_focus: SLOTS
+                .map(|slot| (slot, cx.focus_handle().tab_stop(true)))
+                .into(),
             overview_scroll: point(px(0.), px(0.)),
             details_tab: DetailsTab::Artwork,
             tab_scroll: [point(px(0.), px(0.)); 2],
-            tab_focus: std::array::from_fn(|_| cx.focus_handle()),
-            settings_focus: cx.focus_handle(),
-            publish_focus: cx.focus_handle(),
-            retry_publish: false,
+            tab_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            settings_focus: cx.focus_handle().tab_stop(true),
+            entry_focus: cx.focus_handle().tab_stop(true),
+            publish_focus: cx.focus_handle().tab_stop(true),
             unpublished_slot: false,
             selected: BTreeMap::new(),
             query,
@@ -184,15 +188,18 @@ impl Artwork {
 
 impl Desktop {
     pub fn back_from_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_busy() {
+        if self.is_busy() || self.library.focused.take().is_none() {
             return;
         }
-        if self.artwork.editing {
-            self.leave_artwork_editor(window, cx);
-            cx.notify();
-        } else {
-            self.close_game_details(window, cx);
-        }
+        self.details_generation = self.details_generation.wrapping_add(1);
+        self.artwork.product = None;
+        self.artwork.editing = false;
+        self.artwork.selected.clear();
+        self.artwork.reset_provider();
+        self.copy_editor.reset_picker();
+        self.artwork_scroll.set_offset(point(px(0.), px(0.)));
+        window.focus(&self.library_results_focus, cx);
+        cx.notify();
     }
 
     fn leave_artwork_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -202,21 +209,6 @@ impl Desktop {
         if self.provider_available() && self.artwork.game.is_none() && !self.artwork.searched {
             self.artwork.matching = true;
             self.search_provider(window, cx);
-        }
-    }
-
-    pub fn close_game_details(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_busy() {
-            return;
-        }
-        self.artwork.editing = false;
-        if let Some(id) = self.library.focused.take() {
-            self.details_generation = self.details_generation.wrapping_add(1);
-            if self.reveal_library_game(&id, window.viewport_size().width) {
-                self.pending_game_focus = Some(id);
-            } else {
-                self.search.update(cx, |input, cx| input.focus(window, cx));
-            }
         }
         cx.notify();
     }
@@ -231,13 +223,7 @@ impl Desktop {
             return;
         }
         if self.library.focused.as_ref() == Some(id) {
-            window.focus(&self.details_focus, cx);
             return;
-        }
-        window.focus(&self.details_focus, cx);
-        let width = window.viewport_size().width;
-        if self.library.focused.is_none() && self.grid && width >= px(INLINE_DETAILS_MIN_WIDTH) {
-            self.reveal_library_game(id, width - px(DETAILS_WIDTH));
         }
         self.details_generation = self.details_generation.wrapping_add(1);
         self.copy_editor.reset_picker();
@@ -245,9 +231,7 @@ impl Desktop {
         self.artwork.tab_scroll = [point(px(0.), px(0.)); 2];
         self.artwork_scroll.set_offset(point(px(0.), px(0.)));
         self.library.focused = Some(id.clone());
-        self.pending_game_focus = None;
         self.artwork.editing = false;
-        self.artwork.retry_publish = false;
         self.artwork.details_error = None;
         if self.artwork.product.as_ref() != Some(id)
             && let Some(title) = self.current_product().map(|product| product.title.clone())
@@ -281,62 +265,6 @@ impl Desktop {
         }
         window.focus(&self.artwork.tab_focus[tab.index()], cx);
         cx.notify();
-    }
-
-    fn details_tabs(&self, cx: &Context<Self>) -> impl IntoElement {
-        let colors = Palette::read(cx);
-        div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_4()
-            .border_b_1()
-            .border_color(colors.line)
-            .id("details-tabs")
-            .role(Role::TabList)
-            .aria_label("Game details sections")
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let tab = match event.keystroke.key.as_str() {
-                    "home" => DetailsTab::Artwork,
-                    "end" => DetailsTab::Stores,
-                    "left" | "right" if this.artwork.details_tab == DetailsTab::Artwork => {
-                        DetailsTab::Stores
-                    }
-                    "left" | "right" => DetailsTab::Artwork,
-                    _ => return,
-                };
-                cx.stop_propagation();
-                this.select_details_tab(tab, window, cx);
-            }))
-            .children(
-                [
-                    (DetailsTab::Artwork, "Artwork"),
-                    (DetailsTab::Stores, "Stores"),
-                ]
-                .map(|(tab, label)| {
-                    let selected = tab == self.artwork.details_tab;
-                    div()
-                        .border_b_2()
-                        .border_color(if selected {
-                            colors.accent
-                        } else {
-                            colors.accent.opacity(0.)
-                        })
-                        .child(
-                            Button::new(label)
-                                .label(label)
-                                .role(Role::Tab)
-                                .ghost()
-                                .small()
-                                .track_focus(&self.artwork.tab_focus[tab.index()])
-                                .tab_stop(selected)
-                                .disabled(self.is_busy())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select_details_tab(tab, window, cx)
-                                })),
-                        )
-                }),
-            )
     }
 
     pub(crate) fn details_artwork_busy(&self) -> bool {
@@ -523,7 +451,6 @@ impl Desktop {
         self.invalidate_preview();
         if let Some(selected) = self.accept(result) {
             self.artwork.selected = selected;
-            self.artwork.retry_publish = false;
             self.artwork.unpublished_slot = true;
             self.reset_library_art();
             self.footer.report("Artwork saved", false);
@@ -568,7 +495,6 @@ impl Desktop {
 
     #[cfg(windows)]
     pub(crate) fn artwork_slot_publication_finished(&mut self, retry: bool) {
-        self.artwork.retry_publish = retry;
         self.artwork.unpublished_slot = retry;
     }
 
@@ -593,8 +519,7 @@ impl Desktop {
         self.artwork.slot = slot;
         self.artwork.unpublished_slot = false;
         self.artwork.editing = true;
-        self.artwork.retry_publish = false;
-        window.focus(&self.details_focus, cx);
+        window.focus(&self.artwork.entry_focus, cx);
         self.artwork.picked_candidate = None;
         if !reuse {
             self.artwork.reset_gallery();
@@ -607,13 +532,268 @@ impl Desktop {
         !self.settings.offline_artwork && matches!(self.key_present, Ok(true))
     }
 
+    pub(crate) fn scroll_details(
+        &mut self,
+        event: &gpui_kit::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.artwork.editing || event.keystroke.modifiers != Default::default() {
+            return;
+        }
+        let scroll = &self.artwork_scroll;
+        let offset = scroll.offset();
+        let page = scroll.bounds().size.height;
+        let y = match event.keystroke.key.as_str() {
+            "pageup" => offset.y + page,
+            "pagedown" => offset.y - page,
+            _ => return,
+        }
+        .clamp(-scroll.max_offset().y, px(0.));
+        if y != offset.y {
+            scroll.set_offset(point(offset.x, y));
+            cx.stop_propagation();
+            window.refresh();
+        }
+    }
+
+    pub(crate) fn details_entry_focus(&self) -> FocusHandle {
+        if !self.is_busy()
+            && (self.current_product().is_some() || !self.library.selected.is_empty())
+        {
+            self.artwork.entry_focus.clone()
+        } else {
+            self.details_focus.clone()
+        }
+    }
+
+    pub fn render_artwork(&self, width: Pixels, cx: &Context<Self>) -> impl IntoElement {
+        let Some(product) = self.current_product() else {
+            return self.render_library_summary(cx);
+        };
+        let width = (f32::from(width) - 2. * INSET - 2.).max(1.);
+        let editing = self.artwork.editing;
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(self.details_header(product, cx))
+            .children((!editing).then(|| self.details_tabs(cx)))
+            .child(if editing {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .p(px(INSET))
+                    .gap(px(GAP))
+                    .child(self.picker_current_artwork(cx))
+                    .child(self.picker_gallery(width, cx))
+            } else {
+                details_scroll(
+                    div()
+                        .id("details-current-tab")
+                        .role(Role::TabPanel)
+                        .aria_label(match self.artwork.details_tab {
+                            DetailsTab::Artwork => "Artwork",
+                            DetailsTab::Stores => "Stores",
+                        })
+                        .p(px(INSET))
+                        .child(match self.artwork.details_tab {
+                            DetailsTab::Artwork => self.artwork_overview(product, width, cx),
+                            DetailsTab::Stores => {
+                                div().children(self.render_game_copies(product, cx))
+                            }
+                        }),
+                    "details-tab-content",
+                    &self.artwork_scroll,
+                )
+            })
+            .children(editing.then(|| self.picker_footer(cx)))
+    }
+
+    fn details_header(&self, product: &Product, cx: &Context<Self>) -> Div {
+        let editing = self.artwork.editing;
+        let status = self.result_steam_status(&product.id);
+        let label = if editing {
+            "Back to artwork"
+        } else {
+            "Close details"
+        };
+        let close = detail_control("details-back", label, self.is_busy(), cx)
+            .child(
+                Icon::new(if editing {
+                    IconName::ChevronLeft
+                } else {
+                    IconName::X
+                })
+                .size(px(16.)),
+            )
+            .when(!self.is_busy(), |control| {
+                control.on_click(cx.listener(move |this, _, window, cx| {
+                    if editing {
+                        this.leave_artwork_editor(window, cx);
+                    } else {
+                        this.back_from_details(window, cx);
+                    }
+                }))
+            });
+        div()
+            .flex()
+            .items_start()
+            .justify_between()
+            .flex_shrink_0()
+            .gap_2()
+            .p(px(INSET))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(self.store_label(product, cx))
+                            .child(quiet(status, cx).id("details-management-status").when(
+                                status == management_status(Some(true)),
+                                |label| {
+                                    label.tooltip(|window, cx| {
+                                        Tooltip::new(MANAGED_SHORTCUT_HINT).build(window, cx)
+                                    })
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(product.title.clone()),
+                    )
+                    .children(editing.then(|| quiet(slot_label(self.artwork.slot), cx))),
+            )
+            .child(hint_for(close, &self.artwork.entry_focus, label, cx))
+    }
+
+    fn details_tabs(&self, cx: &Context<Self>) -> impl IntoElement {
+        let tokens = Tokens::read(cx);
+        div()
+            .id("details-tabs")
+            .role(Role::TabList)
+            .aria_label("Game details")
+            .flex()
+            .flex_shrink_0()
+            .gap_1()
+            .px(px(INSET))
+            .on_key_down(
+                cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    let tab = match event.keystroke.key.as_str() {
+                        "home" => DetailsTab::Artwork,
+                        "end" => DetailsTab::Stores,
+                        "left" | "right" if this.artwork.details_tab == DetailsTab::Artwork => {
+                            DetailsTab::Stores
+                        }
+                        "left" | "right" => DetailsTab::Artwork,
+                        _ => return,
+                    };
+                    this.select_details_tab(tab, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .children(
+                [
+                    (DetailsTab::Artwork, "Artwork"),
+                    (DetailsTab::Stores, "Stores"),
+                ]
+                .into_iter()
+                .map(|(tab, label)| {
+                    let selected = self.artwork.details_tab == tab;
+                    detail_control(("details-tab", tab.index()), label, self.is_busy(), cx)
+                        .role(Role::Tab)
+                        .aria_selected(selected)
+                        .track_focus(
+                            &self.artwork.tab_focus[tab.index()]
+                                .clone()
+                                .tab_stop(selected),
+                        )
+                        .tab_stop(selected)
+                        .relative()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child(label)
+                        .children(selected.then(|| {
+                            div()
+                                .absolute()
+                                .left_2()
+                                .right_2()
+                                .bottom_0()
+                                .h(px(2.))
+                                .rounded(px(PILL))
+                                .bg(tokens.primary)
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_details_tab(tab, window, cx);
+                        }))
+                }),
+            )
+    }
+
+    fn artwork_overview(&self, product: &Product, width: f32, cx: &Context<Self>) -> Div {
+        let gap = GAP;
+        let wide = (width - gap).max(1.);
+        let portrait = (wide * 0.36).min(176.);
+        let horizontal = wide - portrait;
+        let tile = |slot, width, height| self.detail_tile(&product.id, slot, width, height, cx);
+        let small = 72_f32.min(wide * 0.35);
+        let tall = (portrait * 1.5).max(108.);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(gap))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(gap))
+                    .child(tile(ArtworkSlot::Portrait, portrait, tall))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(gap))
+                            .child(tile(
+                                ArtworkSlot::Landscape,
+                                horizontal,
+                                (tall - gap) * 0.55,
+                            ))
+                            .child(tile(ArtworkSlot::Hero, horizontal, (tall - gap) * 0.45)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(gap))
+                    .child(tile(ArtworkSlot::Logo, wide - small, small))
+                    .child(tile(ArtworkSlot::Icon, small, small)),
+            )
+            .children(
+                self.artwork
+                    .details_error
+                    .as_ref()
+                    .map(|error| notice(error.clone(), true, cx)),
+            )
+            .child(self.match_controls(cx))
+    }
+
     fn detail_tile(
         &self,
         id: &StoreProductId,
         slot: ArtworkSlot,
         width: f32,
         height: f32,
-        window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let preview = self
@@ -623,270 +803,301 @@ impl Desktop {
             .and_then(|asset| asset.preview.clone())
             .or_else(|| self.library_image(id, slot));
         let label = slot_label(slot);
-        let group = format!("artwork-tile-{label}");
+        let action = format!("Edit {label} artwork");
+        let loading = preview.is_none() && self.artwork.details_loading;
         let fit = if matches!(slot, ArtworkSlot::Logo | ArtworkSlot::Icon) {
             ObjectFit::Contain
         } else {
             ObjectFit::Cover
         };
-        let focused = self.artwork.pencil_focus[&slot].is_focused(window);
-        let tile = if preview.is_none() && self.artwork.details_loading {
-            Skeleton::new().size_full().rounded_md().into_any_element()
-        } else {
-            artwork_tile_with_fit(preview, cx, width, height, fit).into_any_element()
-        };
+        let pencil =
+            detail_control(
+                ("edit-slot", slot as usize),
+                action.clone(),
+                self.is_busy(),
+                cx,
+            )
+            .w(px(28.))
+            .px_0()
+            .bg(Tokens::read(cx).pill)
+            .child(Icon::new(IconName::Pencil).size(px(14.)))
+            .when(!self.is_busy(), |control| {
+                control
+                    .track_focus(&self.artwork.pencil_focus[&slot])
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_slot_editor(slot, window, cx)
+                    }))
+            });
         div()
             .relative()
             .w(px(width))
             .h(px(height))
-            .group(group.clone())
-            .child(
-                gpui_kit::base::Button::new(("artwork-slot", slot as usize))
+            .flex_shrink_0()
+            .child(if loading {
+                div()
                     .size_full()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(Palette::read(cx).line)
-                    .track_focus(&self.artwork.pencil_focus[&slot])
-                    .focus_visible(|style| style.border_color(Palette::read(cx).ring))
-                    .accessibility_label(format!("Change {label}"))
-                    .disabled(self.is_busy())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_slot_editor(slot, window, cx)
-                    }))
-                    .child(
-                        div()
-                            .size_full()
-                            .relative()
-                            .overflow_hidden()
-                            .rounded_md()
-                            .child(tile)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom_1()
-                                    .left_1()
-                                    .px_1()
-                                    .rounded_sm()
-                                    .bg(rgba(0x10151bd9))
-                                    .text_size(px(10.))
-                                    .text_color(gpui_kit::white())
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .inset_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        div()
-                                            .id(("artwork-pencil", slot as usize))
-                                            .size(px(36.))
-                                            .rounded_md()
-                                            .bg(rgba(0x111820dd))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .opacity(if focused { 1. } else { 0. })
-                                            .group_hover(group, |style| style.opacity(1.))
-                                            .child(
-                                                Icon::new(IconName::Pencil)
-                                                    .size(px(17.))
-                                                    .text_color(gpui_kit::white()),
-                                            ),
-                                    ),
-                            ),
-                    ),
+                    .rounded(px(CONTROL))
+                    .bg(Tokens::read(cx).pill)
+            } else {
+                artwork_tile_with_fit(preview, cx, width, height, fit)
+            })
+            .child(
+                div()
+                    .absolute()
+                    .left_1()
+                    .bottom_1()
+                    .px_1()
+                    .rounded(px(CONTROL))
+                    .bg(Tokens::read(cx).pill)
+                    .text_size(px(11.))
+                    .child(label),
             )
+            .child(div().absolute().top_1().right_1().child(hint_for(
+                pencil,
+                &self.artwork.pencil_focus[&slot],
+                action,
+                cx,
+            )))
     }
 
-    pub fn render_artwork(
-        &self,
-        width: Pixels,
-        full_width: bool,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Div {
-        let Some(product) = self.current_product() else {
-            return div();
-        };
-        let added = self.added_to_steam(&product.id);
-        let steam_status = match added {
-            Some(true) => "Added to Steam",
-            Some(false) => "Available to add",
-            None => "Steam profile unavailable",
-        };
-        let heading = product.title.clone();
-        // Two 16 px content insets, the scroll focus border, and the sheet divider.
-        let chrome = if self.artwork.editing { 33. } else { 35. };
-        let width = (f32::from(width) - chrome).max(224.);
-        let gap = 7.;
-        let portrait = (width - gap) * 0.35;
-        let wide = width - portrait - gap;
-        let icons = 60.;
-        let wide_stack = portrait * 1.5 - gap;
-        let header = if self.artwork.editing {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_4()
-                .py_3()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(
-                    Button::new("back-to-artwork")
-                        .icon(IconName::ChevronLeft)
-                        .ghost()
-                        .tooltip("Back to artwork")
-                        .accessibility_label("Back to artwork")
-                        .track_focus(&self.details_focus)
-                        .disabled(self.is_busy())
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.back_from_details(window, cx)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .child(div().font_semibold().child(slot_label(self.artwork.slot)))
-                        .child(quiet(heading, cx)),
-                )
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .px_4()
-                .py_3()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .justify_between()
-                        .child(div().min_w_0().text_base().font_semibold().child(heading))
-                        .child(
-                            Button::new("close-game-details")
-                                .icon(IconName::X)
-                                .tooltip("Close details")
-                                .accessibility_label("Close details")
-                                .ghost()
-                                .track_focus(&self.details_focus)
-                                .disabled(self.is_busy())
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.close_game_details(window, cx)
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(self.store_label(product, cx))
-                        .child(quiet(steam_status, cx)),
-                )
-        };
-        let show_feedback = full_width && self.page == Page::Library;
-        let content = if self.artwork.editing {
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .p_4()
-                .gap_3()
-                .child(self.picker_current_artwork(cx))
-                .child(self.picker_gallery(width, cx))
-        } else if self.artwork.details_tab == DetailsTab::Stores {
-            let panel = Self::panel("details-stores").p_4().gap_3().child(
+    fn render_library_summary(&self, cx: &Context<Self>) -> Div {
+        let (add, remove) = self.library.counts();
+        let mut stores = BTreeMap::new();
+        let mut titles = BTreeMap::new();
+        let mut managed = 0;
+        let mut unmanaged = 0;
+        if let Some(snapshot) = &self.snapshot {
+            let hidden: BTreeSet<_> = self
+                .library
+                .copies
+                .links
+                .iter()
+                .filter_map(|(anchor, link)| {
+                    let id = crate::steam_sync::parse_source_id(anchor).ok()?;
+                    self.library
+                        .has_displayed_link(&id)
+                        .then_some(link.other.as_str())
+                })
+                .collect();
+            for product in &snapshot.products {
+                *stores.entry(product.id.store()).or_insert(0) += 1;
+                if self.library.selected.contains_key(&product.id) {
+                    titles.insert(&product.id, &product.title);
+                }
+                if !hidden.contains(product.id.as_str()) {
+                    match self.added_to_steam(&product.id) {
+                        Some(true) => managed += 1,
+                        Some(false) => unmanaged += 1,
+                        None => {}
+                    }
+                }
+            }
+        }
+        let disabled = self.is_busy();
+        let panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(GAP))
+            .p(px(INSET))
+            .child(
                 div()
-                    .w_full()
-                    .max_w(px(480.))
-                    .children(self.render_game_copies(product, cx)),
-            );
-            Self::scroll_panel(panel, &self.artwork_scroll, "Game stores", true, cx)
-        } else {
-            let tile = |slot, width, height| {
-                self.detail_tile(&product.id, slot, width, height, window, cx)
-            };
-            let panel = Self::panel("details-content")
-                .p_4()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(gap))
-                        .items_start()
-                        .child(tile(ArtworkSlot::Portrait, portrait, portrait * 1.5))
-                        .child(
+                    .text_size(px(18.))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child("Library summary"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .rounded(px(CONTROL))
+                    .bg(Tokens::read(cx).pill)
+                    .p(px(INSET))
+                    .children(stores.is_empty().then(|| quiet("No store games found", cx)))
+                    .children(stores.into_iter().map(|(store, count)| {
+                        summary_row(store_name(store).to_owned(), count, cx)
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .pt(px(GAP))
+                    .children(
+                        (self.library.managed.is_none())
+                            .then(|| quiet("Steam profile unavailable", cx)),
+                    )
+                    .children((self.library.managed.is_some()).then(|| {
+                        div()
+                            .child(summary_row(management_status(Some(true)), managed, cx))
+                            .child(summary_row(management_status(Some(false)), unmanaged, cx))
+                    })),
+            )
+            .children((add + remove > 0).then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .pt(px(GAP))
+                    .child(
+                        div()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("Pending changes"),
+                    )
+                    .child(quiet(
+                        match (add, remove) {
+                            (0, n) => format!("{n} to remove"),
+                            (n, 0) => format!("{n} to add"),
+                            _ => format!("{add} to add · {remove} to remove"),
+                        },
+                        cx,
+                    ))
+                    .children(self.library.selected.iter().enumerate().map(
+                        |(index, (id, intent))| {
+                            let product_id = id.clone();
+                            let (title, action, undo) = match intent {
+                                ShortcutIntent::Add => (
+                                    titles.get(id).map_or(id.as_str(), |title| title.as_str()),
+                                    "Add",
+                                    "Undo addition",
+                                ),
+                                ShortcutIntent::Remove { title, .. } => {
+                                    (title.as_str(), "Remove", "Undo removal")
+                                }
+                            };
                             div()
                                 .flex()
-                                .flex_col()
-                                .gap(px(gap))
-                                .child(tile(ArtworkSlot::Landscape, wide, wide_stack * 0.59))
-                                .child(tile(ArtworkSlot::Hero, wide, wide_stack * 0.41)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(tile(ArtworkSlot::Logo, width - icons - gap, icons))
-                        .child(tile(ArtworkSlot::Icon, icons, icons)),
-                )
-                .child(self.match_controls(cx))
-                .children(
-                    self.artwork
-                        .details_error
-                        .as_ref()
-                        .map(|error| notice(error.clone(), true, cx)),
-                );
-            Self::scroll_panel(panel, &self.artwork_scroll, "Game details", true, cx)
-        };
-        div()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .flex_col()
-            .child(header)
-            .children((!self.artwork.editing).then(|| self.details_tabs(cx)))
-            .child(content)
-            .children(self.artwork.editing.then(|| self.picker_footer(cx)))
-            .children(show_feedback.then(|| self.library_notice(cx)).flatten())
-            .children(
-                show_feedback
-                    .then(|| {
-                        let progress = self.artwork_publication_progress(cx);
-                        div()
-                            .flex_shrink_0()
-                            .border_t_1()
-                            .border_color(cx.theme().border)
-                            .px_4()
-                            .py_2()
-                            .children(
-                                self.busy
-                                    .filter(|_| progress.is_none())
-                                    .map(|busy| live_status("details-progress", busy, cx)),
-                            )
-                            .children(progress)
-                            .children(
-                                self.status.as_ref().map(|status| {
-                                    live_status("details-result", status.clone(), cx)
-                                }),
-                            )
-                    })
-                    .filter(|_| self.busy.is_some() || self.status.is_some()),
-            )
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .child(title.to_owned())
+                                        .child(quiet(action, cx)),
+                                )
+                                .child(
+                                    detail_control(
+                                        format!("undo-{}", id.as_str()),
+                                        format!("{undo} for {title}"),
+                                        disabled,
+                                        cx,
+                                    )
+                                    .child("Undo")
+                                    .when(index == 0 && !disabled, |control| {
+                                        control.track_focus(&self.artwork.entry_focus)
+                                    })
+                                    .when(
+                                        !disabled,
+                                        |control| {
+                                            control.on_click(cx.listener(
+                                                move |this, _, window, cx| {
+                                                    this.undo_staged_change(
+                                                        &product_id,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                        },
+                                    ),
+                                )
+                        },
+                    ))
+            }));
+        details_scroll(panel, "library-summary", &self.artwork_scroll)
     }
+
+    fn undo_staged_change(
+        &mut self,
+        id: &StoreProductId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_busy() || self.library.selected.remove(id).is_none() {
+            return;
+        }
+        self.invalidate_preview();
+        self.clear_footer_success(cx);
+        if self.library.selected_only
+            && let Some(snapshot) = &self.snapshot
+        {
+            self.library.project(&snapshot.products);
+        }
+        window.focus(&self.details_focus, cx);
+        cx.notify();
+    }
+}
+
+fn details_scroll(panel: impl IntoElement, id: &'static str, scroll: &ScrollHandle) -> Div {
+    let viewport = div()
+        .id(id)
+        .size_full()
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .child(panel);
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .child(viewport)
+        .child(Scrollbar::vertical(scroll).mode(ScrollbarMode::Scrolling))
+}
+
+fn detail_control(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    disabled: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let tokens = Tokens::read(cx);
+    let control = div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .min_w(px(28.))
+        .min_h(px(28.))
+        .px_2()
+        .rounded(px(CONTROL))
+        .border_1()
+        .border_color(transparent_black());
+    if disabled {
+        control.text_color(Palette::read(cx).muted)
+    } else {
+        ring(
+            control
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .hover(move |style| style.bg(tokens.hover)),
+            CONTROL,
+            cx,
+        )
+    }
+}
+
+fn summary_row(label: impl Into<SharedString>, value: usize, cx: &Context<Desktop>) -> Div {
+    let label: SharedString = label.into();
+    div()
+        .flex()
+        .justify_between()
+        .items_center()
+        .gap_2()
+        .child(div().min_w_0().child(label))
+        .child(
+            div()
+                .flex_shrink_0()
+                .rounded(px(PILL))
+                .px_2()
+                .bg(Tokens::read(cx).pill)
+                .child(value.to_string()),
+        )
 }
 
 fn artwork_tile(
@@ -909,14 +1120,14 @@ fn artwork_tile_with_fit(
         .w(px(width))
         .h(px(height))
         .flex_shrink_0()
-        .rounded_md()
+        .rounded(px(CONTROL))
         .bg(Palette::read(cx).raised)
         .flex()
         .items_center()
         .justify_center()
         .overflow_hidden();
     match image {
-        Some(image) => box_style.child(img(image).size_full().rounded_md().object_fit(fit)),
+        Some(image) => box_style.child(img(image).size_full().rounded(px(CONTROL)).object_fit(fit)),
         None if width >= 96. => box_style.child(quiet("No preview", cx)),
         None => box_style,
     }

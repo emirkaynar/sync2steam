@@ -70,14 +70,8 @@ mod tests {
 }
 use crate::{artwork::SLOTS as ARTWORK_SLOTS, desktop::shell::Desktop, settings::Settings};
 #[cfg(windows)]
-use crate::{
-    artwork::ui::prepare_preference_artwork, desktop::shell::live_status, workspace::Workspace,
-};
-#[cfg(windows)]
-use gpui_kit::component::Sizable;
-use gpui_kit::{AnyElement, Context, Window};
-#[cfg(windows)]
-use gpui_kit::{IntoElement, ParentElement, Styled, div, px};
+use crate::{artwork::ui::prepare_preference_artwork, workspace::Workspace};
+use gpui_kit::{Context, Window};
 #[cfg(windows)]
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -453,46 +447,6 @@ impl Desktop {
                 ArtworkProgress::Publishing(done, total) => ("Updating Steam artwork", done, total),
             },
         )
-    }
-
-    pub(crate) fn artwork_publication_progress(&self, _cx: &Context<Self>) -> Option<AnyElement> {
-        #[cfg(windows)]
-        {
-            use gpui_kit::component::progress::Progress;
-            let (label, done, total) = self.artwork_publication_state()?;
-            let status = if total == 0 {
-                format!("{label}…")
-            } else {
-                format!("{label} · {done} of {total}")
-            };
-            let percentage = if total == 0 {
-                0.
-            } else {
-                100. * done as f32 / total as f32
-            };
-            Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(live_status(
-                        "artwork-publication-status",
-                        status.clone(),
-                        _cx,
-                    ))
-                    .child(
-                        Progress::new("artwork-publication-progress")
-                            .small()
-                            .w(px(168.))
-                            .loading(total == 0)
-                            .value(percentage)
-                            .accessibility_label(status),
-                    )
-                    .into_any_element(),
-            )
-        }
-        #[cfg(not(windows))]
-        None
     }
 }
 
