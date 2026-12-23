@@ -75,6 +75,8 @@ icon_assets!(
         CirclePlus,
         CircleMinus,
         Gamepad2,
+        Tags,
+        Shuffle,
         LibraryBig
     ]
 );
@@ -201,6 +203,8 @@ mod tests {
             IconName::Settings,
             IconName::Download,
             IconName::RefreshCw,
+            IconName::Tags,
+            IconName::Shuffle,
             IconName::Pencil,
             IconName::ImageOff,
             IconName::CirclePlus,

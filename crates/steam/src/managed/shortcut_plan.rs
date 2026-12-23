@@ -18,6 +18,28 @@ use super::{
 };
 
 impl Plan {
+    pub fn changed_artwork(&self) -> &[super::ChangedArtwork] {
+        &self.changed_artwork
+    }
+
+    /// Pair each warning with its optional action without parsing display text.
+    pub fn artwork_warnings(
+        &self,
+    ) -> impl Iterator<Item = (&str, Option<&super::CachedReplacement>)> {
+        self.warnings.iter().enumerate().map(|(index, warning)| {
+            let offer = self
+                .cached_warning_indices
+                .binary_search(&index)
+                .ok()
+                .map(|i| &self.cached_replacements[i]);
+            (warning.as_str(), offer)
+        })
+    }
+
+    pub fn cached_replacements(&self) -> &[super::CachedReplacement] {
+        &self.cached_replacements
+    }
+
     pub fn group_backup(&mut self, update: &std::sync::Arc<crate::BackupUpdate>) {
         self.backup_update = Some(update.clone());
     }
@@ -266,6 +288,9 @@ impl ManagedProfile {
             requested: requested.to_vec(),
             grayscale,
             warnings: Vec::new(),
+            cached_replacements: Vec::new(),
+            cached_warning_indices: Vec::new(),
+            changed_artwork: Vec::new(),
             state_directories,
             state_before,
             shortcuts_before,
@@ -292,7 +317,27 @@ impl ManagedProfile {
         if requested.len() > 2 * MAX_BATCH {
             return Err(invalid("too many shortcuts in one reviewed batch"));
         }
-        let (mut plan, previous, previous_document) = self.prepare_inputs(requested, grayscale)?;
+        let (mut plan, mut previous, previous_document) =
+            self.prepare_inputs(requested, grayscale)?;
+        // A removal may have been observed while Steam was open. Carry it through a
+        // reviewed closed-client Apply, never through live or scheduled artwork.
+        let shortcut_review = collections.is_some()
+            || requested.iter().any(|request| {
+                matches!(
+                    request,
+                    ChangeRequest::Upsert(_)
+                        | ChangeRequest::Remove { .. }
+                        | ChangeRequest::Rename { .. }
+                )
+            });
+        let removed = shortcut_review
+            && plan.shortcuts_before.is_some()
+            && previous.exclude_removed(&previous_document)?;
+        if removed {
+            for binding in previous.entries.values() {
+                self.verify_binding(&previous_document, binding)?;
+            }
+        }
         let mut ledger = previous.clone();
         let mut document = previous_document.clone();
         let artwork_index = self.grid_index()?;
@@ -331,6 +376,15 @@ impl ManagedProfile {
                 ChangeRequest::RefreshArtwork { artwork, .. } => &artwork[..],
                 _ => &[],
             };
+            if artwork.iter().any(|art| art.changed_approval.is_some())
+                && (requested.len() != 1
+                    || artwork.len() != 1
+                    || collections.is_some()
+                    || !matches!(request, ChangeRequest::RefreshArtwork { .. })
+                    || artwork[0].slot == ArtworkSlot::Icon)
+            {
+                return Err(invalid("confirm one changed Steam image at a time"));
+            }
             art_bytes = artwork
                 .iter()
                 .fold(art_bytes, |sum, art| sum.saturating_add(art.bytes.len()));
@@ -372,6 +426,7 @@ impl ManagedProfile {
                         &mut ledger,
                         &mut document,
                         &mut plan,
+                        &artwork_index,
                     )?;
                 }
                 ChangeRequest::RefreshStatus { source_id, status } => {
@@ -460,12 +515,20 @@ impl ManagedProfile {
                 Some(document.encode()?.into()),
             ));
         }
-        if ledger != previous {
-            plan.edits.push(Edit::new(
-                Target::Ledger,
-                plan.state_before.clone(),
-                Some(transaction::encode(&ledger)?.into()),
-            ));
+        if removed || ledger != previous {
+            // Re-adding a missing shortcut can reproduce its original binding exactly.
+            let encoded = transaction::encode(&ledger)?;
+            if plan
+                .state_before
+                .as_ref()
+                .is_none_or(|file| file.bytes.as_ref() != encoded.as_slice())
+            {
+                plan.edits.push(Edit::new(
+                    Target::Ledger,
+                    plan.state_before.clone(),
+                    Some(encoded.into()),
+                ));
+            }
         }
         plan.edits.sort_by_key(Edit::publish_order);
         transaction::validate_edits(&plan.edits)?;

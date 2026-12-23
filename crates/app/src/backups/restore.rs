@@ -87,6 +87,7 @@ impl Workspace {
                 "The recovery preview belongs to a different application state directory.".into(),
             );
         }
+        let _cache = self.lock_artwork()?;
         self.planner_at(preview.plan.root(), preview.plan.account())?
             .recover(&preview.plan)
             .map_err(|error| format!("Recover Steam changes: {error}"))
@@ -118,6 +119,7 @@ impl Workspace {
         if self.root != preview.state_root {
             return Err("The backup belongs to a different application state directory.".into());
         }
+        let _cache = self.lock_artwork()?;
         match &preview.plan {
             ReviewedRestore::Exact(plan) => {
                 self.planner_at(plan.root(), plan.account())?.restore(plan)

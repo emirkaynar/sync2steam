@@ -14,7 +14,6 @@ mod scan;
 pub(crate) mod session;
 #[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
 pub(crate) mod store_badges;
-#[cfg(feature = "desktop")]
 pub(crate) mod stores;
 mod titles;
 #[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]

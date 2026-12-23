@@ -46,6 +46,7 @@ impl ManagedProfile {
                 "a shortcut already uses this title; choose a distinct display title",
             ));
         }
+        let mut reclaimed_original = None;
         let (mut binding, old_fields, position) = if let Some(binding) = existing {
             let position = self.verify_binding(document, binding)?;
             (
@@ -86,7 +87,14 @@ impl ManagedProfile {
                     "shortcut ID collides with an existing record; choose a different title",
                 ));
             }
-            let binding = Binding {
+            if ledger
+                .entries
+                .values()
+                .any(|binding| binding.app_id == app_id)
+            {
+                return Err(conflict("shortcut ID collides with a managed binding"));
+            }
+            let mut binding = Binding {
                 app_id,
                 title: desired.title.clone(),
                 dispatcher,
@@ -96,17 +104,15 @@ impl ManagedProfile {
                 color_original: None,
             };
             self.verify_unique_marker(document, &binding, None)?;
-            // Do not assign an ID to a row if Steam could associate existing custom grid art with it.
-            for slot in ArtworkSlot::ALL {
-                if self.art_at(app_id, slot, plan, artwork_index)?.1.is_some() {
-                    return Err(conflict("shortcut ID is already associated with artwork"));
-                }
-            }
+            reclaimed_original =
+                self.reclaim_artwork(desired, &mut binding, plan, artwork_index)?;
             (binding, default_fields(app_id), None)
         };
 
         let mut slots = BTreeSet::new();
         let before_edits = plan.edits.len();
+        let renamed = binding.title != desired.title;
+        binding.title.clone_from(&desired.title);
         binding.status = desired.status;
         let grayscale = plan.grayscale
             && if desired.retain_portrait_mode {
@@ -114,9 +120,29 @@ impl ManagedProfile {
             } else {
                 desired.status == InstallStatus::NotInstalled
             };
+        let mut portrait_selected = false;
         for art in &desired.artwork {
             if !slots.insert(art.slot) {
                 return Err(invalid("multiple assets were specified for one slot"));
+            }
+            if position.is_none()
+                && matches!(&art.cues, Some(crate::artwork::CueArtwork::Fallback(..)))
+                && (reclaimed_original.is_some()
+                    || binding
+                        .art
+                        .get(&ArtworkSlot::Portrait)
+                        .is_some_and(|owned| {
+                            !owned.metadata.as_ref().is_some_and(|metadata| {
+                                matches!(metadata.source, crate::ArtworkSource::Fallback { .. })
+                            })
+                        }))
+            {
+                continue;
+            }
+            portrait_selected |= art.slot == ArtworkSlot::Portrait;
+            if art.cues.is_some() {
+                self.plan_cue_artwork(None, &mut binding, art, plan, artwork_index)?;
+                continue;
             }
             if art.slot == ArtworkSlot::Portrait {
                 let grayscale = art.portrait_grayscale.unwrap_or(grayscale);
@@ -133,14 +159,40 @@ impl ManagedProfile {
                 art.slot,
                 OwnedArt {
                     digest: files::hash(&art.bytes),
+                    metadata: None,
                 },
             );
         }
-        if !slots.contains(&ArtworkSlot::Portrait) {
+        if !portrait_selected
+            && !binding.art.contains_key(&ArtworkSlot::Portrait)
+            && let Some(original) = &reclaimed_original
+        {
+            let restored = crate::Artwork {
+                slot: ArtworkSlot::Portrait,
+                bytes: original.bytes.clone(),
+                portrait_grayscale: None,
+                cues: None,
+                expected: None,
+                expected_clean: None,
+                replacement: None,
+                changed_approval: None,
+            };
+            self.plan_portrait_mode(
+                &mut binding,
+                Some(&restored),
+                grayscale,
+                plan,
+                artwork_index,
+            )?;
+        } else if !portrait_selected
+            && !(renamed && self.rename_fallback(&mut binding, plan, artwork_index)?)
+        {
             self.plan_portrait_mode(&mut binding, None, grayscale, plan, artwork_index)?;
         }
+        if position.is_none() {
+            self.anchor_reclaimed_original(&binding, reclaimed_original, plan)?;
+        }
 
-        binding.title.clone_from(&desired.title);
         let mut fields = old_fields.clone();
         write_binding(&mut fields, self, &binding)?;
         let artwork_changes = plan.edits[before_edits..]
@@ -202,6 +254,34 @@ impl ManagedProfile {
         Ok(())
     }
 
+    fn rename_fallback(
+        &self,
+        binding: &mut Binding,
+        plan: &mut Plan,
+        artwork_index: &GridIndex,
+    ) -> io::Result<bool> {
+        let Some(metadata) = binding
+            .art
+            .get(&ArtworkSlot::Portrait)
+            .and_then(|owned| owned.metadata.as_ref())
+            .filter(|metadata| matches!(metadata.source, crate::ArtworkSource::Fallback { .. }))
+        else {
+            return Ok(false);
+        };
+        let art = crate::Artwork::fallback_portrait(metadata.spec.clone())
+            .for_owned_source(metadata.clone());
+        if let Err(error) = self.plan_cue_artwork(None, binding, &art, plan, artwork_index) {
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+            plan.warnings.push(format!(
+                "Kept the Steam portrait for {}. {error}.",
+                binding.title
+            ));
+        }
+        Ok(true)
+    }
+
     pub(super) fn rename(
         &self,
         source_id: &str,
@@ -209,6 +289,7 @@ impl ManagedProfile {
         ledger: &mut Ledger,
         document: &mut Document,
         plan: &mut Plan,
+        artwork_index: &GridIndex,
     ) -> io::Result<()> {
         if title.trim().is_empty() || title.len() > 1024 || title.chars().any(char::is_control) {
             return Err(invalid(
@@ -234,8 +315,10 @@ impl ManagedProfile {
         shortcuts::set(&mut fields, "AppName", Value::Text(title.to_owned()));
         document.records[position].value = Value::Object(fields);
         binding.title = title.to_owned();
+        let prior = plan.edits.len();
+        self.rename_fallback(binding, plan, artwork_index)?;
         plan.changes
-            .push(binding.change(source_id, ChangeKind::Update, 0));
+            .push(binding.change(source_id, ChangeKind::Update, plan.edits.len() - prior));
         Ok(())
     }
 

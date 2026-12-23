@@ -11,7 +11,7 @@ use gpui_kit::{Context, IntoElement, ParentElement, Styled, div, px};
 use sync2steam_core::StoreProductId;
 use sync2steam_steam::ArtworkSlot;
 
-use crate::desktop::controls::button;
+use crate::desktop::controls::{button, switch_control};
 use crate::{
     artwork::SLOTS,
     desktop::Desktop,
@@ -143,7 +143,7 @@ impl Desktop {
             )
             .child(
                 setting_group("Content filters", cx)
-                    .child(setting_switch(
+                    .child(content_switch(
                         "artwork-content-adult",
                         "Include adult content",
                         preferences.adult,
@@ -152,7 +152,7 @@ impl Desktop {
                         cx,
                     ))
                     .child(setting_divider(cx))
-                    .child(setting_switch(
+                    .child(content_switch(
                         "artwork-content-humor",
                         "Include humorous artwork",
                         preferences.humor,
@@ -161,7 +161,7 @@ impl Desktop {
                         cx,
                     ))
                     .child(setting_divider(cx))
-                    .child(setting_switch(
+                    .child(content_switch(
                         "artwork-content-flashing",
                         "Include flashing or epilepsy-tagged art",
                         preferences.flashing,
@@ -209,6 +209,32 @@ impl Desktop {
     }
 }
 
+fn content_switch(
+    id: &'static str,
+    label: &'static str,
+    value: bool,
+    disabled: bool,
+    apply: fn(&mut Desktop, bool),
+    cx: &Context<Desktop>,
+) -> impl IntoElement {
+    setting_row(
+        label,
+        switch_control(
+            id,
+            label,
+            value,
+            disabled,
+            cx.listener(move |this, value, _, cx| {
+                apply(this, *value);
+                this.artwork_settings.reset_preview();
+                this.load_cue_preview(cx);
+                cx.notify();
+            }),
+            cx,
+        ),
+    )
+}
+
 #[cfg(windows)]
 pub(crate) fn prepare_preference_artwork(
     workspace: &Workspace,
@@ -216,9 +242,12 @@ pub(crate) fn prepare_preference_artwork(
     products: &[(StoreProductId, String)],
     slots: &[ArtworkSlot],
     mut progress: impl FnMut(usize, usize),
-) -> (BTreeMap<(StoreProductId, ArtworkSlot), PathBuf>, usize) {
+) -> (
+    BTreeMap<(StoreProductId, ArtworkSlot), PathBuf>,
+    Vec<String>,
+) {
     let mut targets = BTreeMap::new();
-    let mut failed = 0;
+    let mut failed = Vec::new();
     if slots.is_empty() {
         return (targets, failed);
     }
@@ -230,7 +259,7 @@ pub(crate) fn prepare_preference_artwork(
                     targets.insert((id.clone(), slot), choice);
                 }
                 Ok(None) => {}
-                Err(_) => failed += 1,
+                Err(error) => failed.push(format!("{title} · {slot:?} — {error}")),
             }
         }
     }

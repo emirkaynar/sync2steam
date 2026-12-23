@@ -33,7 +33,7 @@ impl ArtworkSelection {
         Artwork::from_bytes(self.slot, bytes).map_err(|error| error.to_string())
     }
 
-    pub(super) fn bytes(&self) -> Result<Vec<u8>, String> {
+    pub(crate) fn bytes(&self) -> Result<Vec<u8>, String> {
         let bytes = state::read_file(&self.path, MAX_IMAGE)
             .map_err(|error| format!("Read cached image: {error}"))?;
         if state::hash(&bytes) != self.digest {
@@ -236,7 +236,7 @@ impl Workspace {
             .map_err(|error| format!("Save artwork selection: {error}"))
     }
 
-    pub(super) fn lock_artwork(&self) -> Result<File, String> {
+    pub(crate) fn lock_artwork(&self) -> Result<File, String> {
         self.lock_artwork_cache("cache.lock")
     }
 

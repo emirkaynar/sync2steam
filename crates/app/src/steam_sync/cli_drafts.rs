@@ -7,7 +7,9 @@ use sync2steam_steam::{ApplyOutcome, ChangeRequest, DesiredShortcut, InstallStat
 use crate::{launch::current_dispatcher, settings::Settings, state, workspace::Workspace};
 
 use super::{
-    Observations, Preview, artwork_inputs::Choices, collection_preferences::CollectionPreferences,
+    Observations, Preview,
+    artwork_inputs::{ArtworkContext, Choices, needs_artwork_evidence},
+    collection_preferences::CollectionPreferences,
     observe_installation, parse_source_id,
 };
 
@@ -31,6 +33,7 @@ pub(super) struct ReviewedLibrary {
     preferences: CollectionPreferences,
     observed: Observations,
     choices: Choices,
+    hidden_badges: BTreeSet<String>,
     batches: Vec<super::batches::ArtworkContinuation>,
 }
 
@@ -157,9 +160,23 @@ impl Workspace {
             );
         }
         let observed = observe_installation(settings, &wanted);
-        let portrait_inputs = (settings.grayscale_uninstalled_steam && !draft.additions.is_empty())
-            .then(|| self.review_portrait_installation(settings, profile, &draft.additions))
+        let mut artwork_ids = draft.additions.clone();
+        artwork_ids.extend(
+            managed
+                .iter()
+                .filter(|entry| {
+                    !draft.removals.contains(&entry.source_id)
+                        && (draft.artwork || draft.updates.contains(&entry.source_id))
+                })
+                .map(|entry| entry.source_id.clone()),
+        );
+        let portrait_inputs = (needs_artwork_evidence(settings) && !artwork_ids.is_empty())
+            .then(|| self.review_portrait_installation(settings, profile, &artwork_ids))
             .transpose()?;
+        let hidden_badges = self.hidden_badges(settings, profile)?;
+        let mut artwork_settings = settings.clone();
+        artwork_settings.steam_profile = Some(profile);
+        let artwork_evidence = portrait_inputs.as_ref().map(|inputs| &inputs.evidence);
         let confirmed = confirmed(&observed);
         let dispatcher = current_dispatcher()?;
         let mut requests = Vec::new();
@@ -187,17 +204,19 @@ impl Workspace {
                 let product = Self::selected_product(&snapshot, &parse_source_id(source)?)?;
                 let title = titles.get(&product.id).cloned();
                 title_inputs.insert(product.id.clone(), title.clone());
-                let mut art =
-                    self.review_assets(settings, source, &mut choices, &mut bytes, &mut warnings)?;
-                let grayscale = portrait_inputs
-                    .as_ref()
-                    .and_then(|observed| observed.evidence.grayscale(source));
-                if grayscale.is_some() {
-                    art = art
-                        .into_iter()
-                        .map(|asset| asset.with_portrait_grayscale(grayscale))
-                        .collect();
-                }
+                let art = self.review_assets(
+                    &artwork_settings,
+                    source,
+                    ArtworkContext {
+                        evidence: artwork_evidence,
+                        allow_fallback: true,
+                        synthetic_portrait_mode: None,
+                    },
+                    &mut choices,
+                    &mut bytes,
+                    &mut warnings,
+                )?;
+                let grayscale = artwork_evidence.and_then(|observed| observed.grayscale(source));
                 requests.push(ChangeRequest::Upsert(DesiredShortcut {
                     source_id: source.clone(),
                     title: title.unwrap_or_else(|| product.title.clone()),
@@ -238,8 +257,18 @@ impl Workspace {
                 });
             }
             if refresh && (draft.artwork || draft.updates.contains(&source)) {
-                let art =
-                    self.review_assets(settings, &source, &mut choices, &mut bytes, &mut warnings)?;
+                let art = self.review_assets(
+                    &artwork_settings,
+                    &source,
+                    ArtworkContext {
+                        evidence: artwork_evidence,
+                        allow_fallback: !entry.has_owned_portrait,
+                        synthetic_portrait_mode: None,
+                    },
+                    &mut choices,
+                    &mut bytes,
+                    &mut warnings,
+                )?;
                 requests.push(ChangeRequest::RefreshArtwork {
                     source_id: source.clone(),
                     artwork: art,
@@ -258,7 +287,14 @@ impl Workspace {
             .map_err(|e| format!("Review Steam changes: {e}"))?;
         let batches = if draft.artwork || !draft.updates.is_empty() {
             let selected = (!draft.artwork).then_some(&draft.updates);
-            self.preview_managed_artwork_batches(&planner, settings, &plan, &covered, selected)?
+            self.preview_managed_artwork_batches(
+                &planner,
+                &artwork_settings,
+                &plan,
+                &covered,
+                selected,
+                artwork_evidence,
+            )?
         } else {
             vec![]
         };
@@ -282,6 +318,7 @@ impl Workspace {
             register_launch: false,
             status_inputs: None,
             portrait_inputs,
+            legacy_artwork_inputs: None,
             gog_inputs: Vec::new(),
             title_inputs,
             #[cfg(all(windows, feature = "desktop"))]
@@ -292,6 +329,7 @@ impl Workspace {
                 preferences: prefs,
                 observed,
                 choices,
+                hidden_badges,
                 batches,
             })),
         })
@@ -304,6 +342,7 @@ impl Workspace {
     ) -> Result<ApplyOutcome, String> {
         let settings = self.settings()?;
         let profile = preview.profile;
+        let _artwork_lock = self.lock_artwork()?;
         let _draft_lock = self.lock_draft(&settings, profile)?;
         let planner = self.planner(&settings, profile)?;
         let ids = review.observed.states.keys().cloned().collect();
@@ -311,6 +350,7 @@ impl Workspace {
             if self.settings()? != review.settings
                 || self.collection_preferences(&settings, profile)? != review.preferences
                 || self.library_draft(&settings, profile)? != review.draft
+                || self.hidden_badges(&settings, profile)? != review.hidden_badges
             {
                 return Err("Settings or the library draft changed. Review again.".into());
             }
@@ -321,28 +361,31 @@ impl Workspace {
             }
             self.validate_title_inputs(&settings, profile, &preview.title_inputs)?;
             if let Some(observed) = &preview.portrait_inputs
-                && self.review_portrait_installation(&settings, profile, &review.draft.additions)?
-                    != *observed
+                && self.review_portrait_installation(
+                    &settings,
+                    profile,
+                    &observed.evidence.modes.keys().cloned().collect(),
+                )? != *observed
             {
                 return Err("Installation status changed. Review the updated library.".into());
             }
             Ok(())
         };
         validate()?;
-        self.validate_artwork_batches(&planner, &settings, &preview.plan, &review.batches)?;
-        let validate_choices = || -> Result<(), String> {
-            for ((source, slot), expected) in &review.choices {
-                let current = self.artwork_choice_for_preferences(
-                    &settings,
-                    &parse_source_id(source)?,
-                    *slot,
-                )?;
-                if current.map(|c| c.path) != *expected {
-                    return Err("Artwork selection changed. Review the updated library.".into());
-                }
-            }
-            Ok(())
-        };
+        let mut artwork_settings = settings.clone();
+        artwork_settings.steam_profile = Some(profile);
+        let artwork_evidence = preview
+            .portrait_inputs
+            .as_ref()
+            .map(|inputs| &inputs.evidence);
+        self.validate_artwork_batches(
+            &planner,
+            &artwork_settings,
+            &preview.plan,
+            &review.batches,
+            artwork_evidence,
+        )?;
+        let validate_choices = || self.validate_artwork_choices(&settings, &review.choices);
         validate_choices()?;
         if !planner.writes_available() {
             return Err("Exit Steam completely before applying changes.".into());
@@ -369,10 +412,10 @@ impl Workspace {
         let outcome = self
             .apply_artwork_batches(
                 &planner,
-                &settings,
+                &artwork_settings,
                 &first,
                 &review.batches,
-                outcome,
+                (outcome, artwork_evidence),
                 validate,
             )
             .map_err(|error| {

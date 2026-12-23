@@ -190,9 +190,12 @@ impl ManagedProfile {
             ));
         }
         let ledger_data = transaction::read(self, &Target::Ledger)?;
-        let ledger = self.ledger(ledger_data.as_ref())?;
+        let mut ledger = self.ledger(ledger_data.as_ref())?;
         let shortcuts = transaction::read(self, &Target::Shortcuts)?;
         let document = Document::read(shortcuts.as_ref().map(|file| file.bytes.as_ref()))?;
+        if shortcuts.is_some() {
+            ledger.exclude_removed(&document)?;
+        }
         self.verify_collection_bindings(&ledger, &document)?;
         Namespace::read(&self.config)?.plan(
             names,

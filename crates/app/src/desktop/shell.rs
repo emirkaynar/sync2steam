@@ -114,6 +114,7 @@ pub(crate) struct Desktop {
     pub details_focus: FocusHandle,
     pub details_generation: usize,
     pub preferences_slot: sync2steam_steam::ArtworkSlot,
+    pub(crate) hidden_badges: std::collections::BTreeSet<String>,
     pub artwork_settings: crate::settings::artwork_panel::ArtworkSettings,
     #[cfg(windows)]
     pub artwork_publication: crate::artwork::publication_ui::ArtworkPublication,
@@ -246,6 +247,7 @@ impl Desktop {
             details_focus: cx.focus_handle(),
             details_generation: 0,
             preferences_slot: sync2steam_steam::ArtworkSlot::Portrait,
+            hidden_badges: Default::default(),
             artwork_settings: crate::settings::artwork_panel::ArtworkSettings::new(
                 settings_scroll.clone(),
                 cx,
@@ -441,6 +443,7 @@ impl Desktop {
             self.return_focus = window.focused(cx);
         }
         if self.page == Page::Settings && page != Page::Settings {
+            self.artwork_settings.reset_preview();
             self.reset_artwork_key_input(window, cx);
         }
         self.page = page;

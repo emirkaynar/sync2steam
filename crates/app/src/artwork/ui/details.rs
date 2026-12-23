@@ -243,6 +243,8 @@ impl Desktop {
         if self.is_busy() || self.library.focused.take().is_none() {
             return;
         }
+        #[cfg(windows)]
+        self.artwork_publication.cancel_changed_image();
         self.artwork.title_draft = None;
         self.details_generation = self.details_generation.wrapping_add(1);
         self.artwork.product = None;
@@ -256,6 +258,8 @@ impl Desktop {
     }
 
     fn leave_artwork_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        self.artwork_publication.cancel_changed_image();
         self.artwork.editing = false;
         self.artwork_scroll.set_offset(self.artwork.overview_scroll);
         window.focus(&self.artwork.pencil_focus[&self.artwork.slot], cx);
@@ -278,6 +282,8 @@ impl Desktop {
         if self.library.focused.as_ref() == Some(id) {
             return;
         }
+        #[cfg(windows)]
+        self.artwork_publication.cancel_changed_image();
         self.artwork.title_draft = None;
         self.details_generation = self.details_generation.wrapping_add(1);
         self.copy_editor.reset_picker();
@@ -505,6 +511,8 @@ impl Desktop {
         self.invalidate_preview();
         if let Some(selected) = self.accept(result) {
             self.artwork.selected = selected;
+            #[cfg(windows)]
+            self.artwork_publication.cancel_changed_image();
             self.artwork.unpublished_slot = true;
             self.reset_library_art();
             self.footer.report("Artwork saved", false);
@@ -540,6 +548,7 @@ impl Desktop {
                     id,
                     slot,
                     choice: art.selection.path.clone(),
+                    approval: None,
                 },
                 window,
                 cx,
@@ -1095,6 +1104,45 @@ impl Desktop {
                     .map(|error| notice(error.clone(), true, cx)),
             )
             .child(self.match_controls(cx))
+            .children(self.badge_actions(&product.id, cx))
+    }
+
+    fn badge_actions(&self, id: &StoreProductId, cx: &Context<Self>) -> Option<impl IntoElement> {
+        use gpui_kit::component::{
+            Disableable,
+            menu::{DropdownMenu, PopupMenuItem},
+        };
+
+        let hidden = self.game_badges_hidden(id);
+        let id = id.clone();
+        let view = cx.entity().downgrade();
+        (self.valid_account().is_some() && (self.added_to_steam(&id) == Some(true) || hidden)).then(
+            || {
+                crate::desktop::controls::button("artwork-actions", cx)
+                    .label("Artwork actions")
+                    .accessibility_label("Artwork actions for this game")
+                    .disabled(self.is_busy())
+                    .icon(IconName::ChevronDown)
+                    .dropdown_menu(move |menu, _, _| {
+                        let view = view.clone();
+                        let id = id.clone();
+                        menu.item(
+                            PopupMenuItem::new("Updates managed artwork in Steam").disabled(true),
+                        )
+                        .item(
+                            PopupMenuItem::new("Hide badges for this game")
+                                .checked(hidden)
+                                .on_click(move |_, window, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        if !this.is_busy() {
+                                            this.toggle_game_badges(id.clone(), window, cx);
+                                        }
+                                    });
+                                }),
+                        )
+                    })
+            },
+        )
     }
 
     fn detail_tile(

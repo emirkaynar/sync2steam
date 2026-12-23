@@ -4,7 +4,10 @@ use std::{
     path::PathBuf,
 };
 
-use sync2steam_steam::{ArtworkSlot, ChangeRequest, ManagedProfile};
+use sync2steam_steam::{
+    ArtworkSlot, CachedReplacement, ChangeRequest, ChangedArtwork, ManagedProfile, ManagedShortcut,
+    Plan,
+};
 
 use sync2steam_core::StoreProductId;
 
@@ -20,6 +23,27 @@ use crate::{
     workspace::Workspace,
 };
 
+#[derive(Clone, Debug)]
+pub(crate) enum CueRefresh {
+    None,
+    All,
+    Game(String),
+    Replace(Vec<CachedReplacement>),
+}
+
+const CHANGED: &str = "The listed artwork changed. Check visual cues again.";
+
+impl CueRefresh {
+    fn includes(&self, id: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Game(game) => game == id,
+            Self::Replace(items) => items.iter().any(|item| item.source_id() == id),
+        }
+    }
+}
+
 pub(crate) type PendingIcons = BTreeMap<String, PathBuf>;
 type ExpectedChoices = BTreeMap<(StoreProductId, ArtworkSlot), PathBuf>;
 
@@ -28,9 +52,30 @@ pub(crate) struct ArtworkPublicationOutcome {
     pub updated: usize,
     pub pending_icons: usize,
     pub warnings: Vec<String>,
+    pub replacements: Vec<CachedReplacement>,
+    pub changed: Option<ChangedArtwork>,
+}
+
+struct AssetInputs<'a> {
+    choices: &'a ExpectedChoices,
+    managed: &'a BTreeMap<String, ManagedShortcut>,
+    approval: Option<&'a ChangedArtwork>,
 }
 
 impl Workspace {
+    pub(super) fn check_cached_choice(
+        &self,
+        settings: &Settings,
+        item: &CachedReplacement,
+    ) -> Result<(), String> {
+        let id = parse_source_id(item.source_id())?;
+        let choice = self.artwork_choice_for_preferences(settings, &id, item.slot())?;
+        if choice.is_none_or(|choice| choice.digest != item.cached_digest()) {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn pending_icons(
         &self,
         settings: &Settings,
@@ -62,32 +107,24 @@ impl Workspace {
         &self,
         settings: &Settings,
         profile: u32,
-        slots: &BTreeMap<StoreProductId, BTreeSet<ArtworkSlot>>,
-        refresh_portrait_mode: bool,
+        refresh: CueRefresh,
         expected_choices: &ExpectedChoices,
-        progress: impl FnMut(usize, usize),
-    ) -> Result<ArtworkPublicationOutcome, String> {
-        self.log_operation("Publish artwork", || {
-            self.publish_artwork_reviewed(
-                settings,
-                profile,
-                slots,
-                refresh_portrait_mode,
-                expected_choices,
-                progress,
-            )
-        })
-    }
-
-    fn publish_artwork_reviewed(
-        &self,
-        settings: &Settings,
-        profile: u32,
-        slots: &BTreeMap<StoreProductId, BTreeSet<ArtworkSlot>>,
-        refresh_portrait_mode: bool,
-        expected_choices: &ExpectedChoices,
+        approval: Option<&ChangedArtwork>,
         mut progress: impl FnMut(usize, usize),
     ) -> Result<ArtworkPublicationOutcome, String> {
+        let mut targets = BTreeMap::<StoreProductId, BTreeSet<ArtworkSlot>>::new();
+        for (id, slot) in expected_choices.keys() {
+            targets.entry(id.clone()).or_default().insert(*slot);
+        }
+        if let Some(item) = approval
+            && (!matches!(refresh, CueRefresh::None)
+                || expected_choices.len() != 1
+                || !expected_choices
+                    .contains_key(&(parse_source_id(item.source_id())?, item.slot())))
+        {
+            return Err("Select the changed Steam image again before replacing it.".into());
+        }
+        let slots = &targets;
         self.validate_art_profile(settings, profile)?;
         let planner = self.planner(settings, profile)?;
         let managed: BTreeMap<_, _> = planner
@@ -137,27 +174,35 @@ impl Workspace {
             .iter()
             .filter(|(_, kinds)| kinds.iter().any(|&slot| slot != ArtworkSlot::Icon))
             .collect();
+        let refresh_portrait_mode = !matches!(refresh, CueRefresh::None);
         if games.is_empty() && !refresh_portrait_mode {
             return Ok(outcome);
         }
         let session = LiveSteamSession::open(settings.steam_root.as_path(), profile)
             .map_err(|error| error.to_string())?;
         let update = sync2steam_steam::BackupUpdate::new();
-        let total = games.len() + usize::from(refresh_portrait_mode);
+        let total = games.len() + managed.keys().filter(|id| refresh.includes(id)).count();
         progress(0, total);
         let mut completed = 0;
         for batch in games.chunks(4) {
             let result = review_in_order(batch, &mut |bounded| {
-                let (updated, warnings) = self.publish_asset_chunk(
+                let chunk = self.publish_asset_chunk(
                     &planner,
                     settings,
                     session.as_ref(),
                     bounded,
-                    expected_choices,
+                    AssetInputs {
+                        choices: expected_choices,
+                        managed: &managed,
+                        approval,
+                    },
                     &update,
                 )?;
-                outcome.updated += updated;
-                outcome.warnings.extend(warnings);
+                outcome.updated += chunk.updated;
+                outcome.warnings.extend(chunk.warnings);
+                if chunk.changed.is_some() {
+                    outcome.changed = chunk.changed;
+                }
                 completed += bounded.len();
                 progress(completed, total);
                 Ok(())
@@ -172,78 +217,167 @@ impl Workspace {
             }
         }
         if refresh_portrait_mode {
-            let managed: BTreeMap<_, _> = planner
+            let entries: Vec<_> = planner
                 .verified_managed()
-                .map_err(|error| error.to_string())?
+                .map_err(|e| e.to_string())?
                 .into_iter()
-                .filter(|game| game.has_owned_portrait)
-                .map(|game| (game.source_id.clone(), game))
+                .filter(|game| refresh.includes(&game.source_id))
                 .collect();
-            let candidates = managed.keys().cloned().collect();
-            let observed = settings
-                .grayscale_uninstalled_steam
-                .then(|| self.observe_review_portraits(settings, &candidates))
-                .transpose()?;
-            let modes: Vec<_> = candidates
-                .iter()
-                .filter_map(|source| {
-                    let color_mode = if let Some(observed) = &observed {
-                        observed.evidence.grayscale(source)?
-                    } else {
-                        false
-                    };
-                    (managed[source].grayscale_portrait != color_mode)
-                        .then(|| (source.clone(), color_mode))
-                })
-                .collect();
-            for batch in modes.chunks(4) {
-                let modes: BTreeMap<_, _> = batch.iter().cloned().collect();
-                let apply_modes = || {
-                    let mut plan = planner.preview_scheduled_portraits(&modes)?;
-                    plan.group_backup(&update);
-                    let validate = || {
+            let replacements = match &refresh {
+                CueRefresh::Replace(items) => {
+                    if items.is_empty()
+                        || items.iter().any(|item| {
+                            !entries
+                                .iter()
+                                .any(|game| game.source_id == item.source_id())
+                        })
+                    {
+                        return Err(CHANGED.into());
+                    }
+                    Some(items)
+                }
+                _ => None,
+            };
+            let candidates = entries.iter().map(|game| game.source_id.clone()).collect();
+            let observed = self.observe_review_portraits(settings, &candidates)?;
+            let hidden = self.hidden_badges(settings, profile)?;
+            let inputs = super::cues::CueInputs {
+                planner: &planner,
+                settings,
+                evidence: &observed.evidence,
+                hidden: &hidden,
+                scheduled: false,
+            };
+            for batch in entries.chunks(4) {
+                review_in_order(batch, &mut |bounded| {
+                    let _cache = self.lock_artwork()?;
+                    let mut requests = Vec::new();
+                    let mut warnings = Vec::new();
+                    for game in bounded {
+                        let mut artwork = Vec::new();
+                        for slot in [ArtworkSlot::Portrait, ArtworkSlot::Hero] {
+                            if let Some(items) = replacements {
+                                let Some(item) = items.iter().find(|item| {
+                                    item.source_id() == game.source_id && item.slot() == slot
+                                }) else {
+                                    continue;
+                                };
+                                self.check_cached_choice(settings, item)?;
+                                let asset = inputs
+                                    .prepare(self, game, slot)?
+                                    .ok_or_else(|| CHANGED.to_owned())?;
+                                artwork
+                                    .push(item.authorize(asset).map_err(|_| CHANGED.to_owned())?);
+                                continue;
+                            }
+                            match inputs.prepare(self, game, slot) {
+                                Ok(Some(asset)) => artwork.push(asset),
+                                Ok(None) => {}
+                                Err(e) => warnings
+                                    .push(format!("Skipped {slot:?} for {}. {e}", game.title)),
+                            }
+                        }
+                        if !artwork.is_empty() {
+                            requests.push(ChangeRequest::RefreshArtwork {
+                                source_id: game.source_id.clone(),
+                                artwork,
+                            });
+                        }
+                    }
+                    if requests.is_empty() {
+                        outcome.warnings.extend(warnings);
+                        return Ok(());
+                    }
+                    let ids = requests
+                        .iter()
+                        .filter_map(|request| match request {
+                            ChangeRequest::RefreshArtwork { source_id, .. } => {
+                                Some(source_id.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let verify = || -> io::Result<()> {
                         current().map_err(io::Error::other)?;
-                        if let Some(observed) = &observed {
-                            let ids = modes.keys().cloned().collect();
-                            let fresh = self
-                                .observe_review_portraits(settings, &ids)
-                                .map_err(io::Error::other)?;
-                            if fresh.copies != observed.copies
-                                || !observed.evidence.confirms(&fresh.evidence)
+                        self.verify_cue_sources(&requests)
+                            .map_err(io::Error::other)?;
+                        if let Some(items) = replacements {
+                            for item in items {
+                                self.check_cached_choice(settings, item)
+                                    .map_err(io::Error::other)?;
+                            }
+                        }
+                        let fresh = self
+                            .observe_review_portraits(settings, &ids)
+                            .map_err(io::Error::other)?;
+                        if fresh.copies != observed.copies
+                            || !observed.evidence.confirms(&fresh.evidence)
+                            || self
+                                .hidden_badges(settings, profile)
+                                .map_err(io::Error::other)?
+                                != hidden
+                        {
+                            return Err(io::Error::other(
+                                "Visual cues changed. Try the artwork update again.",
+                            ));
+                        }
+                        Ok(())
+                    };
+                    let record = |plan: &Plan| -> Result<(), ReviewError> {
+                        if replacements.is_some() && !plan.warnings().is_empty() {
+                            return Err(ReviewError::Conflict(CHANGED.into()));
+                        }
+                        outcome.warnings.extend(warnings);
+                        for (warning, offer) in plan.artwork_warnings() {
+                            if let Some(item) = offer
+                                .filter(|item| self.check_cached_choice(settings, item).is_ok())
                             {
-                                return Err(io::Error::other(
-                                    "Installation status changed. Try applying artwork again.",
-                                ));
+                                outcome.replacements.push(item.clone());
+                            } else {
+                                outcome.warnings.push(warning.to_owned());
                             }
                         }
                         Ok(())
                     };
-                    match &session {
-                        Some(session) => planner.apply_scheduled_portraits_live(
-                            &plan,
-                            || session.verify(),
-                            validate,
-                        )?,
-                        None => planner.apply_scheduled_portraits_closed(&plan, validate)?,
-                    };
-                    Ok::<_, io::Error>((plan.slots().len(), plan.plan().warnings().to_vec()))
-                };
-                let step = self.with_background_policy_lock(|| {
-                    apply_modes().map_err(|error| error.to_string())
-                });
-                match step {
-                    Ok((updated, warnings)) => {
-                        outcome.updated += updated;
-                        outcome.warnings.extend(warnings);
+                    if let Some(session) = &session {
+                        let mut plan = planner
+                            .preview_live_artwork(&requests, false)
+                            .map_err(artwork_preview_error)?;
+                        plan.group_backup(&update);
+                        record(plan.plan())?;
+                        if !plan.slots().is_empty() {
+                            self.with_background_policy_lock(|| {
+                                planner
+                                    .apply_live_artwork_with_check(
+                                        &plan,
+                                        || session.verify(),
+                                        verify,
+                                    )
+                                    .map_err(|e| e.to_string())
+                            })?;
+                            outcome.updated += plan.slots().len();
+                        }
+                    } else {
+                        let mut plan = planner
+                            .preview_artwork_only(&requests, false)
+                            .map_err(artwork_preview_error)?;
+                        plan.group_backup(&update);
+                        record(&plan)?;
+                        let count: usize = plan.changes().iter().map(|g| g.artwork_changes).sum();
+                        if !plan.files().is_empty() {
+                            self.with_background_policy_lock(|| {
+                                planner
+                                    .apply_unified_with_check(&plan, &BTreeMap::new(), verify)
+                                    .map_err(|e| e.to_string())
+                            })?;
+                            outcome.updated += count;
+                        }
                     }
-                    Err(error) if outcome.updated > 0 || outcome.pending_icons > 0 => {
-                        outcome.warnings.push(error.to_string());
-                        return Ok(outcome);
-                    }
-                    Err(error) => return Err(error.to_string()),
-                }
+                    Ok(())
+                })?;
+                completed += batch.len();
+                progress(completed, total);
             }
-            progress(total, total);
         }
         Ok(outcome)
     }
@@ -272,33 +406,45 @@ impl Workspace {
         settings: &Settings,
         session: Option<&LiveSteamSession>,
         games: &[(&StoreProductId, &BTreeSet<ArtworkSlot>)],
-        expected_choices: &ExpectedChoices,
+        inputs: AssetInputs<'_>,
         update: &std::sync::Arc<sync2steam_steam::BackupUpdate>,
-    ) -> Result<(usize, Vec<String>), ReviewError> {
+    ) -> Result<ArtworkPublicationOutcome, ReviewError> {
+        let mut result = ArtworkPublicationOutcome::default();
+        let expected_choices = inputs.choices;
+        let _cache = self.lock_artwork()?;
+        let account = settings
+            .steam_profile
+            .ok_or_else(|| "Choose a Steam profile.".to_owned())?;
+        let hidden = self.hidden_badges(settings, account)?;
         let mut choices = BTreeMap::new();
         let mut requests = Vec::new();
-        let mut warnings = Vec::new();
+        let warnings = &mut result.warnings;
         let mut bytes = 0;
         let portraits = games
             .iter()
-            .filter(|(_, slots)| slots.contains(&ArtworkSlot::Portrait))
+            .filter(|(_, slots)| {
+                slots.contains(&ArtworkSlot::Portrait) || slots.contains(&ArtworkSlot::Hero)
+            })
             .map(|(game, _)| game.to_string())
             .collect::<BTreeSet<_>>();
-        let observed = (settings.grayscale_uninstalled_steam && !portraits.is_empty())
-            .then(|| self.observe_review_portraits(settings, &portraits))
-            .transpose()?;
+        let observed = ((settings.grayscale_uninstalled_steam || settings.visual_cues.enabled())
+            && !portraits.is_empty())
+        .then(|| self.observe_review_portraits(settings, &portraits))
+        .transpose()?;
         for (game, slots) in games {
-            let grayscale = observed
-                .as_ref()
-                .and_then(|observed| observed.evidence.grayscale(game.as_str()))
-                .or_else(|| (!settings.grayscale_uninstalled_steam).then_some(false));
             let mut artwork = Vec::new();
+            let title = &inputs.managed[game.as_str()].title;
             for &slot in slots.iter().filter(|&&slot| slot != ArtworkSlot::Icon) {
                 match self.artwork_choice_for_preferences(settings, game, slot)? {
                     Some(choice)
                         if expected_choices.get(&((*game).clone(), slot)) == Some(&choice.path) =>
                     {
-                        match choice.load() {
+                        match self.cue_asset(
+                            settings,
+                            game.as_str(),
+                            &choice,
+                            observed.as_ref().map(|r| &r.evidence),
+                        ) {
                             Ok(asset) => {
                                 bytes += asset.size();
                                 if bytes > 128 * 1024 * 1024 {
@@ -307,13 +453,16 @@ impl Workspace {
                                     ));
                                 }
                                 choices.insert((*game, slot), choice.path);
-                                artwork.push(asset.with_portrait_grayscale(grayscale));
+                                artwork.push(match inputs.approval {
+                                    Some(approval) => asset.with_changed_approval(approval.clone()),
+                                    None => asset,
+                                });
                             }
-                            Err(error) => warnings.push(error),
+                            Err(error) => warnings.push(format!("{title} · {slot:?} — {error}")),
                         }
                     }
                     _ => warnings.push(format!(
-                        "The saved {} changed. Choose it again.",
+                        "{title} · The saved {} changed. Choose it again.",
                         super::slot_name(slot)
                     )),
                 }
@@ -326,7 +475,7 @@ impl Workspace {
             }
         }
         if requests.is_empty() {
-            return Ok((0, warnings));
+            return Ok(result);
         }
         let validate = || -> io::Result<()> {
             let profile = settings
@@ -334,6 +483,13 @@ impl Workspace {
                 .ok_or_else(|| io::Error::other("Choose a Steam profile."))?;
             self.validate_art_profile(settings, profile)
                 .map_err(io::Error::other)?;
+            if self
+                .hidden_badges(settings, profile)
+                .map_err(io::Error::other)?
+                != hidden
+            {
+                return Err(io::Error::other("Badge preferences changed."));
+            }
             for ((game, slot), path) in &choices {
                 let choice = self
                     .artwork_choice_for_preferences(settings, game, *slot)
@@ -360,12 +516,18 @@ impl Workspace {
             Ok(())
         };
         let grayscale = settings.grayscale_uninstalled_steam;
+        let record = |plan: &Plan, result: &mut ArtworkPublicationOutcome| {
+            result.warnings.extend_from_slice(plan.warnings());
+            if expected_choices.len() == 1 && inputs.approval.is_none() {
+                result.changed = plan.changed_artwork().first().cloned();
+            }
+        };
         let updated = if let Some(session) = session {
             let mut plan = planner
                 .preview_live_artwork(&requests, grayscale)
                 .map_err(artwork_preview_error)?;
             plan.group_backup(update);
-            warnings.extend_from_slice(plan.plan().warnings());
+            record(plan.plan(), &mut result);
             planner
                 .apply_live_artwork_with_check(
                     &plan,
@@ -382,7 +544,7 @@ impl Workspace {
                 .preview_artwork_only(&requests, grayscale)
                 .map_err(artwork_preview_error)?;
             plan.group_backup(update);
-            warnings.extend_from_slice(plan.warnings());
+            record(&plan, &mut result);
             planner
                 .apply_unified_with_check(&plan, &BTreeMap::new(), || {
                     validate()?;
@@ -391,7 +553,8 @@ impl Workspace {
                 .map_err(|error| ReviewError::Conflict(error.to_string()))?;
             plan.changes().iter().map(|game| game.artwork_changes).sum()
         };
-        Ok((updated, warnings))
+        result.updated = updated;
+        Ok(result)
     }
 }
 

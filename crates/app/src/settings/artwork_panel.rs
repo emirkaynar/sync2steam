@@ -1,3 +1,5 @@
+mod cues;
+
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::{
     Disableable, IconName, Sizable,
@@ -19,6 +21,7 @@ use crate::{
 };
 
 pub(crate) struct ArtworkSettings {
+    cues: cues::CuePreview,
     advanced: bool,
     clear: CacheClear,
     clear_opener: FocusHandle,
@@ -30,6 +33,7 @@ pub(crate) struct ArtworkSettings {
 impl ArtworkSettings {
     pub(crate) fn new(scroll: ScrollHandle, cx: &mut Context<Desktop>) -> Self {
         Self {
+            cues: Default::default(),
             advanced: false,
             clear: CacheClear::Closed,
             clear_opener: cx.focus_handle(),
@@ -39,7 +43,12 @@ impl ArtworkSettings {
         }
     }
 
+    pub(crate) fn reset_preview(&mut self) {
+        self.cues = Default::default();
+    }
+
     pub(crate) fn reset(&mut self) {
+        self.reset_preview();
         self.advanced = false;
         self.clear = CacheClear::Closed;
     }
@@ -114,21 +123,6 @@ impl Desktop {
             .flex()
             .flex_col()
             .gap_4()
-            .child(
-                setting_group("Visual cues", cx)
-                    .child(setting_switch(
-                        "grayscale-uninstalled-steam",
-                        "Grayscale covers for uninstalled games",
-                        self.settings_draft.grayscale_uninstalled_steam,
-                        disabled,
-                        |view, value| view.settings_draft.grayscale_uninstalled_steam = value,
-                        cx,
-                    ))
-                    .child(quiet(
-                        "Applies in the Library and to covers published to Steam.",
-                        cx,
-                    )),
-            )
             .child(self.artwork_preferences(disabled, cx))
             .child(setting_group("API keys", cx).child(self.artwork_key_field(key_disabled, cx)))
     }
@@ -295,11 +289,15 @@ impl Desktop {
                 section = section.child(
                     self.cache_clear_panel()
                         .child(div().font_semibold().child(cache_scope_label(plan.scope)))
+                        .child(quiet(
+                            format!("{} protected", cache_size(plan.protected_bytes)),
+                            cx,
+                        ))
                         .child(live_status(
                             "artwork-cache-review-summary",
                             if has_targets {
                                 format!(
-                                    "{} {} · About {}",
+                                    "{} {} · About {} reclaimable",
                                     plan.files,
                                     if plan.files == 1 { "file" } else { "files" },
                                     cache_size(plan.bytes),

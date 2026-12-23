@@ -248,13 +248,16 @@ impl LibraryState {
         destination: Option<(PathBuf, u32)>,
         managed: Option<BTreeMap<String, ShortcutIntent>>,
     ) -> bool {
-        let count = self.selected.len();
+        let mut invalidated = false;
         if self.destination != destination {
+            invalidated = !self.selected.is_empty();
             self.selected.clear();
         } else if let Some(managed) = &managed {
             self.selected.retain(|id, intent| {
                 let current = managed.get(id.as_str()).unwrap_or(&ShortcutIntent::Add);
-                match (intent, current) {
+                let matches = match (intent, current) {
+                    // Steam already fulfilled this pending removal.
+                    (ShortcutIntent::Remove { .. }, ShortcutIntent::Add) => return false,
                     (
                         ShortcutIntent::Rename {
                             app_id,
@@ -276,7 +279,9 @@ impl LibraryState {
                             && dispatcher == current_dispatcher
                     }
                     (intent, current) => intent == current,
-                }
+                };
+                invalidated |= !matches;
+                matches
             });
         }
         self.destination = destination;
@@ -284,7 +289,7 @@ impl LibraryState {
         if self.selected.is_empty() {
             self.selected_only = false;
         }
-        count != self.selected.len()
+        invalidated
     }
 
     pub fn counts(&self) -> (usize, usize) {
@@ -789,6 +794,25 @@ mod tests {
         library.set_checked(&added, true);
         library.set_checked(&new, false);
         assert_eq!(library.counts(), (0, 0));
+    }
+
+    #[test]
+    fn removal_completed_in_steam_clears_only_that_selection_without_a_warning() {
+        let removed = StoreProductId::new("epic", "removed").unwrap();
+        let added = StoreProductId::new("gog", "123").unwrap();
+        let mut library = LibraryState::default();
+        let destination = Some((PathBuf::from("steam"), 100));
+        library.update_destination(
+            destination.clone(),
+            Some(BTreeMap::from([(removed.to_string(), removal(10))])),
+        );
+        library.select(&removed);
+        library.select(&added);
+        assert_eq!(library.counts(), (1, 1));
+        assert!(!library.update_destination(destination, Some(BTreeMap::new())));
+        assert_eq!(library.counts(), (1, 0));
+        assert!(!library.checked(&removed));
+        assert!(library.checked(&added));
     }
 
     #[test]

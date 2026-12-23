@@ -1,5 +1,6 @@
 mod artwork;
 mod collections;
+pub mod cues;
 mod files;
 #[cfg(windows)]
 mod lifecycle;
@@ -13,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use artwork::{Artwork, ArtworkSlot};
+pub use artwork::{Artwork, ArtworkFormat, ArtworkMetadata, ArtworkSlot, ArtworkSource};
 pub use collections::{
     CollectionChange, CollectionNames, ShortcutCollectionError, ShortcutCollectionNames,
     ShortcutCollectionScope,
@@ -21,7 +22,8 @@ pub use collections::{
 #[cfg(windows)]
 pub use lifecycle::{ClientExitCancellation, LiveClientSession};
 pub use managed::{
-    ApplyOutcome, BackupEntry, BackupHistory, BackupRestoreStatus, ChangeKind, ChangeRequest,
+    ApplyOutcome, ArtworkConflict, ArtworkConflictKind, BackupEntry, BackupHistory,
+    BackupRestoreStatus, CachedReplacement, ChangeKind, ChangeRequest, ChangedArtwork,
     CollectionUndoPlan, CollectionWritePlan, DesiredShortcut, InstallStatus, LiveArtworkChange,
     LiveArtworkPlan, ManagedProfile, ManagedShortcut, Plan, PlannedChange, RecoveryPlan,
     RestorePlan, RollbackPlan, ScheduledPortraitPlan, SharedPlanState,

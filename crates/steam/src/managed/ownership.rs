@@ -46,6 +46,8 @@ pub(super) struct Binding {
 #[serde(deny_unknown_fields)]
 pub(super) struct OwnedArt {
     pub(super) digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) metadata: Option<crate::ArtworkMetadata>,
 }
 
 impl ManagedProfile {
@@ -90,30 +92,113 @@ impl ManagedProfile {
         Ok(summary)
     }
 
+    /// Retained cache sources for the current ledger and available rollback states.
+    /// Pending recovery blocks cleanup because either side of the interrupted write may win.
+    pub fn protected_artwork_sources(&self) -> io::Result<BTreeSet<String>> {
+        self.check_location()?;
+        if transaction::pending(self)? {
+            return Err(conflict(
+                "recover interrupted artwork before clearing its cache",
+            ));
+        }
+        let current = transaction::read(self, &Target::Ledger)?;
+        let mut sources = BTreeSet::new();
+        let mut retain = |ledger: Ledger| {
+            for art in ledger
+                .entries
+                .into_values()
+                .flat_map(|binding| binding.art.into_values())
+            {
+                if let Some(crate::ArtworkMetadata {
+                    source: crate::ArtworkSource::Cached { digest, .. },
+                    ..
+                }) = art.metadata
+                {
+                    sources.insert(digest);
+                }
+            }
+        };
+        retain(self.ledger(current.as_ref())?);
+        transaction::visit_backup_ledgers(self, |bytes| {
+            retain(self.parse_ledger(bytes)?);
+            Ok(())
+        })?;
+        Ok(sources)
+    }
+
+    /// Cache cleanup must protect every recorded source until reconciliation commits.
+    pub fn recorded_source_ids(&self) -> io::Result<Vec<String>> {
+        self.check_location()?;
+        let data = transaction::read(self, &Target::Ledger)?;
+        Ok(self.ledger(data.as_ref())?.entries.into_keys().collect())
+    }
+
     pub fn managed(&self) -> io::Result<Vec<ManagedShortcut>> {
-        self.managed_snapshot(false)
+        self.managed_snapshot(false).map(|(games, _)| games)
     }
 
     pub fn verified_managed(&self) -> io::Result<Vec<ManagedShortcut>> {
-        self.managed_snapshot(true)
+        self.managed_snapshot(true).map(|(games, _)| games)
     }
 
-    fn managed_snapshot(&self, verify: bool) -> io::Result<Vec<ManagedShortcut>> {
+    /// Read-only Library projection. The flag indicates pending local ownership cleanup.
+    pub fn library_shortcuts(&self) -> io::Result<(Vec<ManagedShortcut>, bool)> {
+        self.managed_snapshot(false)
+    }
+
+    fn managed_snapshot(&self, verify: bool) -> io::Result<(Vec<ManagedShortcut>, bool)> {
         self.check_location()?;
         let ledger_data = transaction::read(self, &Target::Ledger)?;
-        let ledger = self.ledger(ledger_data.as_ref())?;
-        if verify {
+        let mut ledger = self.ledger(ledger_data.as_ref())?;
+        let mut removed = false;
+        if verify || !ledger.entries.is_empty() {
             let shortcuts = transaction::read(self, &Target::Shortcuts)?;
             let document = Document::read(shortcuts.as_ref().map(|file| file.bytes.as_ref()))?;
-            for binding in ledger.entries.values() {
-                self.verify_binding(&document, binding)?;
+            if shortcuts.is_some() && !transaction::pending(self)? {
+                removed = ledger.exclude_removed(&document)?;
+            }
+            if verify {
+                for binding in ledger.entries.values() {
+                    self.verify_binding(&document, binding)?;
+                }
             }
         }
-        Ok(ledger
+        let games = ledger
             .entries
             .into_iter()
             .map(|(source_id, binding)| ManagedShortcut {
-                grayscale_portrait: binding.color_original.is_some(),
+                grayscale_portrait: binding
+                    .art
+                    .get(&ArtworkSlot::Portrait)
+                    .and_then(|art| art.metadata.as_ref())
+                    .map_or(binding.color_original.is_some(), |metadata| {
+                        metadata.spec.grayscale
+                    }),
+                artwork: binding
+                    .art
+                    .iter()
+                    .filter_map(|(&slot, art)| {
+                        art.metadata.clone().map(|metadata| (slot, metadata))
+                    })
+                    .collect(),
+                clean_artwork_digests: binding
+                    .art
+                    .iter()
+                    .filter_map(|(&slot, art)| {
+                        let digest = match art.metadata.as_ref().map(|metadata| &metadata.source) {
+                            Some(
+                                crate::ArtworkSource::Cached { clean_digest, .. }
+                                | crate::ArtworkSource::RetainedPortrait { clean_digest },
+                            ) => clean_digest,
+                            Some(crate::ArtworkSource::Fallback { .. }) => return None,
+                            None if slot == ArtworkSlot::Portrait => {
+                                binding.color_original.as_ref().unwrap_or(&art.digest)
+                            }
+                            None => &art.digest,
+                        };
+                        Some((slot, digest.clone()))
+                    })
+                    .collect(),
                 has_owned_portrait: binding.art.contains_key(&ArtworkSlot::Portrait),
                 source_id,
                 title: binding.title,
@@ -122,7 +207,8 @@ impl ManagedProfile {
                 token: binding.token,
                 dispatcher: PathBuf::from(binding.dispatcher),
             })
-            .collect())
+            .collect();
+        Ok((games, removed))
     }
 
     pub(super) fn verify_binding(
@@ -215,10 +301,41 @@ impl ManagedProfile {
                     !transaction::is_digest(digest)
                         || !binding.art.contains_key(&ArtworkSlot::Portrait)
                 })
-                || binding
-                    .art
-                    .values()
-                    .any(|art| !transaction::is_digest(&art.digest))
+                || binding.art.iter().any(|(&slot, art)| {
+                    !transaction::is_digest(&art.digest)
+                        || art.metadata.as_ref().is_some_and(|metadata| {
+                            metadata.renderer_version == 0
+                                || !matches!(slot, ArtworkSlot::Portrait | ArtworkSlot::Hero)
+                                || (slot == ArtworkSlot::Hero && metadata.spec.grayscale)
+                                || (slot == ArtworkSlot::Portrait
+                                    && binding.color_original.is_some()
+                                    && !matches!(
+                                        metadata.source,
+                                        crate::ArtworkSource::RetainedPortrait { .. }
+                                    ))
+                                || match &metadata.source {
+                                    crate::ArtworkSource::RetainedPortrait { clean_digest } => {
+                                        slot != ArtworkSlot::Portrait
+                                            || binding.color_original.as_ref() != Some(clean_digest)
+                                    }
+                                    crate::ArtworkSource::Cached {
+                                        digest,
+                                        clean_digest,
+                                        ..
+                                    } => {
+                                        !transaction::is_digest(digest)
+                                            || !transaction::is_digest(clean_digest)
+                                    }
+                                    crate::ArtworkSource::Fallback { title } => {
+                                        slot != ArtworkSlot::Portrait
+                                            || metadata.spec.grayscale
+                                            || title.trim().is_empty()
+                                            || title.len() > 1024
+                                            || title.chars().any(char::is_control)
+                                    }
+                                }
+                        })
+                })
             {
                 return Err(invalid("malformed managed binding"));
             }

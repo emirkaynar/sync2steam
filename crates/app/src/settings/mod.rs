@@ -83,6 +83,8 @@ pub struct Settings {
     pub reduce_motion: bool,
     pub automatic_artwork: bool,
     pub grayscale_uninstalled_steam: bool,
+    #[serde(default)]
+    pub visual_cues: artwork::cues::VisualCues,
     pub artwork_preferences: artwork::ArtworkPreferences,
     pub artwork_batch_size: usize,
     pub artwork_download_concurrency: usize,
@@ -106,6 +108,7 @@ impl Default for Settings {
             reduce_motion: false,
             automatic_artwork: true,
             grayscale_uninstalled_steam: false,
+            visual_cues: Default::default(),
             artwork_preferences: artwork::ArtworkPreferences::default(),
             artwork_batch_size: 10,
             artwork_download_concurrency: 3,
@@ -203,6 +206,41 @@ mod tests {
         assert_eq!(settings.window_material, WindowMaterial::Mica);
         assert_eq!(settings.cover_size, CoverSize::Default);
         assert_eq!(settings.cover_size.preferred_width(), 152.);
+        assert!(!settings.visual_cues.portrait.status);
+        assert!(!settings.visual_cues.hero.stores);
+    }
+
+    #[test]
+    fn visual_cue_preferences_round_trip() {
+        use sync2steam_steam::cues::Corner;
+
+        let mut settings = Settings::default();
+        let cues = &mut settings.visual_cues;
+        cues.all_linked_stores = true;
+        cues.portrait.status = true;
+        cues.portrait.status_corner = Corner::BottomLeft;
+        cues.hero.stores = true;
+        cues.hero.store_corner = Corner::TopRight;
+
+        let json = serde_json::to_string(&settings).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), settings);
+
+        settings.visual_cues.hero.store_corner = Corner::TopLeft;
+        let invalid = serde_json::to_string(&settings).unwrap();
+        assert!(serde_json::from_str::<Settings>(&invalid).is_err());
+    }
+
+    #[test]
+    fn legacy_fallback_preference_is_ignored_and_omitted_on_save() {
+        for fallback in [false, true] {
+            let legacy = serde_json::json!({
+                "visual_cues": { "fallback": fallback }
+            });
+            let settings: Settings = serde_json::from_value(legacy).unwrap();
+            assert_eq!(settings, Settings::default());
+            let saved = serde_json::to_value(settings).unwrap();
+            assert!(saved["visual_cues"].get("fallback").is_none());
+        }
     }
 
     #[test]

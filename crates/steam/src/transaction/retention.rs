@@ -216,7 +216,7 @@ fn prune_batch(profile: &ManagedProfile, manifest: &Manifest, marker: &str) -> i
         return Err(conflict("a changed backup cleanup marker was kept"));
     }
     drop(guard);
-    fs::remove_dir(&path)
+    files::remove_empty_dir(&path)
 }
 
 #[cfg(test)]
