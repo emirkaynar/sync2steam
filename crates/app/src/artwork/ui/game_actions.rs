@@ -1,5 +1,5 @@
 #[cfg(windows)]
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use gpui_kit::{Context, Window};
 #[cfg(windows)]
@@ -52,14 +52,13 @@ impl Desktop {
                         .filter(|choice| choice.slot != ArtworkSlot::Icon)
                         .map(|choice| ((id.clone(), choice.slot), choice.path))
                         .collect();
-                    let slots: BTreeSet<_> = expected.keys().map(|(_, slot)| *slot).collect();
                     let (steam, steam_failed, recovery) = match account {
                         None => ("local refresh only".into(), false, false),
-                        Some(_) if slots.is_empty() => ("no assets to publish".into(), false, false),
+                        Some(_) if expected.is_empty() => ("no assets to publish".into(), false, false),
                         Some(account) => {
                             let result = workspace.publish_artwork(
-                                &settings, account, &BTreeMap::from([(id, slots)]),
-                                false, &expected, |_, _| {},
+                                &settings, account, crate::artwork::publish_to_steam::CueRefresh::None,
+                                &expected, None, |_, _| {},
                             );
                             let recovery = workspace.pending_recovery(&settings, account).unwrap_or(false);
                             match result {

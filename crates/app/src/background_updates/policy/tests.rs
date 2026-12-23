@@ -174,7 +174,7 @@ impl Fixture {
         let plan = planner
             .preview(&[Upsert(DesiredShortcut {
                 source_id: source.into(),
-                title: "Fixture game".into(),
+                title: format!("Fixture game {}", &token[..8]),
                 dispatcher: background_executable().unwrap(),
                 token,
                 status: InstallStatus::Installed,
@@ -790,6 +790,199 @@ fn turning_grayscale_off_pauses_checks_until_it_is_enabled_again() {
     assert_eq!(fixture.status(), BackgroundState::Enabled);
     assert_eq!(fixture.check(false).result, BackgroundResult::Applied);
     assert_eq!(fixture.scheduler.registration_count.get(), 1);
+}
+
+#[test]
+fn expanded_consent_requires_explicit_review_and_remains_profile_scoped() {
+    let fixture = Fixture::new();
+    fixture.enable().unwrap();
+    let mut badge_only = fixture.settings.clone();
+    badge_only.grayscale_uninstalled_steam = false;
+    badge_only.visual_cues.hero.status = true;
+    fixture.workspace.save_settings(&badge_only).unwrap();
+    assert_eq!(fixture.status(), BackgroundState::Paused);
+    assert_eq!(
+        fixture.workspace.read_background_policy().unwrap().schema,
+        PORTRAIT_SCHEMA
+    );
+    assert_eq!(fixture.check(false).result, BackgroundResult::Deferred);
+
+    let review = fixture
+        .workspace
+        .background_cue_review(&badge_only, 42, BackgroundSchedule::default())
+        .unwrap();
+    fixture
+        .workspace
+        .enable_background_with(&review, &fixture.key, &fixture.scheduler)
+        .unwrap();
+    assert_eq!(
+        fixture.workspace.read_background_policy().unwrap().schema,
+        CUE_SCHEMA
+    );
+    assert_eq!(fixture.status(), BackgroundState::Enabled);
+
+    let mut no_badges = badge_only.clone();
+    no_badges.visual_cues.hero.status = false;
+    fixture.workspace.save_settings(&no_badges).unwrap();
+    assert_eq!(fixture.status(), BackgroundState::Paused);
+    assert_eq!(fixture.check(false).result, BackgroundResult::Deferred);
+
+    badge_only.steam_profile = Some(43);
+    fixture.workspace.save_settings(&badge_only).unwrap();
+    assert_eq!(fixture.status(), BackgroundState::NeedsConfirmation);
+    assert_eq!(fixture.check(false).result, BackgroundResult::Deferred);
+}
+
+#[test]
+fn legacy_consent_defers_badged_portraits() {
+    let fixture = Fixture::new();
+    let mut png = io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        250,
+        375,
+        image::Rgb([200, 20, 10]),
+    ))
+    .write_to(&mut png, image::ImageFormat::Png)
+    .unwrap();
+    let planner = fixture.seed_shortcut_with(vec![
+        Artwork::from_cached_bytes(
+            ArtworkSlot::Portrait,
+            png.into_inner(),
+            sync2steam_steam::cues::RenderSpec {
+                status: Some(sync2steam_steam::cues::Corner::TopRight),
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    ]);
+    fixture.enable().unwrap();
+    let path = fixture.portrait_path(&planner);
+    let before = fs::read(&path).unwrap();
+    let check = fixture.check(false);
+    assert_eq!(check.result, BackgroundResult::Deferred);
+    assert_eq!(check.skipped_portraits, 1);
+    assert!(
+        check
+            .message()
+            .contains("Allow scheduled visual cue updates")
+    );
+    assert_eq!(fs::read(path).unwrap(), before);
+    assert_eq!(planner.backup_history().unwrap().committed.len(), 1);
+}
+
+#[test]
+fn hero_only_check_renders_on_change_and_fences_revocation() {
+    let fixture = Fixture::new();
+    let mut png = io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        600,
+        340,
+        image::Rgb([200, 20, 10]),
+    ))
+    .write_to(&mut png, image::ImageFormat::Png)
+    .unwrap();
+    let bytes = png.into_inner();
+    let original = fixture
+        .workspace
+        .root
+        .join("artwork/cache")
+        .join(format!("{}.png", state::hash(&bytes)));
+    fs::create_dir_all(original.parent().unwrap()).unwrap();
+    fs::write(&original, &bytes).unwrap();
+    let planner = fixture.seed_shortcut_with(vec![
+        Artwork::from_cached_bytes(ArtworkSlot::Hero, bytes, Default::default()).unwrap(),
+    ]);
+    let entry = planner.verified_managed().unwrap().remove(0);
+    let hero = fixture
+        .settings
+        .steam_root
+        .join("userdata/42/config/grid")
+        .join(format!("{}_hero.png", entry.app_id));
+    let before = fs::read(&hero).unwrap();
+
+    let mut settings = fixture.settings.clone();
+    settings.grayscale_uninstalled_steam = false;
+    settings.visual_cues.hero.status = true;
+    fixture.workspace.save_settings(&settings).unwrap();
+    let review = fixture
+        .workspace
+        .background_cue_review(&settings, 42, BackgroundSchedule::default())
+        .unwrap();
+    assert_eq!(review.eligible_games, 1);
+    fixture
+        .workspace
+        .enable_background_with(&review, &fixture.key, &fixture.scheduler)
+        .unwrap();
+
+    let revoked = fixture
+        .workspace
+        .check_background_with(&fixture.key, &fixture.scheduler, true, |_| {
+            fixture.disable().unwrap();
+            Ok(ClientFence::Closed)
+        })
+        .unwrap();
+    assert_eq!(revoked.result, BackgroundResult::Off);
+    assert_eq!(fs::read(&hero).unwrap(), before);
+    assert_eq!(planner.backup_history().unwrap().committed.len(), 1);
+
+    fixture
+        .workspace
+        .enable_background_with(&review, &fixture.key, &fixture.scheduler)
+        .unwrap();
+    let stale = fixture
+        .workspace
+        .check_background_with(&fixture.key, &fixture.scheduler, true, |_| {
+            fixture.epic_install();
+            Ok(ClientFence::Closed)
+        })
+        .unwrap();
+    assert_eq!(stale.result, BackgroundResult::Deferred);
+    assert_eq!(fs::read(&hero).unwrap(), before);
+    assert_eq!(planner.backup_history().unwrap().committed.len(), 1);
+    fs::remove_file(settings.epic_manifests.join("Example.item")).unwrap();
+
+    let changed_source = fixture
+        .workspace
+        .check_background_with(&fixture.key, &fixture.scheduler, true, |_| {
+            fs::write(&original, b"externally edited")?;
+            Ok(ClientFence::Closed)
+        })
+        .unwrap();
+    assert_eq!(changed_source.result, BackgroundResult::Deferred);
+    assert_eq!(fs::read(&hero).unwrap(), before);
+    assert_eq!(planner.backup_history().unwrap().committed.len(), 1);
+    fs::write(&original, &before).unwrap();
+
+    // These earlier entries are eligible but have no enabled portrait cues.
+    // The first check still reaches the changed hero after the consent cursor resets.
+    for source in [
+        "epic:fixture:product:A",
+        "epic:fixture:product:B",
+        "epic:fixture:product:C",
+    ] {
+        fixture.seed_source(
+            source,
+            vec![Artwork::from_bytes(ArtworkSlot::Portrait, portrait([20, 10, 100])).unwrap()],
+        );
+    }
+    let before_apply = planner.backup_history().unwrap().committed.len();
+    let applied = fixture.check(false);
+    assert_eq!(applied.result, BackgroundResult::Applied);
+    assert_eq!(applied.updated_heroes, 1);
+    assert_eq!(applied.updated_portraits, 0);
+    let updated = fs::read(&hero).unwrap();
+    assert_ne!(updated, before);
+
+    // An unchanged review can proceed without reading the now-unavailable source.
+    fs::remove_file(&original).unwrap();
+    let current = fixture.check(true);
+    assert_eq!(current.result, BackgroundResult::Current);
+    assert_eq!(current.skipped_heroes, 0);
+    assert_eq!(fs::read(&hero).unwrap(), updated);
+    assert_eq!(
+        planner.backup_history().unwrap().committed.len(),
+        before_apply + 1
+    );
 }
 
 #[test]

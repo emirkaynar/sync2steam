@@ -12,7 +12,7 @@ use gpui_kit::{
 use sync2steam_core::StoreProductId;
 use sync2steam_steam::{ChangeKind, Installation, PlannedChange};
 
-use crate::desktop::{controls::button, design};
+use crate::desktop::{controls::button, design, notices::PREPARE_APPLY_ERROR};
 use crate::{
     artwork::SLOTS,
     desktop::shell::{Desktop, Page, Palette, quiet},
@@ -277,8 +277,7 @@ impl Desktop {
                 })();
                 let failure = match &result {
                     Err(error) => Some(crate::diagnostics::failure_reason(error)),
-                    Ok((Err(ShortcutSelectionError::Collection { .. }), _)) => Some("Collection needs review"),
-                    Ok((Err(error), _)) => Some(crate::diagnostics::failure_reason(&error.to_string())),
+                    Ok((Err(error), _)) => Some(error.diagnostic_reason()),
                     Ok((Ok(_), _)) => None,
                 };
                 workspace.log(crate::diagnostics::Event::Outcome {
@@ -291,7 +290,9 @@ impl Desktop {
             move |this, result, window, cx| {
                 this.shortcut_artwork_progress = None;
                 this.shortcut_apply_active = false;
-                let Some((plan, target)) = this.accept(result) else {
+                let Some((plan, target)) =
+                    this.accept(result.map_err(|error| format!("{PREPARE_APPLY_ERROR}{error}")))
+                else {
                     return;
                 };
                 if let Some(target) = target {
@@ -321,7 +322,7 @@ impl Desktop {
                             cx,
                         );
                     }
-                    Err(error) => this.error = Some(error.to_string()),
+                    Err(error) => this.error = Some(format!("{PREPARE_APPLY_ERROR}{error}")),
                 }
             },
             window,

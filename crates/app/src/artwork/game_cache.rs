@@ -95,7 +95,8 @@ mod operations {
                 records.push(library.join(format!("{}.png", slot_name(slot))));
             }
 
-            let pending = self.pending_artwork_inputs()?;
+            let mut pending = self.pending_artwork_inputs()?;
+            pending.extend(self.protected_cache_originals()?);
             self.set_game_artwork_pause(id, true)?;
             let mut result = GameCacheCleared::default();
             for path in records {

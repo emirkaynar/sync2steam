@@ -8,6 +8,7 @@ license.workspace = true
 test-fixtures = []
 
 [dependencies]
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
 crc32fast = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 keyvalues-parser = "0.2.4"

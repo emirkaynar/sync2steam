@@ -50,6 +50,8 @@ pub enum BackgroundState {
 
 #[cfg(windows)]
 mod policy;
+#[cfg(windows)]
+pub(crate) use policy::BackgroundSummary;
 #[cfg(all(windows, feature = "desktop"))]
 pub(crate) use policy::{BackgroundResult, BackgroundStatus};
 #[cfg(any(

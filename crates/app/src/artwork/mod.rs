@@ -15,6 +15,7 @@ mod batch;
     all(target_arch = "wasm32", feature = "web-preview")
 ))]
 pub(crate) mod cache;
+pub(crate) mod cues;
 mod game_cache;
 #[cfg(any(
     all(windows, feature = "desktop"),

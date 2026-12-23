@@ -324,8 +324,22 @@ fn publish_staged(
         before.map(|snapshot| snapshot.bytes.as_ref()),
     )?;
     drop(guard);
-    fs::remove_dir(stage)?;
-    Ok(())
+    remove_empty_dir(&stage)
+}
+
+pub(crate) fn remove_empty_dir(path: &Path) -> io::Result<()> {
+    // Windows can keep a deleted child pending briefly after our handle closes.
+    // Retry only the empty-directory operation. Never remove unexpected children.
+    #[cfg(windows)]
+    for delay in [5, 15, 40, 100] {
+        match fs::remove_dir(path) {
+            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    fs::remove_dir(path)
 }
 
 fn clear_stage_file(path: &Path, limit: usize, expected: Option<&[u8]>) -> io::Result<()> {

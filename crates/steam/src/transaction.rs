@@ -18,6 +18,8 @@ mod edits;
 mod journal;
 mod recovery;
 mod retention;
+#[cfg(test)]
+pub(crate) use retention::RETAINED_UPDATES;
 pub use retention::{BACKUP_BUDGET, BackupSummary, BackupUpdate};
 pub(crate) use retention::{backup_bytes, prune_backups, update_groups};
 mod restore;
@@ -27,7 +29,8 @@ mod verification;
 
 pub(crate) use edits::validate_rollback_edits;
 pub(crate) use edits::{Edit, Target, read, shortcut_batch_has_backup_headroom, validate_edits};
-pub(crate) use journal::{Manifest, active, history, pending, verify_backup};
+pub(crate) use journal::{LedgerHistory, find_previous_ledger_entry};
+pub(crate) use journal::{Manifest, active, history, pending, verify_backup, visit_backup_ledgers};
 pub(crate) use recovery::recover;
 pub(crate) use restore::{Restore, collection_undo_ledger, preview_restore, restore_from};
 

@@ -405,6 +405,8 @@ mod tests {
             .unwrap();
         assert!(next.pending.is_empty());
         let b = ManagedShortcut {
+            artwork: Default::default(),
+            clean_artwork_digests: Default::default(),
             source_id: id.to_string(),
             title: "Alias".into(),
             app_id: 77,

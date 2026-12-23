@@ -7,12 +7,15 @@ use std::{
 
 use sync2steam_core::{InstallationState, Product, StoreProductId};
 use sync2steam_steam::{
-    ApplyOutcome, ArtworkSlot, ChangeKind, ChangeRequest, DesiredShortcut, InstallStatus,
-    PlannedChange, SharedPlanState, ShortcutCollectionError, ShortcutCollectionNames,
-    ShortcutCollectionScope,
+    ApplyOutcome, ArtworkConflict, ArtworkConflictKind, ArtworkSlot, ChangeKind, ChangeRequest,
+    DesiredShortcut, InstallStatus, PlannedChange, SharedPlanState, ShortcutCollectionError,
+    ShortcutCollectionNames, ShortcutCollectionScope,
 };
 
-use super::{CollectionPreferences, LibraryDraft, artwork_inputs::Choices};
+use super::{
+    CollectionPreferences, LibraryDraft,
+    artwork_inputs::{ArtworkContext, Choices, SelectionStamp, needs_artwork_evidence},
+};
 use super::{
     EpicSnapshot, Observations, Preview, confirmed_status, observe_epic_source,
     observe_installation, parse_source_id,
@@ -53,16 +56,55 @@ pub(crate) enum ShortcutSelectionError {
         message: String,
         skip: CollectionSkip,
     },
+    Artwork {
+        message: String,
+        kind: ArtworkConflictKind,
+    },
     Other(String),
 }
 
 impl fmt::Display for ShortcutSelectionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Collection { message, .. } | Self::Capacity(message) | Self::Other(message) => {
-                formatter.write_str(message)
-            }
+            Self::Collection { message, .. }
+            | Self::Artwork { message, .. }
+            | Self::Capacity(message)
+            | Self::Other(message) => formatter.write_str(message),
         }
+    }
+}
+
+impl ShortcutSelectionError {
+    pub(super) fn diagnostic_reason(&self) -> &'static str {
+        match self {
+            Self::Capacity(_) => "Reviewed batch exceeds its capacity",
+            Self::Collection { .. } => "Collection needs review",
+            Self::Artwork { kind, .. } => crate::diagnostics::artwork_conflict_reason(*kind),
+            Self::Other(message) => crate::diagnostics::failure_reason(message),
+        }
+    }
+}
+
+fn shortcut_artwork_error(
+    conflict: &ArtworkConflict,
+    title: Option<&str>,
+) -> ShortcutSelectionError {
+    let game = title.map_or_else(
+        || format!("Steam shortcut {}", conflict.app_id),
+        |title| format!("“{title}”"),
+    );
+    let slot = crate::artwork::slot_name(conflict.slot);
+    let message = match conflict.kind {
+        ArtworkConflictKind::ForeignGrid => format!(
+            "{game} · {slot}. An existing Steam image blocks this change. Move that image out of Steam’s grid folder before retrying Apply, or leave this game out of the selection."
+        ),
+        ArtworkConflictKind::RetainedColorPortrait => format!(
+            "{game} · {slot}. Sync2Steam couldn’t verify its separately saved original portrait. Select the original cover in Details → Artwork and retry Apply, or leave this game out. Deleting Steam grid files won’t clear the saved original."
+        ),
+    };
+    ShortcutSelectionError::Artwork {
+        message,
+        kind: conflict.kind,
     }
 }
 
@@ -112,6 +154,7 @@ pub(super) struct ReviewedSelection {
     portrait_observed: Option<PortraitEvidence>,
     gog_inputs: Vec<Product>,
     choices: Choices,
+    hidden_badges: BTreeSet<String>,
     pending_icons: PendingIcons,
     completed_icons: BTreeSet<String>,
     title_inputs: BTreeMap<StoreProductId, Option<String>>,
@@ -134,6 +177,7 @@ struct ShortcutBatch {
     include_icons: bool,
     artwork: String,
     choices: Choices,
+    hidden_badges: BTreeSet<String>,
     observed: Observations,
     portrait_observed: Option<PortraitEvidence>,
     gog_inputs: Vec<Product>,
@@ -324,6 +368,7 @@ impl Workspace {
                 include_icons,
                 artwork: preview.plan.artwork_fingerprint(),
                 choices: reviewed.choices.clone(),
+                hidden_badges: reviewed.hidden_badges.clone(),
                 observed: reviewed.observed.clone(),
                 portrait_observed: reviewed.portrait_observed.clone(),
                 gog_inputs: reviewed.gog_inputs.clone(),
@@ -386,6 +431,7 @@ impl Workspace {
                 .filter(|(source, _)| !committed_removals.contains(*source)));
         if preview.plan.shortcut_batch_state(false) != *before
             || fresh.choices != batch.choices
+            || fresh.hidden_badges != batch.hidden_badges
             || fresh.observed != batch.observed
             || fresh.portrait_observed != batch.portrait_observed
             || fresh.gog_inputs != batch.gog_inputs
@@ -616,7 +662,7 @@ impl Workspace {
             .collect();
         let scanned = observe_epic_source(inventory.source.clone(), &epic_ids);
         let portrait_observed =
-            (settings.grayscale_uninstalled_steam && !expected.additions.is_empty()).then(|| {
+            (needs_artwork_evidence(settings) && !expected.additions.is_empty()).then(|| {
                 // A GOG-only batch skips the Epic catalog scan, but linked copies
                 // still need the same installation sources used at commit time.
                 PortraitSources::for_settings(settings).observe(
@@ -626,6 +672,7 @@ impl Workspace {
                     Instant::now() + Duration::from_secs(25),
                 )
             });
+        let hidden_badges = self.hidden_badges(settings, profile)?;
         let pending_icons = self.pending_icons(settings, profile)?;
         let mut warnings = Vec::new();
         let mut requests = Vec::new();
@@ -662,14 +709,18 @@ impl Workspace {
             let grayscale = portrait_observed
                 .as_ref()
                 .and_then(|observed| observed.grayscale(source));
-            let mut artwork =
-                self.review_assets(settings, source, &mut choices, &mut 0, &mut warnings)?;
-            if grayscale.is_some() {
-                artwork = artwork
-                    .into_iter()
-                    .map(|asset| asset.with_portrait_grayscale(grayscale))
-                    .collect();
-            }
+            let artwork = self.review_assets(
+                settings,
+                source,
+                ArtworkContext {
+                    evidence: portrait_observed.as_ref(),
+                    allow_fallback: true,
+                    synthetic_portrait_mode: None,
+                },
+                &mut choices,
+                &mut 0,
+                &mut warnings,
+            )?;
             bytes += artwork.iter().map(|asset| asset.size()).sum::<usize>();
             if bytes > 128 * 1024 * 1024 {
                 return Err(ShortcutSelectionError::Capacity(
@@ -721,10 +772,11 @@ impl Workspace {
             let Some(icon) = icon.filter(|current| current.path == *choice) else {
                 continue;
             };
+            let stamp = SelectionStamp::new(&icon, true);
             match icon.load() {
                 Ok(icon) if bytes + icon.size() <= 128 * 1024 * 1024 => {
                     bytes += icon.size();
-                    choices.insert((source.clone(), ArtworkSlot::Icon), Some(choice.clone()));
+                    choices.insert((source.clone(), ArtworkSlot::Icon), Some(stamp));
                     requests.push(ChangeRequest::RefreshArtwork {
                         source_id: source.clone(),
                         artwork: vec![icon],
@@ -736,7 +788,30 @@ impl Workspace {
         }
         let plan = planner
             .preview_add_remove(&requests, settings.grayscale_uninstalled_steam, &names)
-            .map_err(planning_error)?;
+            .map_err(|error| {
+                if let Some(conflict) = error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<ArtworkConflict>())
+                {
+                    let title = requests
+                        .iter()
+                        .find_map(|request| match request {
+                            ChangeRequest::Upsert(game) if game.source_id == conflict.source_id => {
+                                Some(game.title.as_str())
+                            }
+                            _ => None,
+                        })
+                        .or_else(|| {
+                            existing.iter().find_map(|game| {
+                                (game.source_id == conflict.source_id)
+                                    .then_some(game.title.as_str())
+                            })
+                        });
+                    shortcut_artwork_error(conflict, title)
+                } else {
+                    planning_error(error)
+                }
+            })?;
         let mut added = BTreeSet::new();
         let mut removed = BTreeSet::new();
         let mut completed_icons = BTreeSet::new();
@@ -748,7 +823,10 @@ impl Workspace {
                 ChangeKind::Remove => {
                     removed.insert(change.source_id.clone());
                 }
-                ChangeKind::Update if change.artwork_changes != 0 => {
+                ChangeKind::Update
+                    if change.artwork_changes != 0
+                        && choices.contains_key(&(change.source_id.clone(), ArtworkSlot::Icon)) =>
+                {
                     completed_icons.insert(change.source_id.clone());
                 }
                 _ => {}
@@ -771,6 +849,7 @@ impl Workspace {
             register_launch: false,
             status_inputs: None,
             portrait_inputs: None,
+            legacy_artwork_inputs: None,
             gog_inputs: Vec::new(),
             title_inputs: BTreeMap::new(),
             unified: None,
@@ -782,6 +861,7 @@ impl Workspace {
                 portrait_observed,
                 gog_inputs,
                 choices,
+                hidden_badges,
                 pending_icons,
                 completed_icons,
                 title_inputs,
@@ -827,6 +907,7 @@ impl Workspace {
         ) -> io::Result<ApplyOutcome>,
     ) -> Result<ApplyOutcome, String> {
         self.with_background_policy_lock(|| {
+            let _artwork_lock = self.lock_artwork()?;
             self.log_operation("Check shortcut inputs", || {
                 self.validate_shortcut_inputs(preview.profile, review)
             })?;
@@ -881,6 +962,7 @@ impl Workspace {
         if self.settings()? != review.settings
             || self.collection_preferences(&review.settings, profile)? != review.preferences
             || self.copy_preferences(&review.settings, profile)? != review.copies
+            || self.hidden_badges(&review.settings, profile)? != review.hidden_badges
         {
             return Err("Steam settings changed. Try Apply again.".into());
         }
@@ -923,17 +1005,7 @@ impl Workspace {
                 return Err("The selected GOG games changed. Try Apply again.".into());
             }
         }
-        for ((source, slot), expected) in &review.choices {
-            let choice = self.artwork_choice_for_preferences(
-                &review.settings,
-                &parse_source_id(source)?,
-                *slot,
-            )?;
-            if choice.map(|choice| choice.path) != *expected {
-                return Err("An artwork choice changed. Try Apply again.".into());
-            }
-        }
-        Ok(())
+        self.validate_artwork_choices(&review.settings, &review.choices)
     }
 
     fn validate_rename_inputs(
@@ -963,6 +1035,30 @@ mod tests {
     use serde_json::{Value, json};
     use std::{collections::BTreeMap, fs, path::PathBuf};
     use sync2steam_core::{AccessEvidence, InstallationEvidence, ProductEvidence, StoreProductId};
+
+    #[test]
+    fn artwork_conflicts_name_the_game_and_slot_without_logging_the_title() {
+        let mut conflict = ArtworkConflict {
+            source_id: "gog:fixture".into(),
+            app_id: 42,
+            slot: ArtworkSlot::Hero,
+            kind: ArtworkConflictKind::ForeignGrid,
+        };
+        let error = shortcut_artwork_error(&conflict, Some("Fixture game"));
+        assert!(error.to_string().contains("“Fixture game” · hero"));
+        assert_eq!(
+            error.diagnostic_reason(),
+            "Existing Steam artwork would be overwritten"
+        );
+        conflict.slot = ArtworkSlot::Portrait;
+        conflict.kind = ArtworkConflictKind::RetainedColorPortrait;
+        let error = shortcut_artwork_error(&conflict, None);
+        assert!(error.to_string().contains("Steam shortcut 42 · portrait"));
+        assert_eq!(
+            error.diagnostic_reason(),
+            "Retained color portrait could not be verified"
+        );
+    }
 
     #[test]
     fn desktop_batch_adds_a_cached_gog_product_and_rejects_missing_product() {
@@ -1197,8 +1293,20 @@ mod tests {
                 let result = workspace.apply_shortcut_selection_with(&review(), apply);
                 assert_eq!(result.error, None);
                 assert_eq!(result.renames, 1);
+                let mut artwork = before.artwork.clone();
+                let portrait = artwork.get_mut(&ArtworkSlot::Portrait).unwrap();
+                assert_eq!(
+                    portrait.source,
+                    sync2steam_steam::ArtworkSource::Fallback {
+                        title: before.title.clone()
+                    },
+                );
+                portrait.source = sync2steam_steam::ArtworkSource::Fallback {
+                    title: desired.into(),
+                };
                 let expected = sync2steam_steam::ManagedShortcut {
                     title: desired.into(),
+                    artwork,
                     ..before
                 };
                 assert_eq!(workspace.managed(&settings, 42).unwrap(), [expected]);

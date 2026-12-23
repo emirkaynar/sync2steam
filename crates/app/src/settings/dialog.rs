@@ -29,17 +29,19 @@ pub(crate) enum Category {
     Appearance,
     Steam,
     Artwork,
+    VisualCues,
     Stores,
     Background,
     Advanced,
 }
 
 impl Category {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Appearance,
         Self::Steam,
         Self::Stores,
         Self::Artwork,
+        Self::VisualCues,
         Self::Background,
         Self::Advanced,
     ];
@@ -49,17 +51,20 @@ impl Category {
             Self::Appearance => "Appearance",
             Self::Steam => "Steam",
             Self::Artwork => "Artwork",
+            Self::VisualCues => "Visual cues",
             Self::Stores => "Stores",
             Self::Background => "Background updates",
             Self::Advanced => "Advanced",
         }
     }
 
-    fn icon(self) -> IconName {
+    fn icon(self) -> gpui_kit::assets::IconName {
+        use gpui_kit::assets::IconName;
         match self {
             Self::Appearance => IconName::Palette,
             Self::Steam => IconName::HardDrive,
             Self::Artwork => IconName::GalleryVerticalEnd,
+            Self::VisualCues => IconName::Tags,
             Self::Stores => IconName::Inbox,
             Self::Background => IconName::RefreshCw,
             Self::Advanced => IconName::FolderOpen,
@@ -86,7 +91,7 @@ impl Desktop {
         }
     }
 
-    fn settings_from_draft(&self, cx: &Context<Self>) -> (Settings, bool) {
+    pub(super) fn settings_from_draft(&self, cx: &Context<Self>) -> (Settings, bool) {
         let mut settings = self.settings_draft.clone();
         settings.store_badge_colors = self.badge_settings.value(&settings.store_badge_colors, cx);
         settings.steam_profile = self.settings.steam_profile;
@@ -195,7 +200,7 @@ impl Desktop {
                     this.artwork.reset_provider();
                     this.accept_scan(scan, window, cx);
                     this.leave_settings(window, cx);
-                    this.on_artwork_settings_saved(&previous, window, cx);
+                    this.on_artwork_settings_saved(&previous, copies_changed, window, cx);
                 }
             },
             window,
@@ -421,6 +426,9 @@ impl Desktop {
         if self.category == category {
             return;
         }
+        if self.category == Category::VisualCues {
+            self.artwork_settings.reset_preview();
+        }
         if self.category == Category::Artwork {
             self.reset_artwork_key_input(window, cx);
         }
@@ -510,6 +518,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         match self.category {
+            Category::VisualCues => self.load_cue_preview(cx),
             Category::Advanced => self.load_backups(window, cx),
             Category::Background => self.load_background_status(window, cx),
             _ => {}
@@ -603,7 +612,8 @@ impl Desktop {
                     )),
                 )
                 .child(self.collection_settings(appearance_disabled || destination_changed, cx)),
-            Category::Artwork => self.render_artwork_settings(appearance_disabled, disabled, cx),
+            Category::Artwork => self.render_artwork_settings(native_preferences_disabled, disabled, cx),
+            Category::VisualCues => self.visual_cue_settings(native_preferences_disabled, cx),
             Category::Stores => div()
                 .flex()
                 .flex_col()

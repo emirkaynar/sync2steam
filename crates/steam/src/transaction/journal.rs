@@ -69,7 +69,13 @@ impl Manifest {
     }
 
     pub(super) fn uses_sibling_stage(&self, target: &Target) -> bool {
+        // Removing a verified generated portrait has no replacement image.
+        // Recovery must look for the same ordinary removal stage as commit.
         matches!(target, Target::Art { .. })
+            && self
+                .files
+                .iter()
+                .any(|file| &file.target == target && file.after.is_some())
             && self
                 .shortcuts_anchor
                 .as_ref()
@@ -115,11 +121,96 @@ pub(crate) fn active(profile: &ManagedProfile) -> io::Result<Option<Manifest>> {
     Ok(Some(manifest))
 }
 
+pub(crate) fn visit_backup_ledgers(
+    profile: &ManagedProfile,
+    mut visit: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    for manifest in history(profile)? {
+        for (index, file) in manifest.files.iter().enumerate() {
+            if file.target == Target::Ledger
+                && let Some(ledger) = original(profile, &manifest, index, file)?
+            {
+                visit(&ledger)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn verify_backup(profile: &ManagedProfile, manifest: &Manifest) -> io::Result<()> {
     for (index, file) in manifest.files.iter().enumerate() {
         original(profile, manifest, index, file)?;
     }
     Ok(())
+}
+
+pub(crate) enum LedgerHistory<T> {
+    Found(T),
+    Truncated,
+    Blocked,
+}
+
+/// Follow committed ledger images back from the current ledger. The visitor stops at the
+/// newest relevant claim, including a claim belonging to a different shortcut.
+pub(crate) fn find_previous_ledger_entry<T>(
+    profile: &ManagedProfile,
+    current: &Snapshot,
+    app_id: u32,
+    mut claim: impl FnMut(&[u8]) -> io::Result<Option<T>>,
+) -> io::Result<LedgerHistory<T>> {
+    let mut expected = Some(files::hash(&current.bytes));
+    let mut previous_number: Option<u64> = None;
+    for manifest in history(profile)? {
+        if previous_number.is_some_and(|number| number.checked_sub(1) != Some(manifest.number)) {
+            return Ok(LedgerHistory::Blocked);
+        }
+        previous_number = Some(manifest.number);
+        if manifest.files.iter().any(|file| {
+            matches!(
+                file.target,
+                Target::Art { app_id: id, .. } | Target::OriginalPortrait { app_id: id }
+                    if id == app_id
+            )
+        }) {
+            // A managed transaction touched this ID, so its old artwork is not an orphan.
+            return Ok(LedgerHistory::Blocked);
+        }
+        let Some((index, saved)) = manifest
+            .files
+            .iter()
+            .enumerate()
+            .find(|(_, file)| file.target == Target::Ledger)
+        else {
+            continue;
+        };
+        if saved.after != expected || manifest.rolled_back.is_some() {
+            return Ok(LedgerHistory::Blocked);
+        }
+        let Some(bytes) = original(profile, &manifest, index, saved)? else {
+            return Ok(LedgerHistory::Blocked);
+        };
+        if let Some(entry) = claim(&bytes)? {
+            for (index, file) in manifest.files.iter().enumerate() {
+                if file.target == Target::Shortcuts {
+                    let before = original(profile, &manifest, index, file)?;
+                    let document = crate::shortcuts::Document::read(before.as_deref())?;
+                    if document.record(app_id)?.is_some() {
+                        return Ok(LedgerHistory::Blocked);
+                    }
+                }
+            }
+            return Ok(LedgerHistory::Found(entry));
+        }
+        expected.clone_from(&saved.before);
+    }
+    // Only a continuous suffix ending at an older ledger is evidence of expiry.
+    Ok(
+        if previous_number.is_some_and(|n| n > 1) && expected.is_some() {
+            LedgerHistory::Truncated
+        } else {
+            LedgerHistory::Blocked
+        },
+    )
 }
 
 pub(super) fn original(
@@ -270,7 +361,11 @@ fn validate_live_artwork_anchor(manifest: &Manifest, anchor: &ShortcutsAnchor) -
     for file in &manifest.files {
         match file.target {
             Target::Ledger if file.before.is_some() && file.after.is_some() => ledger = true,
-            Target::Art { app_id, slot } if slot != ArtworkSlot::Icon && file.after.is_some() => {
+            Target::Art { app_id, slot }
+                if slot != ArtworkSlot::Icon
+                    && (file.after.is_some()
+                        || (slot == ArtworkSlot::Portrait && file.before.is_some())) =>
+            {
                 ids.insert(app_id);
             }
             Target::OriginalPortrait { app_id } => {
@@ -279,7 +374,15 @@ fn validate_live_artwork_anchor(manifest: &Manifest, anchor: &ShortcutsAnchor) -
             _ => return Err(invalid_scope()),
         }
     }
-    if !ledger || !ids.into_iter().eq(anchor.live_artwork_ids.iter().copied()) {
+    if !ledger
+        || anchor
+            .live_artwork_ids
+            .windows(2)
+            .any(|ids| ids[0] >= ids[1])
+        || !ids
+            .iter()
+            .all(|id| anchor.live_artwork_ids.binary_search(id).is_ok())
+    {
         return Err(invalid_scope());
     }
     Ok(())

@@ -13,7 +13,7 @@ I wanted something I could open, sync, and close. My games would be waiting in S
 - **Your whole library, not just installs.** Discover owned games from Epic Games, GOG, Xbox and other game stores, where local manifests (or possible further account integrations) allow it.
 - **Games that look at home in Steam.** Covers, wide artwork, heroes, logos, and icons from [SteamGridDB](https://www.steamgriddb.com/).
 - **One game, multiple stores.** Detect duplicate ownership, keep distinct editions separate, and let you choose which store takes priority.
-- **Installed or not?** Use optional visual cues, such as grayscale covers or planned badge system.
+- **Installed or not?** Show a download badge on uninstalled games, add store labels or turn uninstalled covers grayscale.
 - **Sync on your terms.** Preview changes, preserve your existing shortcuts and customizations, and close the app when you're done.
 
 Sync2Steam is a Windows x64 app built with Rust and GPUI. See the [release notes](CHANGELOG.md) and [GitHub Releases](https://github.com/emirkaynar/sync2steam/releases) for portable builds. Keep `sync2steam.exe` in a permanent folder when upgrading. Run `sync2steam.exe --version` to check your build. Linux CI covers the headless code only.
@@ -36,11 +36,21 @@ Sync2Steam discovers local Epic installs and entries from the launcher's catalog
 2. In **Library**, a checked box means the game is included in Steam. Check a new game to add it or uncheck an added game to remove its Steam shortcut. The download icon shows which games are installed locally.
 3. Check the counts in the footer and click **Apply**. With online automatic artwork enabled, Sync2Steam attempts every new game's artwork before adding it. If Steam is open, confirm the restart or change **Ask before restarting Steam** in **Settings → Steam**.
 
+You can also use **Remove Non-Steam Game** in Steam. Once Steam saves the change, refresh the Sync2Steam Library. The game becomes unmanaged and other games can still receive artwork updates. Sync2Steam keeps your artwork and preferences. If the removal hasn’t appeared yet, exit Steam normally and refresh again.
+
+When you add a removed game again, Sync2Steam checks leftover artwork against its saved history. Sync2Steam may also have kept an original portrait separately from Steam. If the old backup has expired and the Steam grid is empty, select the same original cover to let Apply verify that copy.
+
+If you changed a managed image in Steam, select a replacement in **Details → Artwork** and choose **Use in Steam**. You can keep the current image or back it up and replace it. For multiple artwork errors, choose **Details** on the notice to see the affected games and slots.
+
 **Settings → Steam → Collections** lets you enable and rename **Epic ·** and **S2S ·**. Names and membership update the next time you add or remove games. The destination needs a verified Steam collection namespace. Existing installation-status collections stay in Steam.
 
-**Settings → Artwork** offers to apply new preferences to games already added to Steam. In Details, open an artwork tile to browse alternatives for that slot or import a file. Use **Artwork match** below the tiles to correct the SteamGridDB game and find new automatic choices. Manual picks stay selected. **Use in Steam** publishes a portrait, landscape cover, hero or logo without restarting Steam. If Steam is running, open the selected profile. Steam controls when a view repaints. Saved icon changes take effect during your next add/remove Apply.
+In **Settings → Visual cues**, preview a portrait and hero together. Switch between installed and uninstalled, shuffle cached games or open either image for a closer look. Each badge has its own switch and corner selector. For linked games, choose the launch store or all linked stores. Installation status follows the copy that would launch. Saving cue changes updates managed artwork in the selected Steam profile immediately. To make an exception, choose **Details → Artwork → Artwork actions → Hide badges for this game**. Grayscale is independent.
 
-Enable grayscale covers and opt into **Settings → Background updates** to update managed Steam portraits after you install or uninstall in Epic or GOG. Windows runs a short local check at the selected cadence while Sync2Steam is closed. Turn on **Check while locked** to allow checks while you are signed in and the PC is awake but locked. If Steam is open, a check can publish to its active profile. Use **Check now** or run `sync2steam.exe --background-check` in a terminal to see the result.
+When a managed game has no selected cover and its Steam portrait slot is empty, Apply or a manual cue refresh supplies a transparent portrait with the game title. Clearing the artwork cache preserves managed originals so you can remove badges offline. Steam artwork and backups still occupy disk space.
+
+**Artwork preferences** offers to apply new image search preferences to games already added to Steam. In Details, open an artwork tile to browse alternatives for that slot or import a file. Use **Artwork match** below the tiles to correct the SteamGridDB game and find new automatic choices. Manual picks stay selected. **Use in Steam** publishes a portrait, landscape cover, hero or logo without restarting Steam. If Steam is running, open the selected profile. Steam controls when a view repaints. Saved icon changes take effect during your next add/remove Apply.
+
+Opt into visual cue updates under **Settings → Background updates** to refresh existing managed portraits and heroes after you install or uninstall games in Epic or GOG. If you previously enabled grayscale updates, your existing permission covers portraits only until you approve the expanded scope. Windows runs a short local check at the selected cadence while Sync2Steam is closed. Turn on **Check while locked** to allow checks while you are signed in and the PC is awake but locked. If Steam is open, a check can publish to its active profile. Use **Check now** or run `sync2steam.exe --background-check` in a terminal to see the result.
 
 **Settings → Advanced** shows backups for the selected Steam profile. You can recover an interrupted write or review a restore or collection undo where available.
 

@@ -84,7 +84,9 @@ icon_assets!(
         Store,
         Link,
         Unlink,
-        Trash
+        Trash,
+        Tags,
+        Shuffle
     ]
 );
 
@@ -211,6 +213,8 @@ mod tests {
             IconName::Settings,
             IconName::Download,
             IconName::RefreshCw,
+            IconName::Tags,
+            IconName::Shuffle,
             IconName::Pencil,
             IconName::ImageOff,
             IconName::CirclePlus,
