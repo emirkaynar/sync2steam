@@ -25,6 +25,8 @@ pub(super) struct Ledger {
     schema: u32,
     location: Location,
     pub(super) entries: BTreeMap<String, Binding>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) artwork_receipts: BTreeMap<u32, super::reclaim::ArtworkReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) collections: Option<crate::collections::CollectionOwnership>,
 }
@@ -48,6 +50,104 @@ pub(super) struct OwnedArt {
     pub(super) digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) metadata: Option<crate::ArtworkMetadata>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ShortcutResolution {
+    Verified { title: String },
+    Missing,
+    Ambiguous,
+    Unreadable,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Resolution {
+    Verified(usize),
+    Missing,
+    Ambiguous,
+    Unreadable,
+}
+
+impl Resolution {
+    pub(super) fn position(self) -> io::Result<usize> {
+        match self {
+            Self::Verified(position) => Ok(position),
+            Self::Missing => Err(conflict("a previously managed shortcut is missing")),
+            Self::Ambiguous => Err(conflict("the managed shortcut identity is ambiguous")),
+            Self::Unreadable => Err(conflict("the Steam shortcuts file could not be verified")),
+        }
+    }
+}
+
+/// One index for a validated profile snapshot.
+pub(super) struct ShortcutIndex<'a> {
+    document: Option<&'a Document>,
+    ids: BTreeMap<u32, Option<usize>>,
+    markers: BTreeMap<&'a str, Option<usize>>,
+    titles: BTreeSet<String>,
+}
+
+impl<'a> ShortcutIndex<'a> {
+    pub(super) fn new(document: Option<&'a Document>) -> io::Result<Self> {
+        let mut index = Self {
+            document,
+            ids: BTreeMap::new(),
+            markers: BTreeMap::new(),
+            titles: BTreeSet::new(),
+        };
+        if let Some(document) = document {
+            for (position, record) in document.records.iter().enumerate() {
+                let fields = record.fields()?;
+                index
+                    .ids
+                    .entry(shortcuts::app_id(fields)?)
+                    .and_modify(|entry| *entry = None)
+                    .or_insert(Some(position));
+                index
+                    .titles
+                    .insert(shortcuts::title(fields)?.to_ascii_lowercase());
+                for marker in shortcuts::text(fields, "LaunchOptions")?
+                    .unwrap_or_default()
+                    .split_ascii_whitespace()
+                    .map(|arg| arg.trim_matches('"'))
+                {
+                    index
+                        .markers
+                        .entry(marker)
+                        .and_modify(|entry| *entry = None)
+                        .or_insert(Some(position));
+                }
+            }
+        }
+        Ok(index)
+    }
+
+    pub(super) fn ids(&self) -> BTreeSet<u32> {
+        self.ids.keys().copied().collect()
+    }
+
+    pub(super) fn resolve(&self, binding: &Binding) -> Resolution {
+        let Some(document) = self.document else {
+            return Resolution::Unreadable;
+        };
+        let marker = self.markers.get(binding.token.as_str());
+        match self.ids.get(&binding.app_id) {
+            Some(Some(position))
+                if marker == Some(&Some(*position))
+                    && document.records[*position]
+                        .fields()
+                        .is_ok_and(|fields| binding.matches_launch(fields)) =>
+            {
+                Resolution::Verified(*position)
+            }
+            None if marker.is_none()
+                && !self.titles.contains(&binding.title.to_ascii_lowercase()) =>
+            {
+                Resolution::Missing
+            }
+            _ => Resolution::Ambiguous,
+        }
+    }
 }
 
 impl ManagedProfile {
@@ -104,10 +204,16 @@ impl ManagedProfile {
         let current = transaction::read(self, &Target::Ledger)?;
         let mut sources = BTreeSet::new();
         let mut retain = |ledger: Ledger| {
+            let receipt_art = ledger
+                .artwork_receipts
+                .into_values()
+                .filter(super::reclaim::ArtworkReceipt::is_current)
+                .flat_map(|receipt| receipt.art.into_values());
             for art in ledger
                 .entries
                 .into_values()
                 .flat_map(|binding| binding.art.into_values())
+                .chain(receipt_art)
             {
                 if let Some(crate::ArtworkMetadata {
                     source: crate::ArtworkSource::Cached { digest, .. },
@@ -134,19 +240,59 @@ impl ManagedProfile {
     }
 
     pub fn managed(&self) -> io::Result<Vec<ManagedShortcut>> {
-        self.managed_snapshot(false).map(|(games, _)| games)
+        self.managed_snapshot(false, false).map(|(games, _)| games)
     }
 
     pub fn verified_managed(&self) -> io::Result<Vec<ManagedShortcut>> {
-        self.managed_snapshot(true).map(|(games, _)| games)
+        self.managed_snapshot(true, false).map(|(games, _)| games)
+    }
+
+    /// Current verified bindings for callers that can handle each target independently.
+    pub fn verified_shortcut_bindings(&self) -> io::Result<Vec<ManagedShortcut>> {
+        self.managed_snapshot(false, true).map(|(games, _)| games)
+    }
+
+    pub fn shortcut_resolutions(&self) -> io::Result<BTreeMap<String, ShortcutResolution>> {
+        self.check_location()?;
+        let data = transaction::read(self, &Target::Ledger)?;
+        let ledger = self.ledger(data.as_ref())?;
+        let pending = transaction::pending(self)?;
+        let document = transaction::read(self, &Target::Shortcuts)
+            .ok()
+            .flatten()
+            .and_then(|file| Document::read(Some(&file.bytes)).ok());
+        let index = ShortcutIndex::new(document.as_ref())?;
+        ledger
+            .entries
+            .into_iter()
+            .map(|(source, binding)| {
+                let resolution = match index.resolve(&binding) {
+                    Resolution::Verified(position) => ShortcutResolution::Verified {
+                        title: shortcuts::title(
+                            document.as_ref().expect("verified document").records[position]
+                                .fields()?,
+                        )?
+                        .into(),
+                    },
+                    Resolution::Missing if !pending => ShortcutResolution::Missing,
+                    Resolution::Missing | Resolution::Unreadable => ShortcutResolution::Unreadable,
+                    Resolution::Ambiguous => ShortcutResolution::Ambiguous,
+                };
+                Ok((source, resolution))
+            })
+            .collect()
     }
 
     /// Read-only Library projection. The flag indicates pending local ownership cleanup.
     pub fn library_shortcuts(&self) -> io::Result<(Vec<ManagedShortcut>, bool)> {
-        self.managed_snapshot(false)
+        self.managed_snapshot(false, false)
     }
 
-    fn managed_snapshot(&self, verify: bool) -> io::Result<(Vec<ManagedShortcut>, bool)> {
+    fn managed_snapshot(
+        &self,
+        verify: bool,
+        subset: bool,
+    ) -> io::Result<(Vec<ManagedShortcut>, bool)> {
         self.check_location()?;
         let ledger_data = transaction::read(self, &Target::Ledger)?;
         let mut ledger = self.ledger(ledger_data.as_ref())?;
@@ -154,13 +300,26 @@ impl ManagedProfile {
         if verify || !ledger.entries.is_empty() {
             let shortcuts = transaction::read(self, &Target::Shortcuts)?;
             let document = Document::read(shortcuts.as_ref().map(|file| file.bytes.as_ref()))?;
-            if shortcuts.is_some() && !transaction::pending(self)? {
-                removed = ledger.exclude_removed(&document)?;
+            let index = ShortcutIndex::new(shortcuts.as_ref().map(|_| &document))?;
+            if !transaction::pending(self)? {
+                removed = ledger.exclude_removed_indexed(&index);
             }
-            if verify {
-                for binding in ledger.entries.values() {
-                    self.verify_binding(&document, binding)?;
+            let mut unverified = Vec::new();
+            for (source, binding) in &mut ledger.entries {
+                match index.resolve(binding) {
+                    Resolution::Verified(position) => {
+                        binding.title =
+                            shortcuts::title(document.records[position].fields()?)?.into();
+                    }
+                    resolution if verify => {
+                        resolution.position()?;
+                    }
+                    _ if subset => unverified.push(source.clone()),
+                    _ => {}
                 }
+            }
+            for source in unverified {
+                ledger.entries.remove(&source);
             }
         }
         let games = ledger
@@ -216,16 +375,18 @@ impl ManagedProfile {
         document: &Document,
         binding: &Binding,
     ) -> io::Result<usize> {
-        let position = document
-            .record(binding.app_id)?
-            .ok_or_else(|| conflict("a previously managed shortcut is missing"))?;
-        self.verify_unique_marker(document, binding, Some(position))?;
-        let fields = document.records[position].fields()?;
+        ShortcutIndex::new(Some(document))?
+            .resolve(binding)
+            .position()
+    }
+
+    pub(super) fn verify_remove_fields(
+        &self,
+        fields: &[Field],
+        binding: &Binding,
+    ) -> io::Result<()> {
         let expected = [
             ("AppName", binding.title.clone()),
-            ("Exe", quote(&binding.dispatcher)),
-            ("StartDir", start_dir(&binding.dispatcher)?),
-            ("LaunchOptions", binding.options()),
             ("icon", binding.icon(self)?),
         ];
         for (key, value) in expected {
@@ -246,7 +407,7 @@ impl ManagedProfile {
                 "the managed shortcut status tag was edited externally",
             ));
         }
-        Ok(position)
+        Ok(())
     }
 
     pub(super) fn verify_unique_marker(
@@ -255,15 +416,13 @@ impl ManagedProfile {
         binding: &Binding,
         position: Option<usize>,
     ) -> io::Result<()> {
-        let marker = binding.options();
-        for (index, record) in document.records.iter().enumerate() {
-            if position != Some(index)
-                && shortcuts::text(record.fields()?, "LaunchOptions")? == Some(marker.as_str())
-            {
-                return Err(conflict(
-                    "managed shortcut launch marker appears on another record",
-                ));
-            }
+        let index = ShortcutIndex::new(Some(document))?;
+        if let Some(marker) = index.markers.get(binding.token.as_str())
+            && (marker.is_none() || *marker != position)
+        {
+            return Err(conflict(
+                "managed shortcut launch marker appears on another record",
+            ));
         }
         Ok(())
     }
@@ -274,6 +433,7 @@ impl ManagedProfile {
                 schema: 1,
                 location: self.location.clone(),
                 entries: BTreeMap::new(),
+                artwork_receipts: BTreeMap::new(),
                 collections: None,
             });
         };
@@ -297,54 +457,74 @@ impl ManagedProfile {
                 || !tokens.insert(&binding.token)
                 || !Path::new(&binding.dispatcher).is_absolute()
                 || binding.dispatcher.contains(['"', '\0'])
-                || binding.color_original.as_ref().is_some_and(|digest| {
-                    !transaction::is_digest(digest)
-                        || !binding.art.contains_key(&ArtworkSlot::Portrait)
-                })
-                || binding.art.iter().any(|(&slot, art)| {
-                    !transaction::is_digest(&art.digest)
-                        || art.metadata.as_ref().is_some_and(|metadata| {
-                            metadata.renderer_version == 0
-                                || !matches!(slot, ArtworkSlot::Portrait | ArtworkSlot::Hero)
-                                || (slot == ArtworkSlot::Hero && metadata.spec.grayscale)
-                                || (slot == ArtworkSlot::Portrait
-                                    && binding.color_original.is_some()
-                                    && !matches!(
-                                        metadata.source,
-                                        crate::ArtworkSource::RetainedPortrait { .. }
-                                    ))
-                                || match &metadata.source {
-                                    crate::ArtworkSource::RetainedPortrait { clean_digest } => {
-                                        slot != ArtworkSlot::Portrait
-                                            || binding.color_original.as_ref() != Some(clean_digest)
-                                    }
-                                    crate::ArtworkSource::Cached {
-                                        digest,
-                                        clean_digest,
-                                        ..
-                                    } => {
-                                        !transaction::is_digest(digest)
-                                            || !transaction::is_digest(clean_digest)
-                                    }
-                                    crate::ArtworkSource::Fallback { title } => {
-                                        slot != ArtworkSlot::Portrait
-                                            || metadata.spec.grayscale
-                                            || title.trim().is_empty()
-                                            || title.len() > 1024
-                                            || title.chars().any(char::is_control)
-                                    }
-                                }
-                        })
-                })
+                || !valid_owned_art(&binding.art, &binding.color_original)
             {
                 return Err(invalid("malformed managed binding"));
             }
         }
+        result.validate_artwork_receipts()?;
         Ok(result)
     }
 }
 
+pub(super) fn valid_owned_art(
+    artwork: &BTreeMap<ArtworkSlot, OwnedArt>,
+    color_original: &Option<String>,
+) -> bool {
+    !(color_original.as_ref().is_some_and(|digest| {
+        !transaction::is_digest(digest) || !artwork.contains_key(&ArtworkSlot::Portrait)
+    }) || artwork.iter().any(|(&slot, art)| {
+        !transaction::is_digest(&art.digest)
+            || art.metadata.as_ref().is_some_and(|metadata| {
+                metadata.renderer_version == 0
+                    || !matches!(slot, ArtworkSlot::Portrait | ArtworkSlot::Hero)
+                    || (slot == ArtworkSlot::Hero && metadata.spec.grayscale)
+                    || (slot == ArtworkSlot::Portrait
+                        && color_original.is_some()
+                        && !matches!(
+                            metadata.source,
+                            crate::ArtworkSource::RetainedPortrait { .. }
+                        ))
+                    || match &metadata.source {
+                        crate::ArtworkSource::RetainedPortrait { clean_digest } => {
+                            slot != ArtworkSlot::Portrait
+                                || color_original.as_ref() != Some(clean_digest)
+                        }
+                        crate::ArtworkSource::Cached {
+                            digest,
+                            clean_digest,
+                            ..
+                        } => {
+                            !transaction::is_digest(digest) || !transaction::is_digest(clean_digest)
+                        }
+                        crate::ArtworkSource::Fallback { title } => {
+                            slot != ArtworkSlot::Portrait
+                                || metadata.spec.grayscale
+                                || title.trim().is_empty()
+                                || title.len() > 1024
+                                || title.chars().any(char::is_control)
+                        }
+                    }
+            })
+    }))
+}
+
 impl Binding {
+    fn matches_launch(&self, fields: &[Field]) -> bool {
+        let Ok(directory) = start_dir(&self.dispatcher) else {
+            return false;
+        };
+        [
+            ("Exe", quote(&self.dispatcher)),
+            ("StartDir", directory),
+            ("LaunchOptions", self.options()),
+        ]
+        .into_iter()
+        .all(|(key, expected)| {
+            shortcuts::text(fields, key).is_ok_and(|actual| actual == Some(&expected))
+        })
+    }
+
     pub(super) fn options(&self) -> String {
         format!("--launch {}", self.token)
     }

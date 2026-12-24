@@ -15,12 +15,25 @@ use crate::{
 
 use super::{
     ChangeKind, ChangeRequest, InstallStatus, MAX_ART_BYTES, ManagedProfile, Plan,
-    ownership::{Binding, Ledger, OwnedArt},
+    ownership::{Binding, Ledger, OwnedArt, Resolution, ShortcutIndex},
+    replacement::fresh_artwork_selection,
     shortcut_changes::write_status_tag,
 };
 
 #[derive(Default)]
 pub(crate) struct GridIndex(BTreeMap<String, Vec<String>>);
+
+/// Current Steam-side evidence for a requested slot. Cached source availability
+/// is checked separately by the caller that owns the artwork cache.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArtworkSlotState {
+    NeverSupplied,
+    Cleared,
+    External,
+    Intact,
+    MissingSource,
+    Ambiguous,
+}
 
 impl GridIndex {
     pub(crate) fn check(&self, target: &Target) -> io::Result<()> {
@@ -55,6 +68,58 @@ impl GridIndex {
 }
 
 impl ManagedProfile {
+    /// Inspect only the requested files against one shortcut and ledger snapshot.
+    /// Publication must revalidate the observations under the writer lock.
+    pub fn artwork_slot_states(
+        &self,
+        requested: &[(String, ArtworkSlot)],
+    ) -> io::Result<BTreeMap<(String, ArtworkSlot), ArtworkSlotState>> {
+        self.check_location()?;
+        if requested.len() > super::MAX_BATCH * ArtworkSlot::ALL.len() {
+            return Err(invalid("too many artwork slots to inspect"));
+        }
+        if requested.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let ledger = self.ledger(transaction::read(self, &Target::Ledger)?.as_ref())?;
+        let shortcuts = transaction::read(self, &Target::Shortcuts)?;
+        let document = Document::read(shortcuts.as_ref().map(|file| file.bytes.as_ref()))?;
+        let shortcuts = ShortcutIndex::new(shortcuts.as_ref().map(|_| &document))?;
+        let grid = self.grid_index()?;
+        requested
+            .iter()
+            .map(|(source, slot)| {
+                let classify = || -> io::Result<ArtworkSlotState> {
+                    let Some(binding) = ledger.entries.get(source) else {
+                        return Ok(ArtworkSlotState::Ambiguous);
+                    };
+                    if !matches!(shortcuts.resolve(binding), Resolution::Verified(_)) {
+                        return Ok(ArtworkSlotState::Ambiguous);
+                    }
+                    let app_id = binding.app_id;
+                    let target = Target::Art {
+                        app_id,
+                        slot: *slot,
+                    };
+                    if grid.check(&target).is_err() {
+                        return Ok(ArtworkSlotState::Ambiguous);
+                    }
+                    let before = transaction::read(self, &target)?;
+                    let state = resolved_slot(before.as_ref(), binding.art.get(slot));
+                    if state == ArtworkSlotState::Intact && *slot == ArtworkSlot::Portrait {
+                        let original =
+                            transaction::read(self, &Target::OriginalPortrait { app_id })?;
+                        if verify_original(original.as_ref(), binding).is_err() {
+                            return Ok(ArtworkSlotState::MissingSource);
+                        }
+                    }
+                    Ok(state)
+                };
+                Ok(((source.clone(), *slot), classify()?))
+            })
+            .collect()
+    }
+
     /// Reuse a verified pre-cue grayscale portrait's original in place.
     pub fn retained_portrait(
         &self,
@@ -414,17 +479,17 @@ impl ManagedProfile {
                 app_id: binding.app_id,
             };
             let prior = transaction::read(self, &original)?;
-            verify_original(prior.as_ref(), binding)?;
-            if let Some(prior) = prior {
-                plan.art_prior_bytes += prior.bytes.len();
-                plan.art_before
-                    .insert(original.clone(), Some(prior.clone()));
-                if !matches!(
-                    next.as_ref().map(|m| &m.source),
-                    Some(ArtworkSource::RetainedPortrait { .. })
-                ) {
+            self.anchor_reclaimed_original(binding, prior.clone(), plan)?;
+            if !(prior.is_none() && before.is_none() && fresh_artwork_selection(art)) {
+                verify_original(prior.as_ref(), binding)?;
+            }
+            if !matches!(
+                next.as_ref().map(|m| &m.source),
+                Some(ArtworkSource::RetainedPortrait { .. })
+            ) {
+                binding.color_original = None;
+                if let Some(prior) = prior {
                     plan.edits.push(Edit::new(original, Some(prior), None));
-                    binding.color_original = None;
                 }
             }
         }
@@ -518,7 +583,11 @@ impl ManagedProfile {
             app_id: binding.app_id,
         };
         let original_before = transaction::read(self, &original)?;
-        if let Err(error) = verify_original(original_before.as_ref(), binding) {
+        if !(original_before.is_none()
+            && before.is_none()
+            && selection.is_some_and(fresh_artwork_selection))
+            && let Err(error) = verify_original(original_before.as_ref(), binding)
+        {
             if selection.is_some() {
                 return Err(error);
             }
@@ -528,9 +597,7 @@ impl ManagedProfile {
             ));
             return Ok(());
         }
-        plan.art_prior_bytes += original_before.as_ref().map_or(0, |file| file.bytes.len());
-        plan.art_before
-            .insert(original.clone(), original_before.clone());
+        self.anchor_reclaimed_original(binding, original_before.clone(), plan)?;
         let color = selection
             .map(|art| art.bytes.clone())
             .or_else(|| {
@@ -585,19 +652,27 @@ impl ManagedProfile {
     }
 }
 
-pub(super) fn verify_art(before: Option<&Snapshot>, owned: Option<&OwnedArt>) -> io::Result<()> {
+fn resolved_slot(before: Option<&Snapshot>, owned: Option<&OwnedArt>) -> ArtworkSlotState {
     match (before, owned) {
-        (None, None) => Ok(()),
-        (Some(before), Some(owned)) if files::hash(&before.bytes) == owned.digest => Ok(()),
-        (None, Some(_)) => Err(conflict(
-            "The recorded file is missing. Restore it from backup before updating",
+        (None, None) => ArtworkSlotState::NeverSupplied,
+        (None, Some(_)) => ArtworkSlotState::Cleared,
+        (Some(before), Some(owned)) if files::hash(&before.bytes) == owned.digest => {
+            ArtworkSlotState::Intact
+        }
+        (Some(_), _) => ArtworkSlotState::External,
+    }
+}
+
+pub(super) fn verify_art(before: Option<&Snapshot>, owned: Option<&OwnedArt>) -> io::Result<()> {
+    match resolved_slot(before, owned) {
+        ArtworkSlotState::NeverSupplied | ArtworkSlotState::Intact => Ok(()),
+        ArtworkSlotState::Cleared => Err(conflict(
+            "The recorded file was cleared. Choose new artwork or restore it from backup",
         )),
-        (Some(_), None) => Err(conflict(
-            "This image was not published by Sync2Steam. Keep it or move it aside before trying again",
+        ArtworkSlotState::External => Err(conflict(
+            "This Steam image is external. Choose a replacement in Details → Artwork to review it",
         )),
-        (Some(_), Some(_)) => Err(conflict(
-            "The image changed in Steam. Choose a replacement in Details → Artwork to review it",
-        )),
+        ArtworkSlotState::Ambiguous | ArtworkSlotState::MissingSource => unreachable!(),
     }
 }
 

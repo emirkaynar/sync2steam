@@ -1,15 +1,24 @@
-use std::{fmt, io};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt, io,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde::{Deserialize, Serialize};
 
 use crate::{
-    ArtworkSlot, conflict,
+    ArtworkSlot,
+    artwork::{Artwork, CueArtwork},
+    conflict,
     files::{self, Snapshot},
-    transaction::{self, LedgerHistory, Target},
+    transaction::{self, Target},
 };
 
 use super::{
     DesiredShortcut, ManagedProfile, Plan,
     artwork_update::{GridIndex, verify_art, verify_original},
-    ownership::{Binding, Ledger},
+    ownership::{Binding, Ledger, OwnedArt, valid_owned_art, validate_source},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -44,118 +53,168 @@ impl fmt::Display for ArtworkConflict {
 
 impl std::error::Error for ArtworkConflict {}
 
-impl ManagedProfile {
-    fn previous_artwork_claim(
-        &self,
-        source_id: &str,
-        binding: &Binding,
-        plan: &Plan,
-    ) -> io::Result<LedgerHistory<Binding>> {
-        let (Some(current), Some(_)) = (&plan.state_before, &plan.shortcuts_before) else {
-            return Ok(LedgerHistory::Blocked);
-        };
-        let claim = |ledger: Ledger| {
-            ledger
-                .entries
-                .into_iter()
-                .find(|(source, prior)| source == source_id || prior.app_id == binding.app_id)
-        };
-        let prior = match claim(self.parse_ledger(&current.bytes)?) {
-            Some(entry) => LedgerHistory::Found(entry),
-            None => {
-                transaction::find_previous_ledger_entry(self, current, binding.app_id, |bytes| {
-                    Ok(claim(self.parse_ledger(bytes)?))
-                })?
-            }
-        };
-        Ok(match prior {
-            LedgerHistory::Found((source, prior))
-                if source == source_id
-                    && prior.app_id == binding.app_id
-                    && prior.dispatcher == binding.dispatcher =>
+const RECEIPT_DAYS: u64 = 30;
+const MAX_RECEIPTS: usize = 256;
+
+/// Scoped to the containing ledger's validated Steam profile.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ArtworkReceipt {
+    source_id: String,
+    dispatcher: String,
+    day: u64,
+    pub(super) art: BTreeMap<ArtworkSlot, OwnedArt>,
+    color_original: Option<String>,
+}
+
+fn today() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|age| age.as_secs() / 86_400)
+}
+
+impl ArtworkReceipt {
+    pub(super) fn is_current(&self) -> bool {
+        today()
+            .and_then(|day| day.checked_sub(self.day))
+            .is_some_and(|age| age < RECEIPT_DAYS)
+    }
+}
+
+impl Ledger {
+    pub(super) fn validate_artwork_receipts(&self) -> io::Result<()> {
+        if self.artwork_receipts.len() > MAX_RECEIPTS {
+            return Err(crate::invalid("too many artwork receipts"));
+        }
+        for (&app_id, receipt) in &self.artwork_receipts {
+            validate_source(&receipt.source_id)?;
+            if app_id & 0x8000_0000 == 0
+                || !Path::new(&receipt.dispatcher).is_absolute()
+                || receipt.dispatcher.contains(['"', '\0'])
+                || receipt.art.is_empty()
+                || !valid_owned_art(&receipt.art, &receipt.color_original)
             {
-                LedgerHistory::Found(prior)
+                return Err(crate::invalid("malformed artwork receipt"));
             }
-            LedgerHistory::Truncated => LedgerHistory::Truncated,
-            _ => LedgerHistory::Blocked,
-        })
+        }
+        Ok(())
     }
 
+    /// Reuse always consumes the old evidence, even if existing files cannot be reclaimed.
+    pub(super) fn prune_artwork_receipts(&mut self, ids: &BTreeSet<u32>) -> bool {
+        let before = self.artwork_receipts.len();
+        self.artwork_receipts
+            .retain(|id, receipt| !ids.contains(id) && receipt.is_current());
+        self.artwork_receipts.len() != before
+    }
+
+    pub(super) fn retire_artwork(&mut self, source_id: &str, binding: &Binding) -> io::Result<()> {
+        self.artwork_receipts.remove(&binding.app_id);
+        let Some(day) = today().filter(|_| !binding.art.is_empty()) else {
+            return Ok(());
+        };
+        if self.artwork_receipts.len() == MAX_RECEIPTS
+            && let Some(id) = self
+                .artwork_receipts
+                .iter()
+                .min_by_key(|(id, receipt)| (receipt.day, **id))
+                .map(|(&id, _)| id)
+        {
+            self.artwork_receipts.remove(&id);
+        }
+        self.artwork_receipts.insert(
+            binding.app_id,
+            ArtworkReceipt {
+                source_id: source_id.into(),
+                dispatcher: binding.dispatcher.clone(),
+                day,
+                art: binding.art.clone(),
+                color_original: binding.color_original.clone(),
+            },
+        );
+        Ok(())
+    }
+}
+
+impl ManagedProfile {
     pub(super) fn reclaim_artwork(
         &self,
         desired: &DesiredShortcut,
         binding: &mut Binding,
         plan: &mut Plan,
         index: &GridIndex,
-    ) -> io::Result<Option<Snapshot>> {
-        let source_id = desired.source_id.as_str();
+        ledger: &mut Ledger,
+    ) -> io::Result<(Option<Snapshot>, BTreeSet<ArtworkSlot>)> {
         let app_id = binding.app_id;
-        let slot_error = |slot, kind| {
-            io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                ArtworkConflict {
-                    source_id: source_id.into(),
+        let receipt = ledger.artwork_receipts.remove(&app_id).filter(|receipt| {
+            receipt.is_current()
+                && receipt.source_id == desired.source_id
+                && receipt.dispatcher == binding.dispatcher
+        });
+        let original = transaction::read(self, &Target::OriginalPortrait { app_id })?;
+        binding.color_original = receipt
+            .as_ref()
+            .and_then(|prior| prior.color_original.clone());
+        let original_verified = verify_original(original.as_ref(), binding).is_ok();
+        let mut blocked = BTreeSet::new();
+        for slot in ArtworkSlot::ALL {
+            let prior = receipt.as_ref().and_then(|prior| prior.art.get(&slot));
+            let target = Target::Art { app_id, slot };
+            let ambiguous = index.check(&target).is_err();
+            let before = if ambiguous {
+                None
+            } else {
+                self.art_at(app_id, slot, plan, index)?.1
+            };
+            let foreign =
+                ambiguous || (before.is_some() && verify_art(before.as_ref(), prior).is_err());
+            let original_unavailable = slot == ArtworkSlot::Portrait
+                && !original_verified
+                && (original.is_some() || before.is_some() || ambiguous);
+            if !foreign
+                && !original_unavailable
+                && before.is_none()
+                && let Some(prior) = prior
+                && desired.artwork.iter().any(|art| {
+                    art.slot == slot
+                        && repeats_cleared_selection(art, prior, binding.color_original.as_deref())
+                })
+            {
+                blocked.insert(slot);
+                plan.warnings.push(format!(
+                    "Kept the cleared Steam {:?} for {}.",
+                    slot, desired.title
+                ));
+            }
+            if foreign || original_unavailable {
+                blocked.insert(slot);
+                let kind = if foreign {
+                    ArtworkConflictKind::ForeignGrid
+                } else {
+                    ArtworkConflictKind::RetainedColorPortrait
+                };
+                let conflict = ArtworkConflict {
+                    source_id: desired.source_id.clone(),
                     app_id,
                     slot,
                     kind,
-                },
-            )
-        };
-        let mut surviving = Vec::new();
-        for slot in ArtworkSlot::ALL {
-            if index.check(&Target::Art { app_id, slot }).is_err() {
-                return Err(slot_error(slot, ArtworkConflictKind::ForeignGrid));
+                };
+                plan.warnings.push(format!(
+                    "Kept the Steam {:?} for {}. {conflict}.",
+                    slot, desired.title
+                ));
             }
-            if let Some(file) = self.art_at(app_id, slot, plan, index)?.1 {
-                surviving.push((slot, file));
+            // An absent file retains its prior record so fallback and cue refresh
+            // can distinguish a clear from a never-published slot. An unverified
+            // icon must not be referenced by the new shortcut.
+            if let Some(prior) = prior
+                && !(slot == ArtworkSlot::Icon && (foreign || before.is_none()))
+            {
+                binding.art.insert(slot, prior.clone());
             }
         }
-        let original = transaction::read(self, &Target::OriginalPortrait { app_id })?;
-        if surviving.is_empty() && original.is_none() {
-            return Ok(None);
-        }
-        let prior = match self.previous_artwork_claim(source_id, binding, plan)? {
-            LedgerHistory::Found(prior) => Some(prior),
-            LedgerHistory::Truncated if surviving.is_empty() => {
-                // Only the app-private duplicate may be retired. The selected
-                // portrait supplies the new image independently of the old file.
-                let digest = original
-                    .as_ref()
-                    .and_then(|file| matching_cached_portrait(desired, file))
-                    .ok_or_else(|| {
-                        slot_error(
-                            ArtworkSlot::Portrait,
-                            ArtworkConflictKind::RetainedColorPortrait,
-                        )
-                    })?;
-                binding.color_original = Some(digest);
-                return Ok(original);
-            }
-            _ => None,
-        };
-        if let Some(prior) = &prior {
-            let digest = files::hash(&transaction::encode(prior)?);
-            plan.scoped_bindings
-                .push((source_id.into(), Some(digest), None));
-        }
-        for (slot, file) in surviving {
-            let art = prior.as_ref().and_then(|prior| prior.art.get(&slot));
-            verify_art(Some(&file), art)
-                .map_err(|_| slot_error(slot, ArtworkConflictKind::ForeignGrid))?;
-            binding
-                .art
-                .insert(slot, art.expect("verified owned artwork").clone());
-        }
-        if original.is_some() || binding.art.contains_key(&ArtworkSlot::Portrait) {
-            binding.color_original = prior.and_then(|prior| prior.color_original);
-            verify_original(original.as_ref(), binding).map_err(|_| {
-                slot_error(
-                    ArtworkSlot::Portrait,
-                    ArtworkConflictKind::RetainedColorPortrait,
-                )
-            })?;
-        }
-        Ok(original)
+        Ok((original, blocked))
     }
 
     pub(super) fn anchor_reclaimed_original(
@@ -186,18 +245,22 @@ impl ManagedProfile {
     }
 }
 
-fn matching_cached_portrait(desired: &DesiredShortcut, original: &Snapshot) -> Option<String> {
-    let portrait = desired
-        .artwork
-        .iter()
-        .find(|art| art.slot == ArtworkSlot::Portrait)?;
-    let Some(crate::artwork::CueArtwork::Prepared(crate::ArtworkMetadata {
-        source: crate::ArtworkSource::Cached { clean_digest, .. },
-        ..
-    })) = &portrait.cues
-    else {
-        return None;
-    };
-    // Compare the normalized original, before applying badges or grayscale.
-    (files::hash(&original.bytes) == *clean_digest).then(|| clean_digest.clone())
+fn repeats_cleared_selection(art: &Artwork, prior: &OwnedArt, original: Option<&str>) -> bool {
+    match &art.cues {
+        Some(CueArtwork::Fallback(..) | CueArtwork::RemoveFallback) => true,
+        Some(CueArtwork::Prepared(next)) => {
+            prior
+                .metadata
+                .as_ref()
+                .is_some_and(|old| old.source == next.source)
+                || matches!(&next.source, crate::ArtworkSource::Cached { clean_digest, .. }
+                    if art.slot == ArtworkSlot::Portrait && original == Some(clean_digest))
+                || files::hash(&art.bytes) == prior.digest
+        }
+        None => {
+            let digest = files::hash(&art.bytes);
+            digest == prior.digest
+                || (art.slot == ArtworkSlot::Portrait && original == Some(digest.as_str()))
+        }
+    }
 }

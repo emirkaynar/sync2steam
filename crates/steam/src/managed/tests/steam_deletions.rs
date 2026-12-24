@@ -1,4 +1,5 @@
 use super::*;
+use crate::managed::shortcut_changes::write_status_tag;
 
 fn read_document(profile: &ManagedProfile) -> Document {
     Document::read(Some(&fs::read(Target::Shortcuts.path(profile)).unwrap())).unwrap()
@@ -192,6 +193,10 @@ fn valid_empty_document_confirms_last_deletion_but_missing_and_malformed_files_d
     let original = fs::read(&ledger).unwrap();
 
     fs::remove_file(&path).unwrap();
+    assert_eq!(
+        profile.shortcut_resolutions().unwrap()[&fixture.desired.source_id],
+        crate::ShortcutResolution::Unreadable
+    );
     assert!(profile.verified_managed().is_err());
     assert!(
         !matches!(profile.reconcile_removed_with(&closed), Ok(outcome) if outcome.files_changed != 0)
@@ -199,6 +204,10 @@ fn valid_empty_document_confirms_last_deletion_but_missing_and_malformed_files_d
     assert_eq!(fs::read(&ledger).unwrap(), original);
 
     fs::write(&path, b"invalid shortcuts").unwrap();
+    assert_eq!(
+        profile.shortcut_resolutions().unwrap()[&fixture.desired.source_id],
+        crate::ShortcutResolution::Unreadable
+    );
     assert!(profile.verified_managed().is_err());
     assert!(
         !matches!(profile.reconcile_removed_with(&closed), Ok(outcome) if outcome.files_changed != 0)
@@ -206,6 +215,10 @@ fn valid_empty_document_confirms_last_deletion_but_missing_and_malformed_files_d
     assert_eq!(fs::read(&ledger).unwrap(), original);
 
     let empty = write_document(profile, &Document::read(None).unwrap());
+    assert_eq!(
+        profile.shortcut_resolutions().unwrap()[&fixture.desired.source_id],
+        crate::ShortcutResolution::Missing
+    );
     assert!(profile.managed().unwrap().is_empty());
     assert!(profile.verified_managed().unwrap().is_empty());
     assert_eq!(
@@ -216,6 +229,148 @@ fn valid_empty_document_confirms_last_deletion_but_missing_and_malformed_files_d
         1
     );
     assert_eq!(fs::read(path).unwrap(), empty);
+}
+
+#[test]
+fn a_healthy_edit_and_a_proven_deletion_survive_an_ambiguous_shortcut() {
+    let fixture = fixture();
+    let profile = &fixture.profile;
+    let ambiguous = DesiredShortcut {
+        source_id: "gog:321".into(),
+        title: "Ambiguous".into(),
+        token: "abcd_0123456789abce".into(),
+        ..fixture.desired.clone()
+    };
+    let deleted = DesiredShortcut {
+        source_id: "gog:322".into(),
+        title: "Deleted".into(),
+        token: "abcd_0123456789abcf".into(),
+        ..fixture.desired.clone()
+    };
+    let plan = profile
+        .preview(&[
+            ChangeRequest::Upsert(deleted.clone()),
+            ChangeRequest::Upsert(ambiguous.clone()),
+            ChangeRequest::Upsert(fixture.desired.clone()),
+        ])
+        .unwrap();
+    profile.apply_with(&plan, &closed).unwrap();
+    let healthy_id = plan.changes()[2].app_id;
+    let mut document = read_document(profile);
+    document.records.remove(0);
+    let mut ambiguous_fields = document.records[0].fields().unwrap().to_vec();
+    shortcuts::set(
+        &mut ambiguous_fields,
+        "Exe",
+        Value::Text("Foreign.exe".into()),
+    );
+    document.records[0].value = Value::Object(ambiguous_fields);
+    let ambiguous_before = document.records[0].clone();
+    let mut fields = document.records[1].fields().unwrap().to_vec();
+    shortcuts::set(&mut fields, "AppName", Value::Text("My Steam Name".into()));
+    shortcuts::set(&mut fields, "icon", Value::Text("Custom.ico".into()));
+    shortcuts::set(&mut fields, "Unknown", Value::Int(456));
+    shortcuts::append_tag(&mut fields, "My Category").unwrap();
+    document.records[1].value = Value::Object(fields.clone());
+    write_document(profile, &document);
+
+    let resolutions = profile.shortcut_resolutions().unwrap();
+    assert_eq!(
+        resolutions[&ambiguous.source_id],
+        crate::ShortcutResolution::Ambiguous
+    );
+    assert_eq!(
+        resolutions[&deleted.source_id],
+        crate::ShortcutResolution::Missing
+    );
+    assert_eq!(
+        resolutions[&fixture.desired.source_id],
+        crate::ShortcutResolution::Verified {
+            title: "My Steam Name".into(),
+        }
+    );
+    let mut update = fixture.desired.clone();
+    update.title = "A local display title".into();
+    update.status = InstallStatus::NotInstalled;
+    let review = profile
+        .preview(&[
+            ChangeRequest::Remove {
+                source_id: ambiguous.source_id.clone(),
+            },
+            ChangeRequest::Upsert(update),
+        ])
+        .unwrap();
+    assert_eq!(
+        review.blocked_shortcuts().collect::<Vec<_>>(),
+        [&ambiguous.source_id]
+    );
+    assert_eq!(review.changes()[0].title, "My Steam Name");
+    profile.apply_with(&review, &closed).unwrap();
+    let updated = read_document(profile);
+    assert_eq!(updated.records[0], ambiguous_before);
+    write_status_tag(&mut fields, InstallStatus::NotInstalled).unwrap();
+    assert_eq!(
+        updated.records[updated.record(healthy_id).unwrap().unwrap()]
+            .fields()
+            .unwrap(),
+        fields
+    );
+    assert!(
+        !profile
+            .recorded_source_ids()
+            .unwrap()
+            .contains(&deleted.source_id)
+    );
+
+    let rename = ChangeRequest::Rename {
+        source_id: fixture.desired.source_id.clone(),
+        old_title: "My Steam Name".into(),
+        title: "Reviewed Name".into(),
+    };
+    let review = profile.preview(std::slice::from_ref(&rename)).unwrap();
+    shortcuts::set(&mut fields, "AppName", Value::Text("Changed Again".into()));
+    let mut edited = updated;
+    edited.records[1].value = Value::Object(fields);
+    let bytes = write_document(profile, &edited);
+    assert!(profile.apply_with(&review, &closed).is_err());
+    let stale = profile.preview(&[rename]).unwrap();
+    assert_eq!(
+        stale.blocked_shortcuts().collect::<Vec<_>>(),
+        [&fixture.desired.source_id]
+    );
+    assert_eq!(fs::read(Target::Shortcuts.path(profile)).unwrap(), bytes);
+}
+
+#[test]
+fn a_duplicate_launch_marker_blocks_its_binding_but_preserves_other_records() {
+    let fixture = fixture();
+    let profile = &fixture.profile;
+    let initial = upsert(&fixture);
+    profile.apply_with(&initial, &closed).unwrap();
+    let mut document = read_document(profile);
+    document
+        .add(vec![
+            Field::new("appid", Value::Int(initial.changes()[0].app_id ^ 1)),
+            Field::new("AppName", Value::Text("Duplicate marker".into())),
+            Field::new(
+                "LaunchOptions",
+                Value::Text(format!("--launch {}", fixture.desired.token)),
+            ),
+        ])
+        .unwrap();
+    let bytes = write_document(profile, &document);
+    let plan = profile
+        .preview(&[ChangeRequest::RefreshStatusTag {
+            source_id: fixture.desired.source_id.clone(),
+            status: InstallStatus::NotInstalled,
+        }])
+        .unwrap();
+    assert_eq!(
+        plan.blocked_shortcuts().collect::<Vec<_>>(),
+        [&fixture.desired.source_id]
+    );
+    assert_eq!(profile.apply_with(&plan, &closed).unwrap().files_changed, 0);
+    assert_eq!(fs::read(Target::Shortcuts.path(profile)).unwrap(), bytes);
 }
 
 #[test]
@@ -264,6 +419,10 @@ fn moved_marker_and_reused_app_id_do_not_confirm_deletion() {
     };
     shortcuts::set(fields, "appid", Value::Int(app_id ^ 1));
     write_document(profile, &moved);
+    assert_eq!(
+        profile.shortcut_resolutions().unwrap()[&fixture.desired.source_id],
+        crate::ShortcutResolution::Ambiguous
+    );
     assert!(profile.verified_managed().is_err());
     assert!(profile.reconcile_removed_with(&closed).is_err());
     assert_eq!(fs::read(&ledger).unwrap(), original);
@@ -276,6 +435,10 @@ fn moved_marker_and_reused_app_id_do_not_confirm_deletion() {
         ])
         .unwrap();
     write_document(profile, &reused);
+    assert_eq!(
+        profile.shortcut_resolutions().unwrap()[&fixture.desired.source_id],
+        crate::ShortcutResolution::Ambiguous
+    );
     assert!(profile.verified_managed().is_err());
     assert!(profile.reconcile_removed_with(&closed).is_err());
     assert_eq!(fs::read(ledger).unwrap(), original);

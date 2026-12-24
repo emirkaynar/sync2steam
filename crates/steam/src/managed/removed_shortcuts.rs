@@ -1,58 +1,45 @@
 //! Steam's Remove Non-Steam Game leaves no record to remove through normal Apply.
 //! Only a successfully parsed, present document can establish absence.
-use std::{collections::BTreeSet, io};
+use std::io;
 
-use super::{ApplyOutcome, ManagedProfile, Plan, ownership::Ledger};
+use super::{
+    ApplyOutcome, ManagedProfile, Plan,
+    ownership::{Ledger, Resolution, ShortcutIndex},
+};
 use crate::{
     conflict, files,
-    shortcuts::{self, Document},
+    shortcuts::Document,
     transaction::{self, Edit, Target},
 };
 
 impl Ledger {
     /// Project the current Steam list without claiming a moved or edited shortcut was deleted.
     pub(super) fn exclude_removed(&mut self, document: &Document) -> io::Result<bool> {
-        let ids = document
-            .records
-            .iter()
-            .map(|record| shortcuts::app_id(record.fields()?))
-            .collect::<io::Result<BTreeSet<_>>>()?;
+        Ok(self.exclude_removed_indexed(&ShortcutIndex::new(Some(document))?))
+    }
+
+    pub(super) fn exclude_removed_indexed(&mut self, index: &ShortcutIndex<'_>) -> bool {
+        let preceding = self.entries.len();
+        self.entries
+            .retain(|_, binding| index.resolve(binding) != Resolution::Missing);
+        preceding != self.entries.len()
+    }
+
+    pub(super) fn retire_removed(&mut self, index: &ShortcutIndex<'_>) -> io::Result<bool> {
         let missing: Vec<_> = self
             .entries
-            .values()
-            .filter(|binding| !ids.contains(&binding.app_id))
-            .collect();
-        if missing.is_empty() {
-            return Ok(false);
-        }
-        let tokens: BTreeSet<_> = missing
             .iter()
-            .map(|binding| binding.token.as_str())
+            .filter(|(_, binding)| index.resolve(binding) == Resolution::Missing)
+            .map(|(source, _)| source.clone())
             .collect();
-        let titles: BTreeSet<_> = missing
-            .iter()
-            .map(|binding| binding.title.to_ascii_lowercase())
-            .collect();
-        for record in &document.records {
-            let fields = record.fields()?;
-            let options = shortcuts::text(fields, "LaunchOptions")?.unwrap_or_default();
-            if options
-                .split_ascii_whitespace()
-                .any(|arg| tokens.contains(arg.trim_matches('"')))
-            {
-                return Err(conflict(
-                    "managed shortcut launch marker appears on another record",
-                ));
-            }
-            if titles.contains(&shortcuts::title(fields)?.to_ascii_lowercase()) {
-                return Err(conflict(
-                    "a previously managed shortcut has a different Steam ID",
-                ));
-            }
+        for source in &missing {
+            let binding = self
+                .entries
+                .remove(source)
+                .expect("recorded missing binding");
+            self.retire_artwork(source, &binding)?;
         }
-        self.entries
-            .retain(|_, binding| ids.contains(&binding.app_id));
-        Ok(true)
+        Ok(self.prune_artwork_receipts(&index.ids()) || !missing.is_empty())
     }
 }
 
@@ -78,10 +65,8 @@ impl ManagedProfile {
         if plan.shortcuts_before.is_none() && !ledger.entries.is_empty() {
             return Err(conflict("Steam's shortcuts file is missing"));
         }
-        let removed = ledger.exclude_removed(&document)?;
-        for binding in ledger.entries.values() {
-            self.verify_binding(&document, binding)?;
-        }
+        let index = ShortcutIndex::new(plan.shortcuts_before.as_ref().map(|_| &document))?;
+        let removed = plan.shortcuts_before.is_some() && ledger.retire_removed(&index)?;
         if removed {
             plan.edits.push(Edit::new(
                 Target::Ledger,
@@ -89,6 +74,10 @@ impl ManagedProfile {
                 Some(transaction::encode(&ledger)?.into()),
             ));
             transaction::validate_edits(&plan.edits)?;
+        } else {
+            for binding in ledger.entries.values() {
+                index.resolve(binding).position()?;
+            }
         }
         Ok(plan)
     }

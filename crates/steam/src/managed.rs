@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -16,6 +16,7 @@ use crate::{
 };
 
 mod artwork_update;
+pub use artwork_update::ArtworkSlotState;
 mod backup_history;
 mod collection_preview;
 mod live_artwork;
@@ -37,6 +38,7 @@ pub use backup_history::{
 };
 pub use collection_preview::{CollectionUndoPlan, CollectionWritePlan};
 pub use live_artwork::{LiveArtworkChange, LiveArtworkPlan, ScheduledPortraitPlan};
+pub use ownership::ShortcutResolution;
 
 use collection_preview::{CollectionRequest, CollectionReview};
 
@@ -154,6 +156,7 @@ pub struct Plan {
     grid: Option<Vec<Identity>>,
     art_before: BTreeMap<Target, Option<Snapshot>>,
     scoped_bindings: Vec<(String, Option<String>, Option<String>)>,
+    blocked_shortcuts: BTreeSet<String>,
     art_prior_bytes: usize,
     portrait_after_bytes: usize,
     changes: Vec<PlannedChange>,

@@ -9,6 +9,19 @@ use crate::{
 use super::{ChangeRequest, Location, ManagedProfile, Plan, ownership::Binding};
 use std::io;
 
+pub(super) fn fresh_artwork_selection(art: &Artwork) -> bool {
+    art.expected.is_none()
+        && art.expected_clean.is_none()
+        && art.replacement.is_none()
+        && matches!(
+            &art.cues,
+            None | Some(CueArtwork::Prepared(ArtworkMetadata {
+                source: ArtworkSource::Cached { .. },
+                ..
+            }))
+        )
+}
+
 /// A verified external edit offered for replacement by one selected image.
 /// The approval covers the same file identity and contents seen during review.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -51,7 +64,7 @@ impl ManagedProfile {
     ) -> io::Result<()> {
         let owned = binding.art.get(&art.slot);
         let verified = super::artwork_update::verify_art(before, owned);
-        if verified.is_ok() {
+        if verified.is_ok() || before.is_none() && fresh_artwork_selection(art) {
             return if art.changed_approval.is_some() {
                 Err(conflict(
                     "The Steam image or selection changed after review. Select the image again to compare the latest version.",
@@ -62,24 +75,10 @@ impl ManagedProfile {
         }
 
         let replacement = match (plan.requested.as_slice(), before, owned, &art.cues) {
-            (
-                [ChangeRequest::RefreshArtwork { source_id, artwork }],
-                Some(current),
-                Some(_),
-                cues,
-            ) if artwork.len() == 1
-                && art.slot != ArtworkSlot::Icon
-                && art.expected.is_none()
-                && art.expected_clean.is_none()
-                && art.replacement.is_none()
-                && (cues.is_none()
-                    || matches!(
-                        cues,
-                        Some(CueArtwork::Prepared(ArtworkMetadata {
-                            source: ArtworkSource::Cached { .. },
-                            ..
-                        }))
-                    )) =>
+            ([ChangeRequest::RefreshArtwork { source_id, artwork }], Some(current), _, cues)
+                if artwork.len() == 1
+                    && art.slot != ArtworkSlot::Icon
+                    && fresh_artwork_selection(art) =>
             {
                 if current.bytes == art.bytes {
                     return Err(conflict(

@@ -4,20 +4,21 @@ use std::{
 };
 
 use super::{
-    ownership::{Ledger, validate_source},
+    ownership::{Ledger, Resolution, ShortcutIndex, validate_source},
     *,
 };
 use crate::shortcuts::Document;
 use crate::{
-    CollectionChange, CollectionNames, ShortcutCollectionError, ShortcutCollectionNames,
-    ShortcutCollectionScope,
-    collections::{CollectionFiles, Namespace, valid_store_key},
+    CollectionChange, CollectionNames, ShortcutCollectionError, ShortcutCollectionIntent,
+    ShortcutCollectionNames, ShortcutCollectionReview, ShortcutCollectionScope,
+    collections::{CollectionFiles, Namespace, ShortcutMembership, valid_store_key},
 };
 
 #[derive(Clone, Debug)]
 pub(super) enum CollectionRequest {
     Legacy(CollectionNames),
-    Shortcuts(ShortcutCollectionNames),
+    Shortcuts(ShortcutCollectionNames, ShortcutCollectionIntent),
+    Mixed(ShortcutCollectionNames, ShortcutCollectionIntent),
 }
 
 pub(super) fn collection_timestamp() -> io::Result<u64> {
@@ -80,6 +81,15 @@ pub(super) struct CollectionReview {
     pub(super) before: CollectionFiles,
     games: BTreeMap<u32, InstallStatus>,
     pub changes: Vec<CollectionChange>,
+    groups: Vec<ShortcutCollectionReview>,
+}
+
+impl Plan {
+    pub fn collection_groups(&self) -> &[ShortcutCollectionReview] {
+        self.collections
+            .as_ref()
+            .map_or(&[], |review| &review.groups)
+    }
 }
 
 impl CollectionReview {
@@ -235,12 +245,14 @@ impl ManagedProfile {
         ledger: &Ledger,
         document: &Document,
     ) -> io::Result<()> {
+        let index = ShortcutIndex::new(Some(document))?;
         for (_, binding) in ledger
             .entries
             .iter()
             .filter(|(id, _)| id.starts_with("epic:"))
         {
-            self.verify_binding(document, binding)?;
+            let row = index.resolve(binding).position()?;
+            self.verify_remove_fields(document.records[row].fields()?, binding)?;
         }
         Ok(())
     }
@@ -263,41 +275,56 @@ impl ManagedProfile {
         &self,
         plan: &mut Plan,
         ledger: &mut Ledger,
-        (previous, previous_document, document): (&Ledger, &Document, &Document),
-        names: &ShortcutCollectionNames,
+        (previous, previous_index, document): (&Ledger, &ShortcutIndex<'_>, &Document),
+        (names, intent): (&ShortcutCollectionNames, &ShortcutCollectionIntent),
         timestamp: u64,
     ) -> io::Result<()> {
         validate_store_collections(names)?;
-        let mut stores: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
-        let mut aggregate = BTreeSet::new();
-        for (projected, candidate, shortcuts) in [
-            (false, previous, previous_document),
-            (true, &*ledger, document),
-        ] {
-            for (source, binding) in &candidate.entries {
-                let mut projected_stores = store_key(source)
-                    .into_iter()
-                    .chain(
-                        names
-                            .links
-                            .get(source.as_str())
-                            .into_iter()
-                            .flatten()
-                            // Two independently managed shortcuts retain their own membership.
-                            .filter(|alternate| !candidate.entries.contains_key(alternate.as_str()))
-                            .filter_map(|alternate| store_key(alternate)),
-                    )
-                    .filter(|store| names.stores.contains_key(*store))
-                    .peekable();
-                if names.aggregate.is_some() || projected_stores.peek().is_some() {
-                    self.verify_binding(shortcuts, binding)?;
+        let projected = ShortcutIndex::new(Some(document))?;
+        let mut membership = ShortcutMembership {
+            snapshot_present: plan.shortcuts_before.is_some(),
+            ..ShortcutMembership::default()
+        };
+        for binding in previous.entries.values() {
+            match previous_index.resolve(binding) {
+                Resolution::Verified(_) => {
+                    membership.attributable.insert(binding.app_id);
                 }
-                if projected {
-                    aggregate.insert(binding.app_id);
-                    for store in projected_stores {
-                        stores.entry(store).or_default().insert(binding.app_id);
-                    }
+                Resolution::Missing => {
+                    membership.missing.insert(binding.app_id);
                 }
+                Resolution::Ambiguous | Resolution::Unreadable => {
+                    membership.unresolved.insert(binding.app_id);
+                }
+            }
+        }
+        for (source, binding) in &ledger.entries {
+            let id = binding.app_id;
+            if !matches!(projected.resolve(binding), Resolution::Verified(_)) {
+                membership.unresolved.insert(id);
+                continue;
+            }
+            if !membership.attributable.contains(&id) {
+                // A newly bound ID does not inherit prior collection claims.
+                membership.detached.insert(id);
+                membership.unresolved.remove(&id);
+            }
+            membership.aggregate.insert(id);
+            for store in store_key(source)
+                .into_iter()
+                .chain(
+                    names
+                        .links
+                        .get(source)
+                        .into_iter()
+                        .flatten()
+                        // Two independently managed shortcuts retain their own membership.
+                        .filter(|alternate| !ledger.entries.contains_key(alternate.as_str()))
+                        .filter_map(|alternate| store_key(alternate)),
+                )
+                .filter(|store| names.stores.contains_key(*store))
+            {
+                membership.stores.entry(store).or_default().insert(id);
             }
         }
         let all = |error| ShortcutCollectionError::scoped(ShortcutCollectionScope::All, error);
@@ -315,10 +342,11 @@ impl ManagedProfile {
             }
             Err(error) => return Err(all(error)),
         };
-        review.changes = namespace.plan_shortcut_collections(
+        (review.changes, review.groups) = namespace.plan_shortcut_collections(
+            &self.config,
             names,
-            &stores,
-            &aggregate,
+            intent,
+            &membership,
             ledger.collections.as_ref(),
         )?;
         self.stage_collection_review(plan, ledger, &namespace, review)
@@ -353,6 +381,7 @@ impl ManagedProfile {
             before,
             games,
             changes: Vec::new(),
+            groups: Vec::new(),
         };
         Ok((namespace, review))
     }

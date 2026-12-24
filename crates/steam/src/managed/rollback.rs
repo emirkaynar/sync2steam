@@ -39,6 +39,29 @@ impl RollbackPlan {
 }
 
 impl ManagedProfile {
+    pub(crate) fn verify_collection_rollback_preimage(
+        &self,
+        namespace: u32,
+        bytes: &[u8],
+        before: Option<&[u8]>,
+        after: &[u8],
+    ) -> io::Result<()> {
+        let before = before.map(|bytes| self.parse_ledger(bytes)).transpose()?;
+        let before = before
+            .as_ref()
+            .and_then(|ledger| ledger.collections.as_ref());
+        let after = self.parse_ledger(after)?;
+        if before == after.collections.as_ref() {
+            return Err(conflict(
+                "a collection repair has no ownership change to reverse",
+            ));
+        }
+        if let Some(before) = before {
+            crate::collections::Namespace::verify_rollback_preimage(namespace, bytes, before)?;
+        }
+        Ok(())
+    }
+
     pub fn preview_rollback(&self, id: &str) -> io::Result<RollbackPlan> {
         self.prepare_reviewed_rollback(id, collection_timestamp()?)
             .map(|(plan, _, _)| plan)

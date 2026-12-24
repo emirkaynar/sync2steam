@@ -10,6 +10,7 @@ use crate::{
 };
 
 mod backup_rollback;
+mod collection_repair;
 mod reclaim;
 mod simple_apply;
 mod steam_deletions;
@@ -937,7 +938,7 @@ fn status_refresh_keeps_shortcut_identity_and_retains_color_for_recovery() {
 }
 
 #[test]
-fn unowned_title_and_alternate_artwork_extensions_block_new_bindings() {
+fn foreign_title_blocks_add_but_foreign_hero_is_preserved_without_claiming_it() {
     let fixture = fixture();
     foreign_record(&fixture.profile, "synthetic GAME");
     assert!(
@@ -951,11 +952,21 @@ fn unowned_title_and_alternate_artwork_extensions_block_new_bindings() {
     let grid = fixture.profile.config.join("grid");
     fs::create_dir(&grid).unwrap();
     fs::write(grid.join(format!("{id}_HERO.JPG")), b"foreign bytes").unwrap();
+    let add = upsert(&fixture);
     assert!(
-        fixture
-            .profile
-            .preview(&[ChangeRequest::Upsert(fixture.desired.clone())])
-            .is_err()
+        add.warnings()
+            .iter()
+            .any(|warning| warning.contains("Hero"))
+    );
+    fixture.profile.apply_with(&add, &closed).unwrap();
+    assert_eq!(
+        fs::read(grid.join(format!("{id}_HERO.JPG"))).unwrap(),
+        b"foreign bytes"
+    );
+    assert!(
+        !fixture.profile.managed().unwrap()[0]
+            .artwork
+            .contains_key(&ArtworkSlot::Hero)
     );
 }
 
@@ -1122,9 +1133,13 @@ fn recovers_replacefile_failure_only_with_verified_displaced_original() {
     let original = transaction::read(profile, &Target::Shortcuts)
         .unwrap()
         .unwrap();
-    let mut changed = fixture.desired.clone();
-    changed.title = "New shortcut name".into();
-    let updated = profile.preview(&[ChangeRequest::Upsert(changed)]).unwrap();
+    let updated = profile
+        .preview(&[ChangeRequest::Rename {
+            source_id: fixture.desired.source_id.clone(),
+            old_title: fixture.desired.title.clone(),
+            title: "New shortcut name".into(),
+        }])
+        .unwrap();
     let stage_path = |recovery: &RecoveryPlan| {
         profile
             .config
@@ -2006,8 +2021,15 @@ fn owned_fallback_tracks_committed_title_and_only_removes_unchanged_bytes() {
     let original = fs::read(&grid).unwrap();
 
     fixture.desired.artwork.clear();
-    fixture.desired.title = "Renamed Game".into();
-    let renamed = upsert(&fixture);
+    let old_title = std::mem::replace(&mut fixture.desired.title, "Renamed Game".into());
+    let renamed = fixture
+        .profile
+        .preview(&[ChangeRequest::Rename {
+            source_id: fixture.desired.source_id.clone(),
+            old_title,
+            title: fixture.desired.title.clone(),
+        }])
+        .unwrap();
     let profile = &fixture.profile;
     profile.apply_with(&renamed, &closed).unwrap();
     let published = fs::read(&grid).unwrap();
@@ -2342,3 +2364,5 @@ fn changed_managed_artwork_requires_exact_manual_approval() {
     };
     assert_eq!(fs::read(logo.path(profile)).unwrap(), external);
 }
+
+mod sync_measurements;

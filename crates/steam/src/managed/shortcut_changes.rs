@@ -20,7 +20,7 @@ use super::{
 impl ManagedProfile {
     pub(super) fn upsert(
         &self,
-        desired: &DesiredShortcut,
+        (desired, position): (&DesiredShortcut, Option<usize>),
         ledger: &mut Ledger,
         document: &mut Document,
         plan: &mut Plan,
@@ -36,7 +36,7 @@ impl ManagedProfile {
         }
 
         let existing = ledger.entries.get(&desired.source_id);
-        if existing.is_none_or(|binding| !binding.title.eq_ignore_ascii_case(&desired.title))
+        if existing.is_none()
             && document
                 .list()?
                 .iter()
@@ -47,12 +47,11 @@ impl ManagedProfile {
             ));
         }
         let mut reclaimed_original = None;
-        let (mut binding, old_fields, position) = if let Some(binding) = existing {
-            let position = self.verify_binding(document, binding)?;
+        let mut blocked_slots = BTreeSet::new();
+        let (mut binding, old_fields) = if let Some(position) = position {
             (
-                binding.clone(),
+                existing.expect("verified binding").clone(),
                 document.records[position].fields()?.to_vec(),
-                Some(position),
             )
         } else {
             validate_token(&desired.token)?;
@@ -82,7 +81,10 @@ impl ManagedProfile {
             }
             let dispatcher = path_text(&dispatcher)?;
             let app_id = candidate_app_id(&quote(&dispatcher), &desired.title);
-            if document.record(app_id)?.is_some() {
+            if super::ownership::ShortcutIndex::new(Some(document))?
+                .ids()
+                .contains(&app_id)
+            {
                 return Err(conflict(
                     "shortcut ID collides with an existing record; choose a different title",
                 ));
@@ -104,15 +106,14 @@ impl ManagedProfile {
                 color_original: None,
             };
             self.verify_unique_marker(document, &binding, None)?;
-            reclaimed_original =
-                self.reclaim_artwork(desired, &mut binding, plan, artwork_index)?;
-            (binding, default_fields(app_id), None)
+            (reclaimed_original, blocked_slots) =
+                self.reclaim_artwork(desired, &mut binding, plan, artwork_index, ledger)?;
+            (binding, default_fields(app_id))
         };
 
         let mut slots = BTreeSet::new();
         let before_edits = plan.edits.len();
-        let renamed = binding.title != desired.title;
-        binding.title.clone_from(&desired.title);
+        let previous_status = binding.status;
         binding.status = desired.status;
         let grayscale = plan.grayscale
             && if desired.retain_portrait_mode {
@@ -124,6 +125,9 @@ impl ManagedProfile {
         for art in &desired.artwork {
             if !slots.insert(art.slot) {
                 return Err(invalid("multiple assets were specified for one slot"));
+            }
+            if blocked_slots.contains(&art.slot) {
+                continue;
             }
             if position.is_none()
                 && matches!(&art.cues, Some(crate::artwork::CueArtwork::Fallback(..)))
@@ -150,7 +154,7 @@ impl ManagedProfile {
                 continue;
             }
             let (target, before) = self.art_at(binding.app_id, art.slot, plan, artwork_index)?;
-            verify_art(before.as_ref(), binding.art.get(&art.slot))?;
+            self.verify_selected_artwork(plan, &binding, art, before.as_ref())?;
             if before.as_ref().map(|file| file.bytes.as_ref()) != Some(art.bytes.as_ref()) {
                 plan.edits
                     .push(Edit::new(target, before, Some(art.bytes.clone())));
@@ -163,30 +167,7 @@ impl ManagedProfile {
                 },
             );
         }
-        if !portrait_selected
-            && !binding.art.contains_key(&ArtworkSlot::Portrait)
-            && let Some(original) = &reclaimed_original
-        {
-            let restored = crate::Artwork {
-                slot: ArtworkSlot::Portrait,
-                bytes: original.bytes.clone(),
-                portrait_grayscale: None,
-                cues: None,
-                expected: None,
-                expected_clean: None,
-                replacement: None,
-                changed_approval: None,
-            };
-            self.plan_portrait_mode(
-                &mut binding,
-                Some(&restored),
-                grayscale,
-                plan,
-                artwork_index,
-            )?;
-        } else if !portrait_selected
-            && !(renamed && self.rename_fallback(&mut binding, plan, artwork_index)?)
-        {
+        if !portrait_selected && !blocked_slots.contains(&ArtworkSlot::Portrait) {
             self.plan_portrait_mode(&mut binding, None, grayscale, plan, artwork_index)?;
         }
         if position.is_none() {
@@ -194,7 +175,16 @@ impl ManagedProfile {
         }
 
         let mut fields = old_fields.clone();
-        write_binding(&mut fields, self, &binding)?;
+        if position.is_none() {
+            write_binding(&mut fields, self, &binding)?;
+        } else {
+            if previous_status != binding.status {
+                write_status_tag(&mut fields, binding.status)?;
+            }
+            if slots.contains(&ArtworkSlot::Icon) && binding.art.contains_key(&ArtworkSlot::Icon) {
+                shortcuts::set(&mut fields, "icon", Value::Text(binding.icon(self)?));
+            }
+        }
         let artwork_changes = plan.edits[before_edits..]
             .iter()
             .filter(|edit| matches!(edit.target, Target::Art { .. }))
@@ -210,15 +200,18 @@ impl ManagedProfile {
             document.add(fields)?;
             ChangeKind::Add
         };
-        plan.changes
-            .push(binding.change(&desired.source_id, kind, artwork_changes));
+        let mut change = binding.change(&desired.source_id, kind, artwork_changes);
+        if position.is_some() {
+            change.title = shortcuts::title(&old_fields)?.into();
+        }
+        plan.changes.push(change);
         ledger.entries.insert(desired.source_id.clone(), binding);
         Ok(())
     }
 
     pub(super) fn refresh_status(
         &self,
-        source_id: &str,
+        (source_id, position): (&str, usize),
         (status, update_portrait): (InstallStatus, bool),
         ledger: &mut Ledger,
         document: &mut Document,
@@ -229,7 +222,6 @@ impl ManagedProfile {
             .entries
             .get_mut(source_id)
             .ok_or_else(|| invalid("the selected source has no managed binding"))?;
-        let position = self.verify_binding(document, binding)?;
         let changed = binding.status != status;
         binding.status = status;
         let before = plan.edits.len();
@@ -284,7 +276,7 @@ impl ManagedProfile {
 
     pub(super) fn rename(
         &self,
-        source_id: &str,
+        (source_id, position): (&str, usize),
         (old_title, title): (&str, &str),
         ledger: &mut Ledger,
         document: &mut Document,
@@ -300,8 +292,9 @@ impl ManagedProfile {
             .entries
             .get_mut(source_id)
             .ok_or_else(|| invalid("the selected source has no managed binding"))?;
-        let position = self.verify_binding(document, binding)?;
-        if binding.title != old_title || title == old_title {
+        if shortcuts::title(document.records[position].fields()?)? != old_title
+            || title == old_title
+        {
             return Err(conflict("the shortcut name changed since it was selected"));
         }
         if document.list()?.iter().any(|shortcut| {
@@ -324,7 +317,7 @@ impl ManagedProfile {
 
     pub(super) fn remove(
         &self,
-        source_id: &str,
+        (source_id, position): (&str, usize),
         ledger: &mut Ledger,
         document: &mut Document,
         plan: &mut Plan,
@@ -334,7 +327,7 @@ impl ManagedProfile {
             .entries
             .remove(source_id)
             .ok_or_else(|| invalid("the selected source has no managed binding"))?;
-        let position = self.verify_binding(document, &binding)?;
+        self.verify_remove_fields(document.records[position].fields()?, &binding)?;
         for (slot, art) in &binding.art {
             let (target, file) = self.art_at(binding.app_id, *slot, plan, artwork_index)?;
             verify_art(file.as_ref(), Some(art))?;

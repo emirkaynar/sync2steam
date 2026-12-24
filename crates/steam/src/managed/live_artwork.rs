@@ -258,7 +258,7 @@ impl ManagedProfile {
             .find(|edit| edit.target == Target::Ledger)
             .filter(|edit| edit.before == plan.state_before && edit.before.is_some())
             .and_then(|edit| edit.after.as_deref())
-            .ok_or_else(|| invalid("live artwork requires a verified ownership update"))?;
+            .ok_or_else(|| conflict("Close Steam before restoring the same cleared artwork"))?;
         let next = self.parse_ledger(ledger)?;
         let mut expected = prior;
         let sources: BTreeMap<_, _> = plan
@@ -290,10 +290,22 @@ impl ManagedProfile {
             if matches!(edit.target, Target::OriginalPortrait { .. }) {
                 binding.color_original = digest;
             } else if let Some(digest) = digest {
-                let metadata = next
+                let updated = next
                     .entries
                     .get(source_id.as_str())
-                    .and_then(|binding| binding.art.get(&slot))
+                    .ok_or_else(|| conflict("the reviewed shortcut is no longer managed"))?;
+                if slot == ArtworkSlot::Portrait
+                    && edit.before.is_none()
+                    && plan.art_before.get(&Target::OriginalPortrait { app_id }) == Some(&None)
+                    && updated.color_original.is_none()
+                {
+                    // A freshly selected image can fill a cleared slot whose
+                    // old private original is also gone.
+                    binding.color_original = None;
+                }
+                let metadata = updated
+                    .art
+                    .get(&slot)
                     .and_then(|owned| owned.metadata.clone());
                 binding.art.insert(slot, OwnedArt { digest, metadata });
             } else if slot == ArtworkSlot::Portrait
@@ -521,7 +533,8 @@ impl ManagedProfile {
             let binding = bindings.get(app_id).ok_or_else(|| {
                 conflict("the live artwork backup has no managed shortcut binding")
             })?;
-            self.verify_binding(&document, binding)?;
+            let row = self.verify_binding(&document, binding)?;
+            self.verify_remove_fields(document.records[row].fields()?, binding)?;
         }
         Ok(())
     }

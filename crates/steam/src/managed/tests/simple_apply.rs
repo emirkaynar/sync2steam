@@ -38,7 +38,6 @@ fn reviewed_rename_preserves_identity_and_rejects_title_conflicts() {
     };
     for request in [
         request(&binding.title, "already USED"),
-        request("Stale name", "New name"),
         request(&binding.title, "Invalid\nname"),
     ] {
         assert!(
@@ -47,6 +46,14 @@ fn reviewed_rename_preserves_identity_and_rejects_title_conflicts() {
                 .is_err()
         );
     }
+    let stale = profile
+        .preview_add_remove(&[request("Stale name", "New name")], false, &names)
+        .unwrap();
+    assert_eq!(
+        stale.blocked_shortcuts().collect::<Vec<_>>(),
+        [binding.source_id.as_str()]
+    );
+    assert!(stale.changes().is_empty());
     let mut expected = binding.clone();
     expected.title = "Renamed game".into();
     let plan = profile
@@ -98,7 +105,7 @@ fn add_remove_renames_existing_epic_and_preserves_legacy_and_manual_collection_d
     added.token = "abcd_0123456789abce".into();
     let names = ShortcutCollectionNames::default();
     let review = profile
-        .preview_add_remove(
+        .preview_add_remove_with_collection_intent(
             &[
                 ChangeRequest::Upsert(added),
                 ChangeRequest::Remove {
@@ -107,6 +114,10 @@ fn add_remove_renames_existing_epic_and_preserves_legacy_and_manual_collection_d
             ],
             false,
             &names,
+            &crate::ShortcutCollectionIntent {
+                rename: BTreeSet::from([crate::ShortcutCollectionScope::Store("epic".into())]),
+                ..Default::default()
+            },
         )
         .unwrap();
     let added_id = review.changes()[0].app_id;
@@ -139,12 +150,19 @@ fn add_remove_renames_existing_epic_and_preserves_legacy_and_manual_collection_d
     let no_shortcuts = profile.preview_add_remove(&[], false, &rename).unwrap();
     assert!(no_shortcuts.files().is_empty());
     let removal = profile
-        .preview_add_remove(
+        .preview_add_remove_with_collection_intent(
             &[ChangeRequest::Remove {
                 source_id: "epic:namespace:another:artifact".into(),
             }],
             false,
             &rename,
+            &crate::ShortcutCollectionIntent {
+                rename: BTreeSet::from([
+                    crate::ShortcutCollectionScope::Store("epic".into()),
+                    crate::ShortcutCollectionScope::Aggregate,
+                ]),
+                ..Default::default()
+            },
         )
         .unwrap();
     profile.apply_with(&removal, &closed).unwrap();

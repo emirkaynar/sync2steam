@@ -95,6 +95,7 @@ impl Document {
             .collect()
     }
 
+    #[cfg(test)]
     pub(crate) fn record(&self, id: u32) -> io::Result<Option<usize>> {
         for (position, record) in self.records.iter().enumerate() {
             if app_id(record.fields()?)? == id {

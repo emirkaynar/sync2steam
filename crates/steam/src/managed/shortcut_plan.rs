@@ -1,20 +1,24 @@
-use std::{collections::BTreeMap, io, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::Path,
+};
 
 use crate::{
-    CollectionChange, CollectionNames, ShortcutCollectionNames,
+    CollectionChange, CollectionNames, ShortcutCollectionIntent, ShortcutCollectionNames,
     artwork::ArtworkSlot,
     conflict,
     files::{self, Identity, Snapshot},
     invalid,
-    shortcuts::Document,
+    shortcuts::{self, Document},
     transaction::{self, Edit, Target},
 };
 
 use super::{
-    ChangeKind, ChangeRequest, InstallStatus, MAX_ART_BYTES, MAX_BATCH, ManagedProfile, Plan,
-    PlannedChange, SharedPlanState,
+    ChangeRequest, InstallStatus, MAX_ART_BYTES, MAX_BATCH, ManagedProfile, Plan, PlannedChange,
+    SharedPlanState,
     collection_preview::{CollectionRequest, collection_timestamp},
-    ownership::{Ledger, validate_source},
+    ownership::{Ledger, Resolution, ShortcutIndex, validate_source},
 };
 
 impl Plan {
@@ -50,6 +54,11 @@ impl Plan {
 
     pub fn changes(&self) -> &[PlannedChange] {
         &self.changes
+    }
+
+    /// Requests excluded because the current Steam binding could not be verified.
+    pub fn blocked_shortcuts(&self) -> impl Iterator<Item = &str> {
+        self.blocked_shortcuts.iter().map(String::as_str)
     }
     pub fn collection_changes(&self) -> &[CollectionChange] {
         self.collections
@@ -185,6 +194,7 @@ impl Plan {
             &self.warnings,
             before,
             edits,
+            &self.blocked_shortcuts,
         );
         files::hash(format!("{scope:?}").as_bytes())
     }
@@ -215,6 +225,21 @@ impl ManagedProfile {
         grayscale: bool,
         names: &ShortcutCollectionNames,
     ) -> io::Result<Plan> {
+        self.preview_add_remove_with_collection_intent(
+            requested,
+            grayscale,
+            names,
+            &ShortcutCollectionIntent::default(),
+        )
+    }
+
+    pub fn preview_add_remove_with_collection_intent(
+        &self,
+        requested: &[ChangeRequest],
+        grayscale: bool,
+        names: &ShortcutCollectionNames,
+        intent: &ShortcutCollectionIntent,
+    ) -> io::Result<Plan> {
         if requested.iter().any(|request| {
             !matches!(
                 request,
@@ -229,10 +254,25 @@ impl ManagedProfile {
             ));
         }
         let collections = (
-            CollectionRequest::Shortcuts(names.clone()),
+            CollectionRequest::Shortcuts(names.clone(), intent.clone()),
             collection_timestamp()?,
         );
         self.preview_at(requested, grayscale, Some(&collections), &BTreeMap::new())
+    }
+
+    pub fn preview_unified_with_shortcut_collections(
+        &self,
+        requested: &[ChangeRequest],
+        grayscale: bool,
+        names: &ShortcutCollectionNames,
+        intent: &ShortcutCollectionIntent,
+        confirmed: &BTreeMap<&str, InstallStatus>,
+    ) -> io::Result<Plan> {
+        let collections = (
+            CollectionRequest::Mixed(names.clone(), intent.clone()),
+            collection_timestamp()?,
+        );
+        self.preview_at(requested, grayscale, Some(&collections), confirmed)
     }
 
     /// Review shortcut requests and optional collections against the projected library.
@@ -274,12 +314,25 @@ impl ManagedProfile {
         requested: &[ChangeRequest],
         grayscale: bool,
     ) -> io::Result<(Plan, Ledger, Document)> {
+        self.prepare_inputs_with_grid(requested, grayscale, true)
+    }
+
+    pub(super) fn prepare_inputs_with_grid(
+        &self,
+        requested: &[ChangeRequest],
+        grayscale: bool,
+        read_grid: bool,
+    ) -> io::Result<(Plan, Ledger, Document)> {
         let state_before = transaction::read(self, &Target::Ledger)?;
         let state_directories = files::existing_identities(&self.state)?;
         let shortcuts_before = transaction::read(self, &Target::Shortcuts)?;
         let ledger = self.ledger(state_before.as_ref())?;
         let document = Document::read(shortcuts_before.as_ref().map(|file| file.bytes.as_ref()))?;
-        let grid = self.grid_identity()?;
+        let grid = if read_grid {
+            self.grid_identity()?
+        } else {
+            None
+        };
         let plan = Plan {
             backup_update: None,
             location: self.location.clone(),
@@ -297,6 +350,7 @@ impl ManagedProfile {
             grid,
             art_before: BTreeMap::new(),
             scoped_bindings: Vec::new(),
+            blocked_shortcuts: Default::default(),
             art_prior_bytes: 0,
             portrait_after_bytes: 0,
             changes: Vec::new(),
@@ -317,8 +371,8 @@ impl ManagedProfile {
         if requested.len() > 2 * MAX_BATCH {
             return Err(invalid("too many shortcuts in one reviewed batch"));
         }
-        let (mut plan, mut previous, previous_document) =
-            self.prepare_inputs(requested, grayscale)?;
+        let (mut plan, previous, previous_document) = self.prepare_inputs(requested, grayscale)?;
+        let index = ShortcutIndex::new(plan.shortcuts_before.as_ref().map(|_| &previous_document))?;
         // A removal may have been observed while Steam was open. Carry it through a
         // reviewed closed-client Apply, never through live or scheduled artwork.
         let shortcut_review = collections.is_some()
@@ -330,26 +384,26 @@ impl ManagedProfile {
                         | ChangeRequest::Rename { .. }
                 )
             });
-        let removed = shortcut_review
-            && plan.shortcuts_before.is_some()
-            && previous.exclude_removed(&previous_document)?;
-        if removed {
-            for binding in previous.entries.values() {
-                self.verify_binding(&previous_document, binding)?;
-            }
-        }
         let mut ledger = previous.clone();
+        if shortcut_review && plan.shortcuts_before.is_some() {
+            ledger.retire_removed(&index)?;
+        }
         let mut document = previous_document.clone();
-        let artwork_index = self.grid_index()?;
+        let artwork_index = if requested.is_empty() {
+            Default::default()
+        } else {
+            self.grid_index()?
+        };
 
         if matches!(collections, Some((CollectionRequest::Legacy(_), _))) {
-            self.verify_collection_bindings(&previous, &previous_document)?;
+            self.verify_collection_bindings(&ledger, &previous_document)?;
         }
         const STATUS_REQUEST: u8 = 0b01;
         const ARTWORK_REQUEST: u8 = 0b10;
         const EXCLUSIVE_REQUEST: u8 = STATUS_REQUEST | ARTWORK_REQUEST;
         let mut seen = BTreeMap::<&str, u8>::new();
         let mut statuses = BTreeMap::new();
+        let mut positions = BTreeMap::new();
         let mut art_bytes = 0usize;
         for request in requested {
             let (source_id, kind) = match request {
@@ -371,6 +425,35 @@ impl ManagedProfile {
                 return Err(invalid("multiple changes refer to the same source"));
             }
             *kinds |= kind;
+            if let Some(binding) = previous.entries.get(source_id) {
+                let resolution = index.resolve(binding);
+                if let Resolution::Verified(position) = resolution {
+                    positions.insert(source_id.as_str(), position);
+                }
+                let reason = match (resolution, request) {
+                    (Resolution::Verified(position), ChangeRequest::Rename { old_title, .. })
+                        if shortcuts::title(previous_document.records[position].fields()?)?
+                            != old_title =>
+                    {
+                        Some("the Steam title changed since this rename was selected")
+                    }
+                    (Resolution::Verified(_), _)
+                    | (Resolution::Missing, ChangeRequest::Upsert(_)) => None,
+                    (Resolution::Missing, _) => Some("the managed shortcut is missing"),
+                    (Resolution::Ambiguous, _) => Some("the shortcut identity is ambiguous"),
+                    (Resolution::Unreadable, _) => {
+                        Some("the Steam shortcuts file could not be verified")
+                    }
+                };
+                if let Some(reason) = reason
+                    && plan.blocked_shortcuts.insert(source_id.clone())
+                {
+                    plan.warnings
+                        .push(format!("Skipped {}. {reason}.", binding.title));
+                }
+            } else if plan.shortcuts_before.is_none() && !previous.entries.is_empty() {
+                return Err(conflict("Steam's shortcuts file is missing"));
+            }
             let artwork = match request {
                 ChangeRequest::Upsert(desired) => &desired.artwork[..],
                 ChangeRequest::RefreshArtwork { artwork, .. } => &artwork[..],
@@ -395,11 +478,71 @@ impl ManagedProfile {
         if seen.len() > MAX_BATCH {
             return Err(invalid("too many shortcuts in one reviewed batch"));
         }
+        if matches!(collections, Some((CollectionRequest::Shortcuts(..), _))) {
+            let has_add_remove = requested.iter().any(|request| match request {
+                ChangeRequest::Upsert(desired) => {
+                    !plan.blocked_shortcuts.contains(&desired.source_id)
+                        && !positions.contains_key(desired.source_id.as_str())
+                }
+                ChangeRequest::Remove { source_id } => {
+                    !plan.blocked_shortcuts.contains(source_id)
+                        && positions.contains_key(source_id.as_str())
+                }
+                _ => false,
+            });
+            if !has_add_remove {
+                let excluded_add_remove = requested.iter().any(|request| match request {
+                    ChangeRequest::Upsert(desired) => {
+                        plan.blocked_shortcuts.contains(&desired.source_id)
+                    }
+                    ChangeRequest::Remove { source_id } => {
+                        plan.blocked_shortcuts.contains(source_id)
+                    }
+                    _ => false,
+                });
+                for request in requested {
+                    if let ChangeRequest::RefreshArtwork { source_id, artwork } = request
+                        && artwork.iter().any(|art| art.slot == ArtworkSlot::Icon)
+                        && !plan.blocked_shortcuts.contains(source_id)
+                    {
+                        if !excluded_add_remove {
+                            return Err(invalid(
+                                "pending icons require adding or removing a shortcut",
+                            ));
+                        }
+                        plan.blocked_shortcuts.insert(source_id.clone());
+                        plan.warnings.push(
+                            "Kept a pending icon because the shortcut addition or removal was excluded.".into()
+                        );
+                    }
+                }
+            }
+        }
+        let mut removed_positions = BTreeSet::new();
         for request in requested {
+            let source_id = match request {
+                ChangeRequest::Upsert(desired) => &desired.source_id,
+                ChangeRequest::Remove { source_id }
+                | ChangeRequest::Rename { source_id, .. }
+                | ChangeRequest::RefreshStatus { source_id, .. }
+                | ChangeRequest::RefreshStatusTag { source_id, .. }
+                | ChangeRequest::RefreshArtwork { source_id, .. } => source_id,
+            };
+            if plan.blocked_shortcuts.contains(source_id) {
+                continue;
+            }
+            let original_position = positions.get(source_id.as_str()).copied();
+            let position = original_position
+                .map(|position| position - removed_positions.range(..position).count());
+            let existing = || {
+                position
+                    .map(|position| (source_id.as_str(), position))
+                    .ok_or_else(|| invalid("the selected source has no managed binding"))
+            };
             match request {
                 ChangeRequest::Upsert(desired) => {
                     self.upsert(
-                        desired,
+                        (desired, position),
                         &mut ledger,
                         &mut document,
                         &mut plan,
@@ -408,20 +551,19 @@ impl ManagedProfile {
                 }
                 ChangeRequest::Remove { source_id } => {
                     self.remove(
-                        source_id,
+                        existing()?,
                         &mut ledger,
                         &mut document,
                         &mut plan,
                         &artwork_index,
                     )?;
+                    removed_positions.insert(positions[source_id.as_str()]);
                 }
                 ChangeRequest::Rename {
-                    source_id,
-                    old_title,
-                    title,
+                    old_title, title, ..
                 } => {
                     self.rename(
-                        source_id,
+                        existing()?,
                         (old_title, title),
                         &mut ledger,
                         &mut document,
@@ -432,7 +574,7 @@ impl ManagedProfile {
                 ChangeRequest::RefreshStatus { source_id, status } => {
                     if seen[source_id.as_str()] == STATUS_REQUEST {
                         self.refresh_status(
-                            source_id,
+                            existing()?,
                             (*status, true),
                             &mut ledger,
                             &mut document,
@@ -441,9 +583,9 @@ impl ManagedProfile {
                         )?;
                     }
                 }
-                ChangeRequest::RefreshStatusTag { source_id, status } => {
+                ChangeRequest::RefreshStatusTag { status, .. } => {
                     self.refresh_status(
-                        source_id,
+                        existing()?,
                         (*status, false),
                         &mut ledger,
                         &mut document,
@@ -470,26 +612,14 @@ impl ManagedProfile {
                     self.verify_collection_bindings(&ledger, &document)?;
                     self.stage_collections(&mut plan, &mut ledger, names, *timestamp, confirmed)?;
                 }
-                CollectionRequest::Shortcuts(names) => {
-                    let changed = plan
-                        .changes
-                        .iter()
-                        .any(|change| matches!(change.kind, ChangeKind::Add | ChangeKind::Remove));
-                    if !changed
-                        && requested
-                            .iter()
-                            .any(|request| matches!(request, ChangeRequest::RefreshArtwork { .. }))
-                    {
-                        return Err(invalid(
-                            "pending icons require adding or removing a shortcut",
-                        ));
-                    }
-                    if changed && (!names.stores.is_empty() || names.aggregate.is_some()) {
+                CollectionRequest::Shortcuts(names, intent)
+                | CollectionRequest::Mixed(names, intent) => {
+                    if !names.stores.is_empty() || names.aggregate.is_some() {
                         self.stage_shortcut_collections(
                             &mut plan,
                             &mut ledger,
-                            (&previous, &previous_document, &document),
-                            names,
+                            (&previous, &index, &document),
+                            (names, intent),
                             *timestamp,
                         )?;
                     }
@@ -515,7 +645,7 @@ impl ManagedProfile {
                 Some(document.encode()?.into()),
             ));
         }
-        if removed || ledger != previous {
+        if ledger != previous {
             // Re-adding a missing shortcut can reproduce its original binding exactly.
             let encoded = transaction::encode(&ledger)?;
             if plan

@@ -18,7 +18,8 @@ impl ManagedProfile {
             })
             .ok_or_else(|| conflict("the backed up portrait has no managed binding"))?;
         let document = Document::read(shortcuts.as_ref().map(|file| file.bytes.as_ref()))?;
-        self.verify_binding(&document, binding)?;
+        let row = self.verify_binding(&document, binding)?;
+        self.verify_remove_fields(document.records[row].fields()?, binding)?;
         Ok(())
     }
 }
