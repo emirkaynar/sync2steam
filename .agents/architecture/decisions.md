@@ -46,7 +46,7 @@ The current-user state root is `%LOCALAPPDATA%\Sync2Steam`. Files beneath it are
 | `artwork/choices/`, `artwork/cache/` and `artwork/previews/` | Choices per product and slot, content-addressed selected or reusable assets, and bounded provider thumbnails. |
 | `steam/<root-digest>-<account>/` | Profile-scoped managed shortcut ledger, write lock, active journal and immutable backup batches under `backups/`. The transaction verifies both Steam and application state after-images. |
 
-Existing profile bindings preserve shortcut identity and the original dispatcher. Keep the executable at its published path. Conflicting after-images stop recovery or latest-backup restore and retain their journal or backup for review. A manual shortcut is available when automatic writing cannot be used. Library Apply can maintain the configured store and aggregate collections during the closed-client shortcut transaction. The adapter checks ownership and preserves manual members. Scheduled portrait updates have a separate write scope.
+Bind ordinary sync to the current Steam profile and verified shortcut identity. Treat a user edit since the previous sync as input to the next review. Track contributions by shortcut field, collection member and artwork slot. Refuse stale writes where evidence changed after review. Retain strict backup, recovery and historical rollback checks independently of normal membership repair. See the [Steam and artwork contract](steam-and-artwork.md).
 
 ## Direct dependencies
 
