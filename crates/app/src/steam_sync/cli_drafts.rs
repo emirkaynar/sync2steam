@@ -622,6 +622,34 @@ mod tests {
     }
 
     #[test]
+    fn missing_removal_stays_pending_without_planning_a_write() {
+        let (_root, workspace, settings) = fixture();
+        let missing = "epic:fixture:catalog:missing";
+        let draft = LibraryDraft {
+            removals: BTreeSet::from([missing.into()]),
+            ..Default::default()
+        };
+        workspace
+            .replace_library_draft(&settings, 42, &LibraryDraft::default(), &draft)
+            .unwrap();
+        let review = workspace
+            .preview_library_changes(&settings, 42, &draft)
+            .unwrap();
+        assert!(review.changes.is_empty());
+        assert!(review.files.is_empty());
+        assert!(
+            review
+                .warnings
+                .iter()
+                .any(|warning| warning.contains(missing))
+        );
+        assert_eq!(review.unified.unwrap().remaining, draft);
+        assert_eq!(workspace.library_draft(&settings, 42).unwrap(), draft);
+    }
+
+    // Seeding the healthy shortcut requires the Windows managed writer.
+    #[cfg(windows)]
+    #[test]
     fn mixed_review_keeps_the_missing_removal_pending() {
         let (_root, workspace, settings) = fixture();
         let planner = workspace.planner(&settings, 42).unwrap();
