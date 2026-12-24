@@ -69,6 +69,7 @@ impl Sources {
         #[cfg(not(windows))]
         let _ = gog;
         let state = |id: &str| observed.get(id).copied().unwrap_or(Unknown);
+        let mut links = BTreeMap::new();
         let modes = sources
             .iter()
             .map(|source| {
@@ -77,14 +78,16 @@ impl Sources {
                     .get(source)
                     .filter(|link| !managed.contains(link.other.as_str()))
                 {
-                    selected_mode(
-                        copies,
-                        [
-                            (source.as_str(), state(source)),
-                            (&link.other, state(&link.other)),
-                        ],
-                        link.pin.as_deref(),
-                    )
+                    let pair = [
+                        (source.as_str(), state(source)),
+                        (&*link.other, state(&link.other)),
+                    ];
+                    let launch = selected_launch(copies, pair, link.pin.as_deref());
+                    links.insert(
+                        source.clone(),
+                        (link.other.clone(), launch.map(str::to_owned)),
+                    );
+                    selected_mode(copies, pair, link.pin.as_deref())
                 } else {
                     grayscale(state(source))
                 };
@@ -95,6 +98,7 @@ impl Sources {
             sources: self.clone(),
             observed,
             modes,
+            links,
         }
     }
 }
@@ -133,6 +137,7 @@ pub(crate) struct Evidence {
     sources: Sources,
     observed: BTreeMap<String, InstallationState>,
     pub modes: BTreeMap<String, Option<bool>>,
+    pub links: BTreeMap<String, (String, Option<String>)>,
 }
 
 impl Evidence {
@@ -144,6 +149,10 @@ impl Evidence {
     #[cfg(windows)]
     pub(crate) fn confirms(&self, fresh: &Self) -> bool {
         self.sources == fresh.sources
+            && fresh
+                .modes
+                .keys()
+                .all(|id| self.links.get(id) == fresh.links.get(id))
             && fresh
                 .observed
                 .iter()
@@ -161,6 +170,36 @@ fn grayscale(status: InstallationState) -> Option<bool> {
         NotInstalled => Some(true),
         Installing | Unknown => None,
     }
+}
+
+fn selected_launch<'a>(
+    preferences: &CopyPreferences,
+    copies: [(&'a str, InstallationState); 2],
+    pin: Option<&str>,
+) -> Option<&'a str> {
+    if let Some(pin) = pin {
+        return copies.iter().find(|(id, _)| *id == pin).map(|(id, _)| *id);
+    }
+    // Resolve all combinations because a stable installation state can still
+    // leave the dispatch store ambiguous.
+    let choose = |mask: u8| {
+        let mut index = 0;
+        preferences
+            .preferred(copies.map(|(id, state)| {
+                let installed = grayscale(state).map_or(mask & (1 << index) != 0, |gray| !gray);
+                index += 1;
+                Candidate {
+                    id,
+                    installed,
+                    action: Some(()),
+                }
+            }))
+            .map(|candidate| candidate.id)
+    };
+    let first = choose(0)?;
+    (1..4)
+        .all(|mask| choose(mask) == Some(first))
+        .then_some(first)
 }
 
 fn selected_mode(
@@ -201,6 +240,26 @@ mod tests {
         const EPIC: &str = "epic:fixture:product:game";
         const GOG: &str = "gog:42";
         let mut preferences = CopyPreferences::default();
+        assert_eq!(
+            selected_launch(&preferences, [(EPIC, Installed), (GOG, Unknown)], None),
+            None
+        );
+        assert_eq!(
+            selected_launch(&preferences, [(EPIC, Installed), (GOG, NotInstalled)], None),
+            Some(EPIC)
+        );
+        assert_eq!(
+            selected_launch(
+                &preferences,
+                [(EPIC, Installed), (GOG, NotInstalled)],
+                Some(GOG)
+            ),
+            Some(GOG)
+        );
+        assert_eq!(
+            selected_launch(&preferences, [(EPIC, Installed), (GOG, Installed)], None),
+            Some(GOG)
+        );
         let mode = |preferences: &CopyPreferences, epic, gog, pin| {
             selected_mode(preferences, [(EPIC, epic), (GOG, gog)], pin)
         };

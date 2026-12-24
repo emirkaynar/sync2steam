@@ -36,6 +36,20 @@ pub(crate) enum Event {
         epic: usize,
     },
     #[cfg(all(windows, feature = "desktop"))]
+    ArtworkPublication {
+        elapsed_ms: u128,
+        updated: usize,
+        pending_icons: usize,
+        unresolved: usize,
+        changed: bool,
+        cached: usize,
+        current: usize,
+        kept: usize,
+        unavailable: usize,
+        deferred: usize,
+        failed: usize,
+    },
+    #[cfg(all(windows, feature = "desktop"))]
     IoFailure {
         stage: &'static str,
         kind: io::ErrorKind,
@@ -104,6 +118,43 @@ impl Display for Event {
                 f,
                 "Apply batch {index}/{total} | add={additions} remove={removals} GOG={gog} Epic={epic}"
             ),
+            #[cfg(all(windows, feature = "desktop"))]
+            Self::ArtworkPublication {
+                elapsed_ms,
+                updated,
+                pending_icons,
+                unresolved,
+                changed,
+                cached,
+                current,
+                kept,
+                unavailable,
+                deferred,
+                failed,
+            } => {
+                let status = if *changed || *cached > 0 {
+                    "Needs review"
+                } else if *unresolved > 0 || *pending_icons > 0 {
+                    "Partial"
+                } else {
+                    "Completed"
+                };
+                write!(
+                    f,
+                    "Publish artwork | {status} | updated={updated} pending_icons={pending_icons} unresolved={unresolved} cached={cached}"
+                )?;
+                write!(
+                    f,
+                    " current={current} kept={kept} unavailable={unavailable} deferred={deferred} failed={failed}"
+                )?;
+                if *changed {
+                    f.write_str(" | Reviewed Steam artwork changed")?;
+                }
+                if *cached > 0 {
+                    f.write_str(" | Cached artwork needs confirmation")?;
+                }
+                write!(f, " | {elapsed_ms} ms")
+            }
             #[cfg(all(windows, feature = "desktop"))]
             Self::IoFailure {
                 stage,
@@ -231,6 +282,18 @@ impl Display for Event {
 
 pub(crate) const UNKNOWN: &str = "Unclassified error (details withheld)";
 
+#[cfg(all(windows, feature = "desktop"))]
+pub(crate) fn artwork_conflict_reason(kind: sync2steam_steam::ArtworkConflictKind) -> &'static str {
+    match kind {
+        sync2steam_steam::ArtworkConflictKind::ForeignGrid => {
+            "Existing Steam artwork would be overwritten"
+        }
+        sync2steam_steam::ArtworkConflictKind::RetainedColorPortrait => {
+            "Retained color portrait could not be verified"
+        }
+    }
+}
+
 // Return constants only. Even an apparently familiar error can have a path,
 // title, credential or another log line appended to it.
 pub(crate) fn failure_reason(message: &str) -> &'static str {
@@ -259,6 +322,11 @@ pub(crate) fn failure_reason(message: &str) -> &'static str {
             "Shortcuts file changed"
         }
         "artwork changed after review" => "Steam artwork changed",
+        "A display title changed. Try Apply again." => "Display title changed",
+        "Artwork requires another batch."
+        | "reviewed artwork batch exceeds its size limit"
+        | "too many shortcuts in one reviewed batch" => "Reviewed batch exceeds its capacity",
+        "Select games to add or remove." => "No valid shortcut selection",
         "another transaction needs recovery"
         | "Open Settings → Advanced to recover the previous change." => {
             "Previous transaction needs recovery"
@@ -305,11 +373,18 @@ pub(crate) fn failure_reason(message: &str) -> &'static str {
 impl Workspace {
     #[cfg(all(windows, feature = "desktop"))]
     pub(crate) fn log_io_failure(&self, stage: &'static str, error: &io::Error) {
+        let reason = error
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<sync2steam_steam::ArtworkConflict>())
+            .map_or_else(
+                || failure_reason(&error.to_string()),
+                |conflict| artwork_conflict_reason(conflict.kind),
+            );
         self.log(Event::IoFailure {
             stage,
             kind: error.kind(),
             code: error.raw_os_error(),
-            reason: failure_reason(&error.to_string()),
+            reason,
         });
     }
 
@@ -472,5 +547,34 @@ mod tests {
         fs::hard_link(&source, root.path().join("logs/sync2steam.log")).unwrap();
         assert!(append(root.path(), b"new\n", 64).is_err());
         assert_eq!(fs::read(source).unwrap(), b"keep");
+    }
+
+    #[cfg(all(windows, feature = "desktop"))]
+    #[test]
+    fn artwork_publication_reports_review_partial_and_completed_outcomes() {
+        let event = |pending_icons, unresolved, changed, cached| {
+            Event::ArtworkPublication {
+                elapsed_ms: 10,
+                updated: 3,
+                pending_icons,
+                unresolved,
+                changed,
+                cached,
+                current: 5,
+                kept: 2,
+                unavailable: 1,
+                deferred: 8,
+                failed: 0,
+            }
+            .to_string()
+        };
+        let review = event(2, 1, true, 4);
+        assert!(review.contains("Needs review | updated=3 pending_icons=2 unresolved=1 cached=4"));
+        assert!(review.contains("Reviewed Steam artwork changed"));
+        assert!(review.contains("Cached artwork needs confirmation"));
+        assert!(review.contains("current=5 kept=2 unavailable=1 deferred=8 failed=0"));
+        assert!(event(0, 1, false, 0).contains("Partial"));
+        assert!(event(1, 0, false, 0).contains("Partial"));
+        assert!(event(0, 0, false, 0).contains("Completed"));
     }
 }

@@ -16,6 +16,11 @@ use super::{
     storage::{ContentPolicy, cache_name, valid_digest},
 };
 
+#[path = "cache_references.rs"]
+mod cache_references;
+
+use cache_references::References;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ArtworkCacheScope {
     All,
@@ -27,6 +32,9 @@ pub(crate) struct ArtworkCachePlan {
     pub scope: ArtworkCacheScope,
     pub files: usize,
     pub bytes: u64,
+    pub protected_bytes: u64,
+    protected: BTreeMap<PathBuf, CacheFile>,
+    references: References,
     records: BTreeMap<PathBuf, CacheFile>,
     originals: BTreeMap<PathBuf, CacheFile>,
     steam_root: PathBuf,
@@ -66,6 +74,8 @@ impl Workspace {
         let current = self.collect_cache_plan(settings, reviewed.scope)?;
         if current.records != reviewed.records
             || current.originals != reviewed.originals
+            || current.protected != reviewed.protected
+            || current.references != reviewed.references
             || current.steam_root != reviewed.steam_root
         {
             return Err("The artwork cache changed. Review the clear action again.".into());
@@ -89,7 +99,11 @@ impl Workspace {
         Ok(result)
     }
 
-    fn pinned_artwork(&self) -> Result<BTreeSet<PathBuf>, String> {
+    pub(super) fn protected_cache_originals(&self) -> Result<BTreeSet<PathBuf>, String> {
+        Ok(References::load(self)?.originals)
+    }
+
+    pub(super) fn pinned_artwork(&self) -> Result<BTreeSet<PathBuf>, String> {
         let directory = self.root.join("artwork/choices");
         state::safe_path(&directory).map_err(|error| format!("Artwork choices: {error}"))?;
         let mut pinned = BTreeSet::new();
@@ -120,15 +134,14 @@ impl Workspace {
         settings: &Settings,
         scope: ArtworkCacheScope,
     ) -> Result<ArtworkCachePlan, String> {
-        let (protected, steam_root) = match scope {
-            ArtworkCacheScope::All => (BTreeSet::new(), PathBuf::new()),
-            ArtworkCacheScope::NotAddedToSteam => (
-                self.managed_artwork_keys(settings)?,
-                settings.steam_root.clone(),
-            ),
-        };
-        let mut plan = self.collect_cache_files(scope, &protected)?;
-        plan.steam_root = steam_root;
+        let mut references = References::load(self)?;
+        if scope == ArtworkCacheScope::NotAddedToSteam {
+            references
+                .managed
+                .extend(self.managed_artwork_keys(settings)?);
+        }
+        let mut plan = self.collect_cache_files(scope, references)?;
+        plan.steam_root.clone_from(&settings.steam_root);
         Ok(plan)
     }
 
@@ -176,12 +189,12 @@ impl Workspace {
     fn collect_cache_files(
         &self,
         scope: ArtworkCacheScope,
-        protected: &BTreeSet<String>,
+        references: References,
     ) -> Result<ArtworkCachePlan, String> {
         let artwork = self.root.join("artwork");
         let mut records = BTreeMap::new();
         for (key, path) in product_directories(&artwork.join("library"))? {
-            if protected.contains(&key) {
+            if scope == ArtworkCacheScope::NotAddedToSteam && references.managed.contains(&key) {
                 continue;
             }
             for slot in SLOTS {
@@ -191,17 +204,18 @@ impl Workspace {
             }
         }
 
-        let mut disposable = BTreeSet::new();
-        let mut retained = BTreeSet::new();
+        let mut protected = BTreeMap::new();
+        let mut retained = references.originals.clone();
         for (key, path) in product_directories(&artwork.join("choices"))? {
             for slot in SLOTS {
                 let path = path.join(format!("{}.json", slot_name(slot)));
                 if let Some(choice) = self.read_choice(&path)? {
                     let original = artwork.join("cache").join(cache_name(&choice));
-                    if choice.automatic_preferences.is_some() && !protected.contains(&key) {
+                    if choice.automatic_preferences.is_some() && !references.managed.contains(&key)
+                    {
                         add_file(&mut records, path)?;
-                        disposable.insert(original);
                     } else {
+                        add_file(&mut protected, path)?;
                         retained.insert(original);
                     }
                 }
@@ -209,7 +223,10 @@ impl Workspace {
         }
 
         let mut originals = BTreeMap::new();
-        for original in disposable.difference(&retained) {
+        for original in &retained {
+            add_file(&mut protected, original.clone())?;
+        }
+        for original in cache_originals(&artwork.join("cache"))?.difference(&retained) {
             add_file(&mut originals, original.clone())?;
         }
         Ok(ArtworkCachePlan {
@@ -220,6 +237,9 @@ impl Workspace {
                 .chain(originals.values())
                 .map(|file| file.bytes)
                 .sum(),
+            protected_bytes: protected.values().map(|file| file.bytes).sum(),
+            protected,
+            references,
             records,
             originals,
             steam_root: PathBuf::new(),
@@ -354,11 +374,39 @@ fn add_file(files: &mut BTreeMap<PathBuf, CacheFile>, path: PathBuf) -> Result<(
     Ok(())
 }
 
+fn cache_originals(directory: &Path) -> Result<BTreeSet<PathBuf>, String> {
+    state::safe_path(directory).map_err(|error| format!("Artwork cache directory: {error}"))?;
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(error) => return Err(format!("Read artwork cache: {error}")),
+    };
+    let mut originals = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("Read artwork cache: {error}"))?;
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.split_once('.'))
+            .is_some_and(|(digest, extension)| {
+                valid_digest(digest) && matches!(extension, "png" | "jpg")
+            })
+        {
+            originals.insert(entry.path());
+        }
+    }
+    Ok(originals)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
 
     use image::{ImageFormat, Rgb, RgbImage};
+    #[cfg(windows)]
+    use sync2steam_steam::{
+        Artwork, ChangeRequest, DesiredShortcut, InstallStatus, ManagedProfile,
+    };
 
     use super::*;
 
@@ -368,6 +416,201 @@ mod tests {
             .write_to(&mut bytes, ImageFormat::Png)
             .unwrap();
         bytes.into_inner()
+    }
+
+    #[cfg(windows)]
+    fn steam_fixture(workspace: &Workspace, root: &Path, account: u32) -> ManagedProfile {
+        fs::create_dir_all(root.join(format!("userdata/{account}/config"))).unwrap();
+        fs::write(root.join("steam.exe"), []).unwrap();
+        workspace.planner_at(root, account).unwrap()
+    }
+
+    #[cfg(windows)]
+    fn save_automatic(
+        workspace: &Workspace,
+        id: &StoreProductId,
+        bytes: &[u8],
+    ) -> (PathBuf, PathBuf) {
+        let slot = ArtworkSlot::Portrait;
+        workspace.save_artwork(id, slot, bytes, None).unwrap();
+        let record = workspace.choice_path(id, slot);
+        let mut choice = workspace.read_choice(&record).unwrap().unwrap();
+        choice.automatic_preferences = Some("fixture".into());
+        state::write_json(&record, &choice).unwrap();
+        let original = workspace
+            .root
+            .join("artwork/cache")
+            .join(cache_name(&choice));
+        (record, original)
+    }
+
+    #[cfg(windows)]
+    fn commit_fixture(profile: &ManagedProfile, request: ChangeRequest) {
+        let plan = profile.preview(&[request]).unwrap();
+        profile
+            .apply_fixture_with_check(&plan, &BTreeMap::new(), &|| Ok(()), || Ok(()))
+            .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn both_scopes_keep_inactive_root_choices_and_published_and_rollback_originals() {
+        let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        fs::create_dir_all(&fixture_root).unwrap();
+        let fixture = tempfile::tempdir_in(fixture_root.canonicalize().unwrap()).unwrap();
+        let workspace = Workspace {
+            root: fixture.path().join("state"),
+        };
+        let active_root = fixture.path().join("active");
+        steam_fixture(&workspace, &active_root, 101);
+        let inactive_root = fixture.path().join("inactive");
+        let profile = steam_fixture(&workspace, &inactive_root, 102);
+        let dispatcher = fixture.path().join("dispatcher.exe");
+        fs::write(&dispatcher, []).unwrap();
+        let id = StoreProductId::new("epic", "namespace:item:Owned").unwrap();
+        let published = png([10, 20, 30]);
+        let (_, published_path) = save_automatic(&workspace, &id, &published);
+        commit_fixture(
+            &profile,
+            ChangeRequest::Upsert(DesiredShortcut {
+                source_id: id.as_str().into(),
+                title: "Fixture game".into(),
+                dispatcher,
+                token: "abcd_0123456789abcd".into(),
+                status: InstallStatus::Installed,
+                retain_portrait_mode: false,
+                artwork: vec![
+                    Artwork::from_cached_bytes(
+                        ArtworkSlot::Portrait,
+                        published,
+                        Default::default(),
+                    )
+                    .unwrap(),
+                ],
+            }),
+        );
+        let selected = png([30, 40, 50]);
+        let (record, selected_path) = save_automatic(&workspace, &id, &selected);
+        let other = StoreProductId::new("epic", "namespace:item:Unmanaged").unwrap();
+        let (shared_record, shared_path) = save_automatic(&workspace, &other, &selected);
+        assert_eq!(shared_path, selected_path);
+        let settings = Settings {
+            steam_root: active_root,
+            steam_profile: Some(101),
+            ..Settings::default()
+        };
+        let protected_bytes: u64 = [&record, &selected_path, &published_path]
+            .into_iter()
+            .map(|path| fs::metadata(path).unwrap().len())
+            .sum();
+        let pending = fs::read_dir(workspace.root.join("steam"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join("active.json");
+        fs::write(&pending, b"interrupted fixture").unwrap();
+        for scope in [ArtworkCacheScope::All, ArtworkCacheScope::NotAddedToSteam] {
+            assert!(
+                workspace
+                    .plan_artwork_cache_clear(&settings, scope)
+                    .is_err()
+            );
+        }
+        fs::remove_file(pending).unwrap();
+        for scope in [ArtworkCacheScope::All, ArtworkCacheScope::NotAddedToSteam] {
+            let plan = workspace
+                .plan_artwork_cache_clear(&settings, scope)
+                .unwrap();
+            assert_eq!(plan.protected_bytes, protected_bytes);
+            assert_eq!(plan.files, 1);
+            assert_eq!(plan.bytes, fs::metadata(&shared_record).unwrap().len());
+        }
+
+        let reviewed = workspace
+            .plan_artwork_cache_clear(&settings, ArtworkCacheScope::All)
+            .unwrap();
+        commit_fixture(
+            &profile,
+            ChangeRequest::Remove {
+                source_id: id.as_str().into(),
+            },
+        );
+        assert!(workspace.clear_artwork_cache(&settings, &reviewed).is_err());
+        let plan = workspace
+            .plan_artwork_cache_clear(&settings, ArtworkCacheScope::All)
+            .unwrap();
+        assert_eq!(
+            plan.protected_bytes,
+            fs::metadata(&published_path).unwrap().len()
+        );
+        let cleared = workspace.clear_artwork_cache(&settings, &plan).unwrap();
+        assert_eq!(cleared.bytes, plan.bytes);
+        assert_eq!(cleared.files, 3);
+        assert_eq!(cleared.failed, 0);
+        assert!(published_path.is_file());
+        assert!(!selected_path.exists());
+        assert!(!record.exists());
+        fs::remove_file(inactive_root.join("steam.exe")).unwrap();
+        for scope in [ArtworkCacheScope::All, ArtworkCacheScope::NotAddedToSteam] {
+            assert!(
+                workspace
+                    .plan_artwork_cache_clear(&settings, scope)
+                    .is_err()
+            );
+        }
+        assert!(published_path.is_file());
+    }
+
+    #[test]
+    fn both_scopes_refuse_cleanup_while_publication_holds_the_cache_lock() {
+        let fixture = tempfile::tempdir().unwrap();
+        let workspace = Workspace {
+            root: fixture.path().to_owned(),
+        };
+        let settings = Settings::default();
+        let reviewed = workspace
+            .plan_artwork_cache_clear(&settings, ArtworkCacheScope::All)
+            .unwrap();
+        let lock = workspace.lock_artwork().unwrap();
+        assert!(workspace.clear_artwork_cache(&settings, &reviewed).is_err());
+        assert!(
+            workspace
+                .plan_artwork_cache_clear(&settings, ArtworkCacheScope::NotAddedToSteam)
+                .is_err()
+        );
+        drop(lock);
+        workspace.clear_artwork_cache(&settings, &reviewed).unwrap();
+    }
+
+    #[test]
+    fn clear_reclaims_an_original_without_remaining_records() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = Workspace {
+            root: root.path().to_owned(),
+        };
+        let id = StoreProductId::new("epic", "namespace:item:Unreferenced").unwrap();
+        let bytes = png([20, 30, 40]);
+        workspace
+            .save_artwork(&id, ArtworkSlot::Portrait, &bytes, None)
+            .unwrap();
+        let original = workspace
+            .artwork_choice(&id, ArtworkSlot::Portrait)
+            .unwrap()
+            .unwrap()
+            .path;
+        fs::remove_file(workspace.choice_path(&id, ArtworkSlot::Portrait)).unwrap();
+        let settings = Settings::default();
+        let plan = workspace
+            .plan_artwork_cache_clear(&settings, ArtworkCacheScope::All)
+            .unwrap();
+        assert_eq!(plan.files, 1);
+        assert_eq!(plan.protected_bytes, 0);
+        assert_eq!(plan.bytes, bytes.len() as u64);
+        let cleared = workspace.clear_artwork_cache(&settings, &plan).unwrap();
+        assert_eq!(cleared.bytes, plan.bytes);
+        assert!(!original.exists());
     }
 
     #[test]
@@ -458,7 +701,10 @@ mod tests {
         let plan = workspace
             .collect_cache_files(
                 ArtworkCacheScope::NotAddedToSteam,
-                &BTreeSet::from([protected.clone()]),
+                References {
+                    managed: BTreeSet::from([protected.clone()]),
+                    ..References::default()
+                },
             )
             .unwrap();
         assert_eq!(plan.files, 1);

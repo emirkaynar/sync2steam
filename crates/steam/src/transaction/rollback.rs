@@ -62,6 +62,24 @@ pub(crate) fn prepare_rollback(profile: &ManagedProfile, id: &str) -> io::Result
     let mut collection_namespace = None;
     for manifest in chain {
         verify_directories(profile, manifest)?;
+        let collection_after = if manifest.has_collections() {
+            if !manifest
+                .files
+                .iter()
+                .any(|file| file.target == Target::Ledger)
+            {
+                return Err(conflict(
+                    "a collection-only repair has no ownership change to reverse",
+                ));
+            }
+            match edits.get(&Target::Ledger) {
+                Some((_, simulated)) => simulated.clone(),
+                None => read(profile, &Target::Ledger)?.map(|file| file.bytes),
+            }
+        } else {
+            None
+        };
+        let mut collection_before = None;
         if let Some(anchor) = &manifest.shortcuts_anchor {
             if let Some((_, simulated)) = edits.get(&Target::Shortcuts) {
                 if simulated.as_deref().map(files::hash) != anchor.digest {
@@ -84,7 +102,13 @@ pub(crate) fn prepare_rollback(profile: &ManagedProfile, id: &str) -> io::Result
             if file.target.is_collection() {
                 // Their original images need to be intact, but Cloud versions and
                 // unrelated records can evolve. Owned groups are checked separately.
-                original(profile, manifest, index, file)?;
+                let before = original(profile, manifest, index, file)?;
+                if let Target::CollectionNamespace(namespace) = file.target {
+                    collection_before = Some((
+                        namespace,
+                        before.ok_or_else(|| conflict("the collection backup is missing"))?,
+                    ));
+                }
                 continue;
             }
             artwork.check(&file.target)?;
@@ -118,6 +142,20 @@ pub(crate) fn prepare_rollback(profile: &ManagedProfile, id: &str) -> io::Result
                 }
             };
             delta.1 = original(profile, manifest, index, file)?;
+        }
+        if let Some((namespace, bytes)) = collection_before {
+            let prior_ledger = edits
+                .get(&Target::Ledger)
+                .and_then(|(_, prior)| prior.as_deref());
+            let after_ledger = collection_after
+                .as_deref()
+                .ok_or_else(|| conflict("the collection update has no resulting ledger"))?;
+            profile.verify_collection_rollback_preimage(
+                namespace,
+                &bytes,
+                prior_ledger,
+                after_ledger,
+            )?;
         }
     }
     let mut anchored_art = BTreeMap::new();

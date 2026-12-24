@@ -69,7 +69,13 @@ impl Manifest {
     }
 
     pub(super) fn uses_sibling_stage(&self, target: &Target) -> bool {
+        // Removing a verified generated portrait has no replacement image.
+        // Recovery must look for the same ordinary removal stage as commit.
         matches!(target, Target::Art { .. })
+            && self
+                .files
+                .iter()
+                .any(|file| &file.target == target && file.after.is_some())
             && self
                 .shortcuts_anchor
                 .as_ref()
@@ -113,6 +119,22 @@ pub(crate) fn active(profile: &ManagedProfile) -> io::Result<Option<Manifest>> {
         ));
     }
     Ok(Some(manifest))
+}
+
+pub(crate) fn visit_backup_ledgers(
+    profile: &ManagedProfile,
+    mut visit: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    for manifest in history(profile)? {
+        for (index, file) in manifest.files.iter().enumerate() {
+            if file.target == Target::Ledger
+                && let Some(ledger) = original(profile, &manifest, index, file)?
+            {
+                visit(&ledger)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn verify_backup(profile: &ManagedProfile, manifest: &Manifest) -> io::Result<()> {
@@ -270,7 +292,11 @@ fn validate_live_artwork_anchor(manifest: &Manifest, anchor: &ShortcutsAnchor) -
     for file in &manifest.files {
         match file.target {
             Target::Ledger if file.before.is_some() && file.after.is_some() => ledger = true,
-            Target::Art { app_id, slot } if slot != ArtworkSlot::Icon && file.after.is_some() => {
+            Target::Art { app_id, slot }
+                if slot != ArtworkSlot::Icon
+                    && (file.after.is_some()
+                        || (slot == ArtworkSlot::Portrait && file.before.is_some())) =>
+            {
                 ids.insert(app_id);
             }
             Target::OriginalPortrait { app_id } => {
@@ -279,7 +305,15 @@ fn validate_live_artwork_anchor(manifest: &Manifest, anchor: &ShortcutsAnchor) -
             _ => return Err(invalid_scope()),
         }
     }
-    if !ledger || !ids.into_iter().eq(anchor.live_artwork_ids.iter().copied()) {
+    if !ledger
+        || anchor
+            .live_artwork_ids
+            .windows(2)
+            .any(|ids| ids[0] >= ids[1])
+        || !ids
+            .iter()
+            .all(|id| anchor.live_artwork_ids.binary_search(id).is_ok())
+    {
         return Err(invalid_scope());
     }
     Ok(())
@@ -298,7 +332,7 @@ fn valid_collection_targets(manifest: &Manifest, seen: &BTreeSet<&Target>) -> bo
     };
     namespaces.next().is_none()
         && seen.contains(&Target::CollectionIndex)
-        && seen.contains(&Target::Ledger)
+        && (seen.contains(&Target::Ledger) || seen.iter().all(|target| target.is_collection()))
         && manifest.files.iter().all(|file| match file.target {
             Target::CollectionModified(other) => other == *id && file.after.is_some(),
             Target::CollectionNamespace(_) | Target::CollectionIndex => {

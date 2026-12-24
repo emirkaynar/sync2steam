@@ -1,4 +1,4 @@
-use std::{fs, io, path::PathBuf};
+use std::{io, path::PathBuf};
 
 use crate::{
     conflict,
@@ -26,9 +26,9 @@ pub(crate) fn recover(
         return Err(conflict("interrupted transaction changed after review"));
     }
     let verify = || {
+        fence()?;
         profile.check_location()?;
-        verify_directories(profile, manifest)?;
-        fence()
+        verify_directories(profile, manifest)
     };
     verify()?;
     let backup_path = backup(profile, &manifest.id)?;
@@ -88,10 +88,11 @@ pub(crate) fn recover(
     for (index, edit, displaced) in staged.iter().rev() {
         fence()?;
         let check = || {
+            verify()?;
             if matches!(edit.target, Target::Art { .. }) {
                 profile.grid_index()?.check(&edit.target)?;
             }
-            verify()
+            verify_shortcuts_anchor(profile, manifest)
         };
         let target = edit.target.path(profile);
         if let Some((source, expected)) = displaced {
@@ -117,12 +118,12 @@ pub(crate) fn recover(
         Stage::new(profile, manifest, index, file, false)?.cleanup()?;
         Stage::new(profile, manifest, index, file, true)?.cleanup()?;
     }
+    verify()?;
     if active(profile)?.as_ref() != Some(manifest) {
         return Err(conflict("transaction journal changed during recovery"));
     }
     verify_saved_states(profile, manifest, 0)?;
     verify_shortcuts_anchor(profile, manifest)?;
-    fence()?;
     files::move_new(
         &profile.state.join("active.json"),
         &backup_path.join("recovered.json"),
@@ -209,7 +210,7 @@ impl<'a> Stage<'a> {
             matches(bytes, self.replacement_digest)
         })?;
         drop(guard);
-        match fs::remove_dir(&self.path) {
+        match files::remove_empty_dir(&self.path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
             Err(error) => Err(error),

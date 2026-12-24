@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -16,11 +16,17 @@ use crate::{
 };
 
 mod artwork_update;
+pub use artwork_update::ArtworkSlotState;
 mod backup_history;
 mod collection_preview;
 mod live_artwork;
 mod live_portrait;
 mod ownership;
+mod reclaim;
+mod removed_shortcuts;
+mod replacement;
+pub use reclaim::{ArtworkConflict, ArtworkConflictKind};
+pub use replacement::ChangedArtwork;
 mod rollback;
 pub use rollback::RollbackPlan;
 mod shortcut_apply;
@@ -32,6 +38,7 @@ pub use backup_history::{
 };
 pub use collection_preview::{CollectionUndoPlan, CollectionWritePlan};
 pub use live_artwork::{LiveArtworkChange, LiveArtworkPlan, ScheduledPortraitPlan};
+pub use ownership::ShortcutResolution;
 
 use collection_preview::{CollectionRequest, CollectionReview};
 
@@ -72,6 +79,11 @@ pub enum ChangeRequest {
     Upsert(DesiredShortcut),
     Remove {
         source_id: String,
+    },
+    Rename {
+        source_id: String,
+        old_title: String,
+        title: String,
     },
     RefreshStatus {
         source_id: String,
@@ -117,6 +129,8 @@ pub struct ManagedShortcut {
     pub dispatcher: PathBuf,
     pub grayscale_portrait: bool,
     pub has_owned_portrait: bool,
+    pub artwork: BTreeMap<crate::ArtworkSlot, crate::ArtworkMetadata>,
+    pub clean_artwork_digests: BTreeMap<crate::ArtworkSlot, String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -133,18 +147,67 @@ pub struct Plan {
     requested: Vec<ChangeRequest>,
     grayscale: bool,
     warnings: Vec<String>,
+    cached_replacements: Vec<CachedReplacement>,
+    cached_warning_indices: Vec<usize>,
+    changed_artwork: Vec<ChangedArtwork>,
     state_directories: Vec<Identity>,
     state_before: Option<Snapshot>,
     shortcuts_before: Option<Snapshot>,
     grid: Option<Vec<Identity>>,
     art_before: BTreeMap<Target, Option<Snapshot>>,
     scoped_bindings: Vec<(String, Option<String>, Option<String>)>,
+    blocked_shortcuts: BTreeSet<String>,
     art_prior_bytes: usize,
     portrait_after_bytes: usize,
     changes: Vec<PlannedChange>,
     collection_request: Option<(CollectionRequest, u64)>,
     collections: Option<CollectionReview>,
     edits: Vec<Edit>,
+}
+
+/// An exact alternative to a verified legacy image, offered for explicit
+/// publication only. Keep the original bytes in the cache, never in the UI.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CachedReplacement {
+    location: Location,
+    source_id: String,
+    app_id: u32,
+    token: String,
+    title: String,
+    slot: crate::ArtworkSlot,
+    published: String,
+    cached: String,
+}
+
+impl CachedReplacement {
+    pub fn source_id(&self) -> &str {
+        &self.source_id
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn slot(&self) -> crate::ArtworkSlot {
+        self.slot
+    }
+
+    pub fn cached_digest(&self) -> &str {
+        &self.cached
+    }
+
+    pub fn authorize(&self, mut art: Artwork) -> io::Result<Artwork> {
+        if art.slot != self.slot
+            || art.expected_clean.as_ref() != Some(&self.published)
+            || art
+                .cached_source()
+                .is_none_or(|(digest, _)| digest != self.cached)
+        {
+            return Err(conflict("the listed artwork changed"));
+        }
+        art.replacement = Some(Arc::new(self.clone()));
+        Ok(art)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

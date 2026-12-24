@@ -72,7 +72,7 @@ impl Desktop {
         );
     }
 
-    fn turn_background_on(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn turn_background_on(&mut self, expanded: bool, window: &Window, cx: &mut Context<Self>) {
         #[cfg(windows)]
         {
             let Some(profile) = self.valid_account() else {
@@ -83,7 +83,11 @@ impl Desktop {
             self.change_background(
                 "Enabling scheduled updates…",
                 move |workspace| {
-                    let review = workspace.background_review(&settings, profile, schedule)?;
+                    let review = if expanded {
+                        workspace.background_cue_review(&settings, profile, schedule)?
+                    } else {
+                        workspace.background_review(&settings, profile, schedule)?
+                    };
                     workspace.enable_background(&review)
                 },
                 window,
@@ -92,7 +96,7 @@ impl Desktop {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = window;
+            let _ = (expanded, window);
             self.background_updates.fixture_enabled = Some(true);
             cx.notify();
         }
@@ -147,10 +151,10 @@ impl Desktop {
     }
 
     pub(crate) fn background_settings(&self, disabled: bool, cx: &Context<Self>) -> Div {
-        const SWITCH_LABEL: &str = "Update covers automatically";
+        const SWITCH_LABEL: &str = "Update Steam artwork automatically";
         let updates = &self.background_updates;
         #[cfg(windows)]
-        let (state, last_checked, can_enable) = {
+        let (state, last_checked, expanded, can_review, cues_enabled) = {
             let Some(status) = &updates.status else {
                 return setting_group("Scheduled checks", cx);
             };
@@ -160,13 +164,13 @@ impl Desktop {
                     .summary
                     .as_ref()
                     .map(|summary| relative_time(summary.last_checked)),
-                self.settings.grayscale_uninstalled_steam
-                    && self.valid_account().is_some()
-                    && !self.artwork_refresh_has_unsaved_changes(cx),
+                status.expanded,
+                self.valid_account().is_some() && !self.artwork_refresh_has_unsaved_changes(cx),
+                self.settings.grayscale_uninstalled_steam || self.settings.visual_cues.enabled(),
             )
         };
         #[cfg(target_arch = "wasm32")]
-        let (state, last_checked, can_enable) = (
+        let (state, last_checked, expanded, can_review, cues_enabled) = (
             if updates.fixture_enabled.unwrap_or(true) {
                 BackgroundState::Enabled
             } else {
@@ -174,9 +178,11 @@ impl Desktop {
             },
             Some("12 min ago".to_owned()),
             true,
+            true,
+            true,
         );
         let group = setting_group("Scheduled checks", cx).child(quiet(
-            "Refreshes Steam covers when an Epic or GOG game is installed or removed, even while Sync2Steam is closed.",
+            "Allow Sync2Steam to refresh visual cues on existing managed portraits and heroes for the selected Steam profile using local Epic and GOG installation data. Checks can run while Sync2Steam is closed.",
             cx,
         ));
         let opted_in = matches!(
@@ -192,6 +198,7 @@ impl Desktop {
                 | BackgroundState::NeedsRepair
                 | BackgroundState::CleanupRequired
         );
+        let can_enable = can_review && cues_enabled;
         let schedule = updates.schedule;
         let group = group
             .child(setting_row(
@@ -205,7 +212,7 @@ impl Desktop {
                         || (!opted_in && !can_enable),
                     cx.listener(|this, turn_on, window, cx| {
                         if *turn_on {
-                            this.turn_background_on(window, cx);
+                            this.turn_background_on(true, window, cx);
                         } else {
                             this.turn_background_off(window, cx);
                         }
@@ -296,18 +303,40 @@ impl Desktop {
                 ),
                 cx,
             ));
+        let group = if opted_in && !expanded {
+            group
+                .child(quiet(
+                    "The current permission covers grayscale portraits.",
+                    cx,
+                ))
+                .child(
+                    button("authorize-scheduled-cues", cx)
+                        .label("Allow scheduled visual cue updates")
+                        .disabled(disabled || !can_enable)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.turn_background_on(true, window, cx);
+                        })),
+                )
+        } else {
+            group
+        };
         let action = match state {
             BackgroundState::Paused => {
-                return group.child(quiet("Paused while grayscale covers are off.", cx));
+                let message = if expanded {
+                    "Paused while visual cues are off."
+                } else {
+                    "Paused while grayscale covers are off."
+                };
+                return group.child(quiet(message, cx));
             }
             BackgroundState::NeedsConfirmation => "Authorize this Steam profile",
             BackgroundState::NeedsRepair => "Repair schedule",
             BackgroundState::CleanupRequired => "Retry turning off",
             BackgroundState::Enabled | BackgroundState::Off => {
                 #[cfg(windows)]
-                if !self.settings.grayscale_uninstalled_steam {
+                if !cues_enabled {
                     return group.child(quiet(
-                        "Turn on grayscale covers to enable scheduled updates.",
+                        "Turn on a visual cue to enable scheduled updates.",
                         cx,
                     ));
                 }
@@ -322,15 +351,24 @@ impl Desktop {
             }
         };
         let cleanup = state == BackgroundState::CleanupRequired;
+        #[cfg(windows)]
+        let can_repair = can_review
+            && if expanded {
+                cues_enabled
+            } else {
+                self.settings.grayscale_uninstalled_steam
+            };
+        #[cfg(target_arch = "wasm32")]
+        let can_repair = can_enable;
         group.child(
             button("fix-background-schedule", cx)
                 .label(action)
-                .disabled(disabled || (!cleanup && !can_enable))
+                .disabled(disabled || (!cleanup && !can_repair))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if cleanup {
                         this.turn_background_off(window, cx);
                     } else {
-                        this.turn_background_on(window, cx);
+                        this.turn_background_on(expanded, window, cx);
                     }
                 })),
         )
@@ -338,15 +376,14 @@ impl Desktop {
 
     pub(crate) fn background_pending(&self) -> Option<String> {
         #[cfg(windows)]
-        if self.settings.grayscale_uninstalled_steam
-            && let Some(status) = &self.background_updates.status
+        if let Some(status) = &self.background_updates.status
             && status.state == BackgroundState::Enabled
             && let Some(summary) = &status.summary
             && summary.result == BackgroundResult::ClientUnverified
             && summary.pending > 0
         {
             return Some(
-                "Scheduled cover updates are waiting for the selected Steam profile.".into(),
+                "Scheduled artwork updates are waiting for the selected Steam profile.".into(),
             );
         }
         None

@@ -13,6 +13,8 @@ use super::{
     shell::{Desktop, Page, Palette, quiet},
 };
 
+pub(crate) const PREPARE_APPLY_ERROR: &str = "Could not prepare Steam changes: ";
+
 #[derive(Default)]
 pub(crate) struct LibraryFeedback {
     pub(crate) epoch: u64,
@@ -31,6 +33,16 @@ enum NoticeAction {
     Later,
     #[cfg(windows)]
     ApplyArtworkPreferences,
+    #[cfg(windows)]
+    ResolveCached {
+        replace: bool,
+    },
+    #[cfg(windows)]
+    ResolveChanged(bool),
+    #[cfg(windows)]
+    ToggleArtworkIssues,
+    #[cfg(windows)]
+    DismissArtworkIssues,
     DismissError,
     RetryLibrary,
     OpenBackups,
@@ -58,6 +70,25 @@ impl Desktop {
             NoticeAction::ApplyArtworkPreferences => {
                 self.restore_library_notice_focus(window, cx);
                 self.apply_artwork_preferences(window, cx);
+            }
+            #[cfg(windows)]
+            NoticeAction::ResolveCached { replace } => {
+                self.restore_library_notice_focus(window, cx);
+                self.resolve_cached_artwork(replace, window, cx);
+            }
+            #[cfg(windows)]
+            NoticeAction::ResolveChanged(replace) => {
+                self.restore_library_notice_focus(window, cx);
+                self.resolve_changed_artwork(replace, window, cx);
+            }
+            #[cfg(windows)]
+            NoticeAction::ToggleArtworkIssues => {
+                self.artwork_publication.expanded = !self.artwork_publication.expanded;
+            }
+            #[cfg(windows)]
+            NoticeAction::DismissArtworkIssues => {
+                self.artwork_publication.dismiss_issues();
+                self.restore_library_notice_focus(window, cx);
             }
             NoticeAction::DismissError => {
                 self.error = None;
@@ -96,14 +127,19 @@ impl Desktop {
             }
         } else if let Some(error) = &self.error {
             let can_retry = self.library_refresh_failed || self.workspace.is_none();
+            let (title, message) = if can_retry {
+                ("Couldn’t refresh the library", error.as_str())
+            } else if let Some(message) = error.strip_prefix(PREPARE_APPLY_ERROR) {
+                ("Couldn’t prepare Steam changes", message)
+            } else if let Some(message) = error.strip_prefix("Could not save Steam changes: ") {
+                ("Couldn’t save Steam changes", message)
+            } else {
+                ("", error.as_str())
+            };
             Notice {
                 icon: IconName::CircleAlert,
-                title: if can_retry {
-                    "Couldn’t refresh the library"
-                } else {
-                    "Something went wrong"
-                },
-                message: error.clone(),
+                title,
+                message: message.to_owned(),
                 actions: if can_retry {
                     &[
                         ("Dismiss", NoticeAction::DismissError),
@@ -160,8 +196,91 @@ impl Desktop {
     fn artwork_preferences_notice(&self) -> Option<Notice> {
         #[cfg(windows)]
         {
+            if let Some(item) = self.artwork_publication.changed_image() {
+                let slot = crate::artwork::slot_name(item.slot());
+                return Some(Notice {
+                    icon: IconName::TriangleAlert,
+                    title: "Artwork changed in Steam",
+                    message: format!(
+                        "{} · Steam already has an image for this {slot}. Back up the current image and replace it with your selection?",
+                        item.title()
+                    ),
+                    actions: &[
+                        ("Keep current", NoticeAction::ResolveChanged(false)),
+                        ("Replace image", NoticeAction::ResolveChanged(true)),
+                    ],
+                    error: false,
+                });
+            }
+            if let Some(items) = self.artwork_publication.listed_replacements() {
+                let mut message = String::from(
+                    "The cached originals differ from the Steam images. Use the cached images to replace the listed slots after backing up their current contents.",
+                );
+                for item in items {
+                    message.push_str(&format!(
+                        "\n{} · {}",
+                        item.title(),
+                        crate::artwork::slot_name(item.slot())
+                    ));
+                }
+                return Some(Notice {
+                    icon: IconName::Info,
+                    title: "Steam artwork kept",
+                    message,
+                    actions: &[
+                        (
+                            "Keep current",
+                            NoticeAction::ResolveCached { replace: false },
+                        ),
+                        (
+                            "Use cached images",
+                            NoticeAction::ResolveCached { replace: true },
+                        ),
+                    ],
+                    error: false,
+                });
+            }
+            if let Some((issues, retry)) = self.artwork_publication.issues() {
+                let multiple = issues.len() > 1;
+                let message = if !multiple {
+                    issues[0].clone()
+                } else if self.artwork_publication.expanded {
+                    issues.join("\n\n")
+                } else {
+                    format!("{}\nAnd {} more.", issues[0], issues.len() - 1)
+                };
+                let actions: &'static [(&'static str, NoticeAction)] = match (multiple, retry) {
+                    (false, false) => &[("Dismiss", NoticeAction::DismissArtworkIssues)],
+                    (false, true) => &[
+                        ("Dismiss", NoticeAction::DismissArtworkIssues),
+                        ("Check again", NoticeAction::ApplyArtworkPreferences),
+                    ],
+                    (true, false) => &[
+                        ("Dismiss", NoticeAction::DismissArtworkIssues),
+                        ("Details", NoticeAction::ToggleArtworkIssues),
+                    ],
+                    (true, true) => &[
+                        ("Dismiss", NoticeAction::DismissArtworkIssues),
+                        ("Check again", NoticeAction::ApplyArtworkPreferences),
+                        ("Details", NoticeAction::ToggleArtworkIssues),
+                    ],
+                };
+                return Some(Notice {
+                    icon: IconName::CircleAlert,
+                    title: if multiple {
+                        "Some artwork needs attention"
+                    } else {
+                        "Artwork update paused"
+                    },
+                    message,
+                    actions,
+                    error: true,
+                });
+            }
             let retry = self.artwork_publication.offer_retry()?;
-            let description = if retry {
+            let description = if self.artwork_publication.retrying_cues() {
+                "Check visual cues again to review the current Steam images and artwork choices."
+            } else if retry {
                 "Check the selected Steam profile and online artwork settings, then retry."
             } else {
                 "Applies to automatic artwork and portrait appearance for the selected profile."
@@ -181,7 +300,7 @@ impl Desktop {
                 actions: if retry {
                     &[
                         ("Later", NoticeAction::Later),
-                        ("Retry", NoticeAction::ApplyArtworkPreferences),
+                        ("Check again", NoticeAction::ApplyArtworkPreferences),
                     ]
                 } else {
                     &[
@@ -198,7 +317,12 @@ impl Desktop {
 
     fn notice_action_blocked(&self, _action: NoticeAction) -> bool {
         #[cfg(windows)]
-        if matches!(_action, NoticeAction::ApplyArtworkPreferences) {
+        if matches!(
+            _action,
+            NoticeAction::ApplyArtworkPreferences
+                | NoticeAction::ResolveCached { replace: true }
+                | NoticeAction::ResolveChanged(true)
+        ) {
             return !self.can_apply_artwork_preferences();
         }
         false
@@ -206,6 +330,7 @@ impl Desktop {
 
     fn render_notice(&self, notice: Notice, cx: &Context<Self>) -> Div {
         let colors = Palette::read(cx);
+        let epoch = self.feedback.epoch;
         let icon_color = if notice.error {
             cx.theme().danger
         } else {
@@ -243,14 +368,27 @@ impl Desktop {
                     } else {
                         Role::Status
                     })
-                    .aria_label(format!("{}. {}", notice.title, notice.message))
+                    .aria_label(if notice.title.is_empty() {
+                        notice.message.clone()
+                    } else {
+                        format!("{}. {}", notice.title, notice.message)
+                    })
                     .flex_1()
                     .min_w(px(180.))
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().font_semibold().child(notice.title))
-                    .child(quiet(notice.message, cx)),
+                    .children(
+                        (!notice.title.is_empty())
+                            .then(|| div().font_semibold().child(notice.title)),
+                    )
+                    .child(
+                        div()
+                            .id(("notice-details", epoch as usize))
+                            .max_h(px(148.))
+                            .overflow_y_scroll()
+                            .child(quiet(notice.message, cx)),
+                    ),
             )
             .child(
                 div()
@@ -259,12 +397,38 @@ impl Desktop {
                     .gap_2()
                     .children(notice.actions.iter().enumerate().map(
                         |(index, &(label, action))| {
+                            #[cfg(windows)]
+                            let label = match action {
+                                NoticeAction::ToggleArtworkIssues
+                                    if self.artwork_publication.expanded =>
+                                {
+                                    "Show less"
+                                }
+                                NoticeAction::ResolveChanged(true) => match self
+                                    .artwork_publication
+                                    .changed_image()
+                                    .map(|item| item.slot())
+                                {
+                                    Some(sync2steam_steam::ArtworkSlot::Portrait) => {
+                                        "Replace portrait"
+                                    }
+                                    Some(sync2steam_steam::ArtworkSlot::Hero) => "Replace hero",
+                                    Some(sync2steam_steam::ArtworkSlot::Landscape) => {
+                                        "Replace landscape"
+                                    }
+                                    Some(sync2steam_steam::ArtworkSlot::Logo) => "Replace logo",
+                                    _ => label,
+                                },
+                                _ => label,
+                            };
                             let button = button(("library-notice-action", index), cx)
                                 .label(label)
                                 .small()
                                 .disabled(self.is_busy() || self.notice_action_blocked(action))
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.notice_action(action, window, cx)
+                                    if this.feedback.epoch == epoch {
+                                        this.notice_action(action, window, cx)
+                                    }
                                 }));
                             if index == 1 {
                                 button.primary()

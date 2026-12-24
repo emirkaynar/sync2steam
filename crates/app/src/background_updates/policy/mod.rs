@@ -17,7 +17,12 @@ use super::{BackgroundCadence, BackgroundSchedule, BackgroundState};
 mod installation_check;
 mod task_scheduler;
 const LEGACY_SCHEMA: u32 = 1;
-const SCHEMA: u32 = 2;
+const PORTRAIT_SCHEMA: u32 = 2;
+const CUE_SCHEMA: u32 = 3;
+
+fn artwork_enabled(settings: &Settings, expanded: bool) -> bool {
+    settings.grayscale_uninstalled_steam || (expanded && settings.visual_cues.enabled())
+}
 
 impl BackgroundCadence {
     fn interval(self) -> &'static str {
@@ -37,6 +42,7 @@ pub struct BackgroundReview {
     pub steam_root: PathBuf,
     pub schedule: BackgroundSchedule,
     pub eligible_games: usize,
+    expanded: bool,
     scope: Scope,
     executable: PathBuf,
 }
@@ -46,6 +52,7 @@ pub struct BackgroundStatus {
     pub task_name: String,
     pub schedule: Option<BackgroundSchedule>,
     pub summary: Option<BackgroundSummary>,
+    pub expanded: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -72,6 +79,14 @@ pub struct BackgroundSummary {
     pub skipped_portraits: usize,
     #[serde(default)]
     pub updated_portraits: usize,
+    #[serde(default)]
+    pub pending_portraits: usize,
+    #[serde(default)]
+    pub pending_heroes: usize,
+    #[serde(default)]
+    pub skipped_heroes: usize,
+    #[serde(default)]
+    pub updated_heroes: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
 }
@@ -79,8 +94,8 @@ pub struct BackgroundSummary {
 impl BackgroundSummary {
     pub fn message(&self) -> &str {
         self.detail.as_deref().unwrap_or(match self.result {
-            BackgroundResult::Current => "Steam covers are up to date.",
-            BackgroundResult::Applied => "Updated Steam covers. Steam controls when they appear.",
+            BackgroundResult::Current => "Steam artwork is up to date.",
+            BackgroundResult::Applied => "Updated Steam artwork. Steam controls when it appears.",
             BackgroundResult::ClientUnverified => {
                 "Open the selected Steam profile or exit Steam, then try again."
             }
@@ -146,9 +161,7 @@ impl Scope {
     }
 
     fn matches_settings(&self, settings: &Settings) -> bool {
-        settings.steam_profile == Some(self.profile)
-            && settings.steam_root == self.steam_root
-            && settings.grayscale_uninstalled_steam
+        settings.steam_profile == Some(self.profile) && settings.steam_root == self.steam_root
     }
 
     fn pinned(&self) -> bool {
@@ -202,7 +215,7 @@ struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            schema: SCHEMA,
+            schema: PORTRAIT_SCHEMA,
             revision: 0,
             consent: None,
             cleanup_required: false,
@@ -211,8 +224,16 @@ impl Default for Policy {
 }
 
 impl Policy {
+    fn supported(&self) -> bool {
+        matches!(self.schema, PORTRAIT_SCHEMA | CUE_SCHEMA)
+    }
+
+    fn expanded(&self) -> bool {
+        self.schema == CUE_SCHEMA
+    }
+
     fn authorizes(&self, consent: &Consent, settings: &Settings) -> bool {
-        self.schema == SCHEMA && settings.steam_profile == Some(consent.scope.profile)
+        self.supported() && settings.steam_profile == Some(consent.scope.profile)
     }
 }
 
@@ -275,7 +296,7 @@ impl Workspace {
         let policy: Policy = state::read_json(&self.background_dir().join("policy.json"))
             .map_err(|_| "Read background policy: invalid or unavailable local state.")?
             .unwrap_or_default();
-        if !matches!(policy.schema, LEGACY_SCHEMA | SCHEMA) {
+        if !policy.supported() && policy.schema != LEGACY_SCHEMA {
             return Err("This background policy needs confirmation in this version.".into());
         }
         Ok(policy)
@@ -335,13 +356,37 @@ impl Workspace {
         profile: u32,
         schedule: BackgroundSchedule,
     ) -> Result<BackgroundReview, String> {
+        self.review_background_artwork(settings, profile, schedule, false)
+    }
+
+    pub fn background_cue_review(
+        &self,
+        settings: &Settings,
+        profile: u32,
+        schedule: BackgroundSchedule,
+    ) -> Result<BackgroundReview, String> {
+        self.review_background_artwork(settings, profile, schedule, true)
+    }
+
+    fn review_background_artwork(
+        &self,
+        settings: &Settings,
+        profile: u32,
+        schedule: BackgroundSchedule,
+        expanded: bool,
+    ) -> Result<BackgroundReview, String> {
         if settings.steam_profile != Some(profile) || profile == 0 {
             return Err(
                 "Save the selected Steam profile before reviewing background updates.".into(),
             );
         }
-        if !settings.grayscale_uninstalled_steam {
-            return Err("Enable grayscale covers before reviewing scheduled cover updates.".into());
+        if !artwork_enabled(settings, expanded) {
+            return Err(if expanded {
+                "Enable visual cues before reviewing scheduled artwork updates."
+            } else {
+                "Enable grayscale covers before reviewing scheduled cover updates."
+            }
+            .into());
         }
         let scope = Scope::from_sources(settings, profile, Sources::for_settings(settings))?;
         let planner = self.planner(settings, profile)?;
@@ -351,7 +396,10 @@ impl Workspace {
         let eligible_games = self
             .background_shortcuts(&planner)?
             .iter()
-            .filter(|entry| entry.has_owned_portrait && self.background_binding_matches(entry))
+            .filter(|entry| {
+                (entry.has_owned_portrait || (expanded && installation_check::owns_hero(entry)))
+                    && self.background_binding_matches(entry)
+            })
             .count();
         let install = Installation::open(&scope.steam_root)
             .map_err(|_| "The selected Steam installation is unavailable.")?;
@@ -360,6 +408,7 @@ impl Workspace {
             steam_root: install.root().to_path_buf(),
             schedule,
             eligible_games,
+            expanded,
             scope,
             executable: background_executable()?,
         })
@@ -441,8 +490,12 @@ impl Workspace {
         scheduler: &impl TaskSchedulerBackend,
     ) -> Result<(), String> {
         self.with_background_policy_lock(|| {
-            let fresh =
-                self.background_review(&self.settings()?, review.profile, review.schedule)?;
+            let fresh = self.review_background_artwork(
+                &self.settings()?,
+                review.profile,
+                review.schedule,
+                review.expanded,
+            )?;
             if fresh.scope != review.scope
                 || fresh.executable != review.executable
                 || fresh.eligible_games != review.eligible_games
@@ -470,7 +523,11 @@ impl Workspace {
                             && consent.schedule.same_windows_schedule(fresh.schedule)
                             && key.match_task(task, consent)
                     });
-            policy.schema = SCHEMA;
+            policy.schema = if fresh.expanded {
+                CUE_SCHEMA
+            } else {
+                PORTRAIT_SCHEMA
+            };
             policy.revision = policy
                 .revision
                 .checked_add(1)
@@ -559,7 +616,7 @@ impl Workspace {
         scheduler: &impl TaskSchedulerBackend,
     ) -> Result<BackgroundStatus, String> {
         let policy = self.read_background_policy()?;
-        let summary = if policy.schema == SCHEMA {
+        let summary = if policy.supported() {
             self.background_diagnostics(policy.revision)?
                 .map(|last| last.summary)
         } else {
@@ -572,7 +629,7 @@ impl Workspace {
                     BackgroundState::NeedsConfirmation
                 } else if !task_matches(key, scheduler, consent) {
                     BackgroundState::NeedsRepair
-                } else if !settings.grayscale_uninstalled_steam {
+                } else if !artwork_enabled(&settings, policy.expanded()) {
                     BackgroundState::Paused
                 } else {
                     BackgroundState::Enabled
@@ -586,6 +643,7 @@ impl Workspace {
             task_name: key.name.clone(),
             schedule: policy.consent.as_ref().map(|consent| consent.schedule),
             summary,
+            expanded: policy.consent.is_some() && policy.expanded(),
         })
     }
 
@@ -594,7 +652,7 @@ impl Workspace {
         planner: &ManagedProfile,
     ) -> Result<Vec<ManagedShortcut>, String> {
         planner
-            .verified_managed()
+            .verified_shortcut_bindings()
             .map_err(|_| "Steam shortcuts need manual review.".into())
     }
 

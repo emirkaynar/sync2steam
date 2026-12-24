@@ -9,6 +9,7 @@ const FEEDBACK_DURATION: Duration = Duration::from_secs(5);
 enum FooterPhase {
     Total,
     Selection { adds: bool, removes: bool },
+    RenameSelection,
     Progress(&'static str),
     Outcome(usize),
     Refresh(u64, RefreshPhase),
@@ -204,12 +205,25 @@ impl Desktop {
             .snapshot
             .as_ref()
             .map_or(0, |scan| self.library.game_count(&scan.products));
-        self.footer.resolve(
-            self.footer_progress(),
-            refresh,
-            total,
-            self.library.counts(),
-        )
+        let counts = self.library.counts();
+        let line = self
+            .footer
+            .resolve(self.footer_progress(), refresh, total, counts);
+        let renames = self.library.rename_count();
+        if renames == 0
+            || !matches!(
+                line.phase,
+                FooterPhase::Total | FooterPhase::Selection { .. }
+            )
+        {
+            return line;
+        }
+        let label = if counts == (0, 0) {
+            format!("{renames} to rename")
+        } else {
+            format!("{} · {renames} to rename", line.label)
+        };
+        FooterLine::text(FooterPhase::RenameSelection, label)
     }
 
     pub(crate) fn library_footer_status(&self) -> (String, FooterAction) {

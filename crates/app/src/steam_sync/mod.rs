@@ -13,12 +13,8 @@ use sync2steam_steam::{
 use sync2steam_stores::epic::{self, EpicSnapshot};
 
 use crate::{
-    artwork::{self, portrait_installation::ReviewedPortraits, slot_name},
-    epic_source::EpicSource,
-    launch::current_dispatcher,
-    settings::Settings,
-    state,
-    workspace::Workspace,
+    artwork::portrait_installation::ReviewedPortraits, epic_source::EpicSource,
+    launch::current_dispatcher, settings::Settings, state, workspace::Workspace,
 };
 
 #[cfg(all(windows, feature = "desktop"))]
@@ -26,6 +22,7 @@ mod apply_selection;
 #[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
 pub(crate) mod apply_ui;
 mod artwork_inputs;
+use artwork_inputs::{ArtworkContext, Choices, needs_artwork_evidence};
 pub(crate) mod batches;
 mod cli_drafts;
 mod collection_preferences;
@@ -52,10 +49,18 @@ pub struct Preview {
     register_launch: bool,
     status_inputs: Option<StatusInputs>,
     portrait_inputs: Option<ReviewedPortraits>,
+    legacy_artwork_inputs: Option<LegacyArtworkInputs>,
     gog_inputs: Vec<Product>,
+    title_inputs: BTreeMap<StoreProductId, Option<String>>,
     unified: Option<Box<cli_drafts::ReviewedLibrary>>,
     #[cfg(all(windows, feature = "desktop"))]
     shortcut_selection: Option<Box<apply_selection::ReviewedSelection>>,
+}
+
+struct LegacyArtworkInputs {
+    settings: Settings,
+    choices: Choices,
+    hidden_badges: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -140,6 +145,32 @@ impl Workspace {
         self.planner(settings, profile)?
             .managed()
             .map_err(|error| format!("Managed shortcuts: {error}"))
+    }
+
+    #[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
+    pub(crate) fn refresh_library_shortcuts(
+        &self,
+        settings: &Settings,
+        profile: u32,
+    ) -> Result<Vec<ManagedShortcut>, String> {
+        let planner = self.planner(settings, profile)?;
+        let (games, removed) = planner
+            .library_shortcuts()
+            .map_err(|error| format!("Managed shortcuts: {error}"))?;
+        if !removed || !planner.writes_available() {
+            return Ok(games);
+        }
+        self.log_operation("Forget shortcuts removed in Steam", || {
+            let _artwork_lock = self.lock_artwork()?;
+            let saved = self.settings()?;
+            if saved.steam_profile != Some(profile) || saved.steam_root != settings.steam_root {
+                return Err("The Steam destination changed. Refresh the Library.".into());
+            }
+            planner
+                .reconcile_removed()
+                .map_err(|error| format!("Managed shortcuts: {error}"))?;
+            self.managed(settings, profile)
+        })
     }
 
     #[cfg(any(
@@ -253,7 +284,7 @@ impl Workspace {
             .iter()
             .any(|id| id.store() == "gog")
             .then(crate::gog_source::scan);
-        let portrait_inputs = (settings.grayscale_uninstalled_steam && !additions.is_empty())
+        let portrait_inputs = (needs_artwork_evidence(settings) && !additions.is_empty())
             .then(|| {
                 self.review_portrait_installation(
                     settings,
@@ -262,11 +293,22 @@ impl Workspace {
                 )
             })
             .transpose()?;
+        let mut artwork_settings = settings.clone();
+        artwork_settings.steam_profile = Some(profile);
+        let hidden_badges = self.hidden_badges(settings, profile)?;
+        let mut choices = Choices::new();
+        let mut bytes = 0;
         let mut warnings = latest.warnings.clone();
         if let Some(snapshot) = &gog {
             warnings.extend(snapshot.warnings.iter().cloned());
         }
         let mut gog_inputs = Vec::new();
+        let mut title_inputs = BTreeMap::new();
+        let titles = if additions.is_empty() {
+            BTreeMap::new()
+        } else {
+            self.title_overrides(settings, profile)?
+        };
         let mut requests = Vec::new();
         for id in additions {
             let product = match id.store() {
@@ -297,28 +339,36 @@ impl Workspace {
                     .as_ref()
                     .and_then(|observed| observed.evidence.grayscale(id.as_str()))
             };
-            let mut artwork = Vec::new();
-            for slot in artwork::SLOTS {
-                match self
-                    .artwork_choice_for_preferences(settings, id, slot)
-                    .and_then(|choice| choice.map(|choice| choice.load()).transpose())
-                {
-                    Ok(Some(selection)) => {
-                        artwork.push(selection.with_portrait_grayscale(portrait_mode))
-                    }
-                    Ok(None) => {}
-                    Err(error) => warnings.push(format!(
-                        "{} {} artwork skipped: {error}",
-                        product.title,
-                        slot_name(slot)
-                    )),
-                }
-            }
             let existing = managed.iter().find(|entry| entry.source_id == id.as_str());
+            let synthetic_portrait_mode =
+                if cfg!(not(windows)) && id.store() == "gog" && !settings.visual_cues.enabled() {
+                    portrait_mode
+                } else {
+                    None
+                };
+            let artwork = self.review_assets(
+                &artwork_settings,
+                id.as_str(),
+                ArtworkContext {
+                    evidence: portrait_inputs.as_ref().map(|inputs| &inputs.evidence),
+                    allow_fallback: existing.is_none_or(|entry| !entry.has_owned_portrait),
+                    synthetic_portrait_mode,
+                },
+                &mut choices,
+                &mut bytes,
+                &mut warnings,
+            )?;
+            let title = if let Some(existing) = existing {
+                existing.title.clone()
+            } else {
+                let saved = titles.get(id).cloned();
+                title_inputs.insert(id.clone(), saved.clone());
+                saved.unwrap_or_else(|| product.title.clone())
+            };
             let confirmed = confirmed_status(product);
             requests.push(ChangeRequest::Upsert(DesiredShortcut {
                 source_id: id.to_string(),
-                title: product.title.clone(),
+                title,
                 dispatcher: dispatcher.clone(),
                 token: state::hash(id.as_str().as_bytes()),
                 status: confirmed.unwrap_or_else(|| {
@@ -350,7 +400,13 @@ impl Workspace {
             register_launch: true,
             status_inputs: None,
             portrait_inputs,
+            legacy_artwork_inputs: (!additions.is_empty()).then_some(LegacyArtworkInputs {
+                settings: settings.clone(),
+                choices,
+                hidden_badges,
+            }),
             gog_inputs,
+            title_inputs,
             #[cfg(all(windows, feature = "desktop"))]
             shortcut_selection: None,
         })
@@ -405,7 +461,9 @@ impl Workspace {
                 evidence,
             }),
             portrait_inputs: None,
+            legacy_artwork_inputs: None,
             gog_inputs: Vec::new(),
+            title_inputs: BTreeMap::new(),
             #[cfg(all(windows, feature = "desktop"))]
             shortcut_selection: None,
         })
@@ -427,6 +485,7 @@ impl Workspace {
         if let Some(selection) = &preview.shortcut_selection {
             return self.apply_shortcut_batch(preview, selection);
         }
+        let _artwork_lock = self.lock_artwork()?;
         let planner = self.planner_at(preview.plan.root(), preview.plan.account())?;
         if !planner.writes_available() {
             return Err(
@@ -449,6 +508,11 @@ impl Workspace {
                 return Err("Installation evidence or artwork settings changed. Review the Steam update again.".into());
             }
         }
+        let target = Settings {
+            steam_root: preview.plan.root().to_owned(),
+            ..Settings::default()
+        };
+        self.validate_title_inputs(&target, preview.profile, &preview.title_inputs)?;
         for change in preview
             .plan
             .changes()
@@ -465,26 +529,38 @@ impl Workspace {
                 .filter(|change| preview.register_launch && change.kind == ChangeKind::Add)
                 .map(|change| change.source_id.as_str())
         };
-        let outcome = if preview.portrait_inputs.is_some()
+        let outcome = if preview.legacy_artwork_inputs.is_some()
             || !preview.gog_inputs.is_empty()
             || copy_additions().next().is_some()
         {
-            let target = Settings {
-                steam_root: preview.plan.root().to_owned(),
-                ..Settings::default()
-            };
             planner.apply_unified_with_check(&preview.plan, &BTreeMap::new(), || {
+                self.validate_title_inputs(&target, preview.profile, &preview.title_inputs)
+                    .map_err(std::io::Error::other)?;
                 self.validate_copy_additions(&target, preview.profile, copy_additions())
                     .map_err(std::io::Error::other)?;
+                if let Some(inputs) = &preview.legacy_artwork_inputs {
+                    let settings = self.settings().map_err(std::io::Error::other)?;
+                    if settings != inputs.settings
+                        || self
+                            .hidden_badges(&settings, preview.profile)
+                            .map_err(std::io::Error::other)?
+                            != inputs.hidden_badges
+                    {
+                        return Err(std::io::Error::other(
+                            "Artwork settings changed. Review the Steam update again.",
+                        ));
+                    }
+                    self.validate_artwork_choices(&settings, &inputs.choices)
+                        .map_err(std::io::Error::other)?;
+                }
                 if let Some(inputs) = &preview.portrait_inputs {
                     let mut settings = self.settings().map_err(std::io::Error::other)?;
                     settings.steam_root = target.steam_root.clone();
                     let ids = inputs.evidence.modes.keys().cloned().collect();
-                    if !settings.grayscale_uninstalled_steam
-                        || self
-                            .review_portrait_installation(&settings, preview.profile, &ids)
-                            .map_err(std::io::Error::other)?
-                            != *inputs
+                    if self
+                        .review_portrait_installation(&settings, preview.profile, &ids)
+                        .map_err(std::io::Error::other)?
+                        != *inputs
                     {
                         return Err(std::io::Error::other(
                             "Installation status changed. Review the updated library.",
@@ -509,6 +585,24 @@ impl Workspace {
             planner.apply(&preview.plan)
         };
         outcome.map_err(|error| format!("Apply Steam preview: {error}"))
+    }
+
+    fn validate_title_inputs(
+        &self,
+        settings: &Settings,
+        profile: u32,
+        inputs: &BTreeMap<StoreProductId, Option<String>>,
+    ) -> Result<(), String> {
+        if !inputs.is_empty() {
+            let titles = self.title_overrides(settings, profile)?;
+            if inputs
+                .iter()
+                .any(|(id, title)| titles.get(id) != title.as_ref())
+            {
+                return Err("A display title changed. Review again.".into());
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn profile_state_file(

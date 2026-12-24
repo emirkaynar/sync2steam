@@ -53,6 +53,11 @@ try {
     $sections.Add('The embedded GPUI Kit SVGs include Lucide (ISC) and Feather-derived artwork (MIT). See LICENSE-LUCIDE below. The bundled SQLite engine is in the public domain (https://sqlite.org/copyright.html).')
     $sections.Add('Normal dependencies are candidates for inclusion in the executable. Build-only entries cover build scripts, procedural macros and their dependencies. Full texts follow the inventory.')
 
+    $cueAssets = Join-Path (Split-Path -Parent $PSScriptRoot) 'crates/steam/src/cues/assets'
+    $sections.Add("`nSteam artwork cue assets | SIL Open Font License 1.1")
+    Add-Notice 'Inter outlines in the artwork badges' ([IO.File]::ReadAllText((Join-Path $cueAssets 'Inter-OFL.txt'), $utf8))
+    Add-Notice 'Noto Sans Regular embedded in the fallback portrait renderer' ([IO.File]::ReadAllText((Join-Path $cueAssets 'NotoSans-OFL.txt'), $utf8))
+
     $keys = [string[]]$byName.Keys
     [Array]::Sort($keys, [StringComparer]::Ordinal)
     foreach ($key in $keys) {
@@ -89,6 +94,9 @@ try {
             } elseif ($key -ceq 'taffy 0.15.1') {
                 # Upstream LICENSE at .cargo_vcs_info.json commit 0064bd54cbe38bf1d8bcd6ec6ab0704d45fb048a.
                 Add-Notice 'LICENSE' ([IO.File]::ReadAllText("$PSScriptRoot/notices/taffy-0.15.1-LICENSE.txt", $utf8))
+            } elseif ($key -ceq 'harfrust 0.5.2') {
+                # Upstream LICENSE at .cargo_vcs_info.json commit efdae3142ab76a2f1524d72cff9e3dfdc5afd7ca.
+                Add-Notice 'LICENSE' ([IO.File]::ReadAllText("$PSScriptRoot/notices/harfrust-0.5.2-LICENSE.txt", $utf8))
             } elseif ($key -ceq 'seahash 4.1.0' -and $p.license -ceq 'MIT') {
                 $mit = [IO.File]::ReadAllText("$rustDocs/licenses/MIT.txt", $utf8)
                 Add-Notice 'MIT License' ($mit.Replace('<year> <copyright holders>', ($p.authors -join ', ')))

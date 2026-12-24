@@ -15,6 +15,62 @@ fn members(envelope: &Json) -> Json {
 }
 
 #[test]
+fn reviewed_rename_preserves_identity_and_rejects_title_conflicts() {
+    let fixture = fixture();
+    let profile = &fixture.profile;
+    seed_collection_namespace(profile);
+    foreign_record(profile, "Already used");
+    let names = ShortcutCollectionNames::default();
+    let initial = profile
+        .preview_add_remove(
+            &[ChangeRequest::Upsert(fixture.desired.clone())],
+            false,
+            &names,
+        )
+        .unwrap();
+    profile.apply_with(&initial, &closed).unwrap();
+    let binding = profile.verified_managed().unwrap().pop().unwrap();
+    let before_collections = entries(profile);
+    let request = |old: &str, title: &str| ChangeRequest::Rename {
+        source_id: binding.source_id.clone(),
+        old_title: old.into(),
+        title: title.into(),
+    };
+    for request in [
+        request(&binding.title, "already USED"),
+        request(&binding.title, "Invalid\nname"),
+    ] {
+        assert!(
+            profile
+                .preview_add_remove(&[request], false, &names)
+                .is_err()
+        );
+    }
+    let stale = profile
+        .preview_add_remove(&[request("Stale name", "New name")], false, &names)
+        .unwrap();
+    assert_eq!(
+        stale.blocked_shortcuts().collect::<Vec<_>>(),
+        [binding.source_id.as_str()]
+    );
+    assert!(stale.changes().is_empty());
+    let mut expected = binding.clone();
+    expected.title = "Renamed game".into();
+    let plan = profile
+        .preview_add_remove(&[request(&binding.title, &expected.title)], false, &names)
+        .unwrap();
+    assert_eq!(plan.changes()[0].kind, ChangeKind::Update);
+    assert_eq!(plan.changes()[0].app_id, binding.app_id);
+    assert_eq!(plan.changes()[0].artwork_changes, 0);
+    assert!(plan.collection_changes().is_empty());
+    let running = || Err(io::Error::from(io::ErrorKind::WouldBlock));
+    assert!(profile.apply_with(&plan, &running).is_err());
+    profile.apply_with(&plan, &closed).unwrap();
+    assert_eq!(profile.verified_managed().unwrap(), [expected]);
+    assert_eq!(entries(profile), before_collections);
+}
+
+#[test]
 fn add_remove_renames_existing_epic_and_preserves_legacy_and_manual_collection_data() {
     let fixture = fixture();
     let profile = &fixture.profile;
@@ -49,7 +105,7 @@ fn add_remove_renames_existing_epic_and_preserves_legacy_and_manual_collection_d
     added.token = "abcd_0123456789abce".into();
     let names = ShortcutCollectionNames::default();
     let review = profile
-        .preview_add_remove(
+        .preview_add_remove_with_collection_intent(
             &[
                 ChangeRequest::Upsert(added),
                 ChangeRequest::Remove {
@@ -58,6 +114,10 @@ fn add_remove_renames_existing_epic_and_preserves_legacy_and_manual_collection_d
             ],
             false,
             &names,
+            &crate::ShortcutCollectionIntent {
+                rename: BTreeSet::from([crate::ShortcutCollectionScope::Store("epic".into())]),
+                ..Default::default()
+            },
         )
         .unwrap();
     let added_id = review.changes()[0].app_id;
@@ -90,12 +150,19 @@ fn add_remove_renames_existing_epic_and_preserves_legacy_and_manual_collection_d
     let no_shortcuts = profile.preview_add_remove(&[], false, &rename).unwrap();
     assert!(no_shortcuts.files().is_empty());
     let removal = profile
-        .preview_add_remove(
+        .preview_add_remove_with_collection_intent(
             &[ChangeRequest::Remove {
                 source_id: "epic:namespace:another:artifact".into(),
             }],
             false,
             &rename,
+            &crate::ShortcutCollectionIntent {
+                rename: BTreeSet::from([
+                    crate::ShortcutCollectionScope::Store("epic".into()),
+                    crate::ShortcutCollectionScope::Aggregate,
+                ]),
+                ..Default::default()
+            },
         )
         .unwrap();
     profile.apply_with(&removal, &closed).unwrap();

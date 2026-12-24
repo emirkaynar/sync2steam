@@ -94,6 +94,7 @@ impl SelectItem for ProfileItem {
 }
 
 pub(crate) struct Desktop {
+    pub(crate) game_menu: Option<crate::library::menu::GameMenu>,
     pub(crate) material_active: bool,
     pub(crate) high_contrast: bool,
     pub(crate) badge_settings: crate::library::store_badges::BadgeSettings,
@@ -114,6 +115,7 @@ pub(crate) struct Desktop {
     pub details_focus: FocusHandle,
     pub details_generation: usize,
     pub preferences_slot: sync2steam_steam::ArtworkSlot,
+    pub(crate) hidden_badges: std::collections::BTreeSet<String>,
     pub artwork_settings: crate::settings::artwork_panel::ArtworkSettings,
     #[cfg(windows)]
     pub artwork_publication: crate::artwork::publication_ui::ArtworkPublication,
@@ -226,6 +228,7 @@ impl Desktop {
         .detach();
         let settings_scroll = ScrollHandle::new();
         let view = Self {
+            game_menu: None,
             material_active,
             high_contrast: material.contrast.is_some(),
             badge_settings: crate::library::store_badges::BadgeSettings::new(window, cx),
@@ -246,6 +249,7 @@ impl Desktop {
             details_focus: cx.focus_handle(),
             details_generation: 0,
             preferences_slot: sync2steam_steam::ArtworkSlot::Portrait,
+            hidden_badges: Default::default(),
             artwork_settings: crate::settings::artwork_panel::ArtworkSettings::new(
                 settings_scroll.clone(),
                 cx,
@@ -441,6 +445,7 @@ impl Desktop {
             self.return_focus = window.focused(cx);
         }
         if self.page == Page::Settings && page != Page::Settings {
+            self.artwork_settings.reset_preview();
             self.reset_artwork_key_input(window, cx);
         }
         self.page = page;
@@ -514,6 +519,9 @@ impl Desktop {
     }
 
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.cancel_title_rename(window, cx) {
+            return true;
+        }
         match self.page {
             Page::Settings if !self.is_busy() => {
                 if !self.cancel_artwork_cache_confirmation(window, cx) {
@@ -724,6 +732,9 @@ impl Render for Desktop {
         );
         let content = content.child(design::ring(details, RADIUS, cx));
         root = root.child(content).child(self.render_pills(window, cx));
+        if let Some(menu) = self.render_game_menu(window, cx) {
+            root = root.child(menu);
+        }
         if self.page != Page::Library {
             root = root.child(self.modal(window, cx).into_any_element());
         }

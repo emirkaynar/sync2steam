@@ -145,7 +145,7 @@ impl Desktop {
             .flex_shrink_0()
             .h(px(20.))
             .px(px(5.))
-            .rounded(px(crate::desktop::design::SMALL))
+            .rounded(px(crate::desktop::design::PILL))
             .border_1()
             .border_color(border)
             .bg(fill)

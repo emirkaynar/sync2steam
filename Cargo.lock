@@ -6252,6 +6252,7 @@ version = "0.0.1"
 name = "sync2steam-steam"
 version = "0.0.1"
 dependencies = [
+ "cosmic-text",
  "crc32fast",
  "image",
  "keyvalues-parser",

@@ -353,12 +353,7 @@ impl Desktop {
                             .ghost()
                             .disabled(disabled)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.copy_editor.picking = true;
-                                this.copy_editor.query.update(cx, |input, cx| {
-                                    input.set_value("", window, cx);
-                                    input.focus(window, cx);
-                                });
-                                cx.notify();
+                                this.start_copy_search(window, cx);
                             })),
                     ),
                 );
@@ -403,6 +398,34 @@ impl Desktop {
             return;
         }
         self.apply_copy_edit(replacement, anchor.clone(), window, cx);
+    }
+
+    pub(super) fn game_copy_action(
+        &mut self,
+        id: &StoreProductId,
+        unlink: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_game_details(id, window, cx);
+        self.focus_details_stores(window, cx);
+        if unlink {
+            if let Some((anchor, _)) = self.library.copies.link_for(id.as_str()) {
+                let anchor = anchor.to_owned();
+                self.edit_copy_link(&anchor, CopyEdit::Unlink, window, cx);
+            }
+        } else {
+            self.start_copy_search(window, cx);
+        }
+    }
+
+    fn start_copy_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.copy_editor.picking = true;
+        self.copy_editor.query.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
     }
 
     fn edit_copy_link(

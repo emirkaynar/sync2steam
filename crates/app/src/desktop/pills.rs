@@ -157,6 +157,12 @@ impl Desktop {
                 }
             }
             PillAction::Clear => {
+                let ids = self.library.selected.keys().cloned().collect::<Vec<_>>();
+                if let Err(error) = self.undo_display_titles(ids.iter(), cx) {
+                    self.error = Some(error);
+                    cx.notify();
+                    return;
+                }
                 self.library.selected.clear();
                 self.library.selected_only = false;
                 self.status_focus.focus(window, cx);

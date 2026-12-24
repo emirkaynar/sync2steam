@@ -1,18 +1,21 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt, io,
     path::Path,
     time::{Duration, Instant},
 };
 
-use sync2steam_core::{InstallationState, Product};
+use sync2steam_core::{InstallationState, Product, StoreProductId};
 use sync2steam_steam::{
-    ApplyOutcome, ArtworkSlot, ChangeKind, ChangeRequest, DesiredShortcut, InstallStatus,
-    PlannedChange, SharedPlanState, ShortcutCollectionError, ShortcutCollectionNames,
-    ShortcutCollectionScope,
+    ApplyOutcome, ArtworkConflict, ArtworkConflictKind, ArtworkSlot, ChangeKind, ChangeRequest,
+    DesiredShortcut, InstallStatus, PlannedChange, SharedPlanState, ShortcutCollectionError,
+    ShortcutCollectionNames, ShortcutCollectionReview, ShortcutCollectionScope, ShortcutResolution,
 };
 
-use super::{CollectionPreferences, LibraryDraft, artwork_inputs::Choices};
+use super::{
+    CollectionPreferences, LibraryDraft,
+    artwork_inputs::{ArtworkContext, Choices, SelectionStamp, needs_artwork_evidence},
+};
 use super::{
     EpicSnapshot, Observations, Preview, confirmed_status, observe_epic_source,
     observe_installation, parse_source_id,
@@ -53,16 +56,55 @@ pub(crate) enum ShortcutSelectionError {
         message: String,
         skip: CollectionSkip,
     },
+    Artwork {
+        message: String,
+        kind: ArtworkConflictKind,
+    },
     Other(String),
 }
 
 impl fmt::Display for ShortcutSelectionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Collection { message, .. } | Self::Capacity(message) | Self::Other(message) => {
-                formatter.write_str(message)
-            }
+            Self::Collection { message, .. }
+            | Self::Artwork { message, .. }
+            | Self::Capacity(message)
+            | Self::Other(message) => formatter.write_str(message),
         }
+    }
+}
+
+impl ShortcutSelectionError {
+    pub(super) fn diagnostic_reason(&self) -> &'static str {
+        match self {
+            Self::Capacity(_) => "Reviewed batch exceeds its capacity",
+            Self::Collection { .. } => "Collection needs review",
+            Self::Artwork { kind, .. } => crate::diagnostics::artwork_conflict_reason(*kind),
+            Self::Other(message) => crate::diagnostics::failure_reason(message),
+        }
+    }
+}
+
+fn shortcut_artwork_error(
+    conflict: &ArtworkConflict,
+    title: Option<&str>,
+) -> ShortcutSelectionError {
+    let game = title.map_or_else(
+        || format!("Steam shortcut {}", conflict.app_id),
+        |title| format!("“{title}”"),
+    );
+    let slot = crate::artwork::slot_name(conflict.slot);
+    let message = match conflict.kind {
+        ArtworkConflictKind::ForeignGrid => format!(
+            "{game} · {slot}. An existing Steam image blocks this change. Move that image out of Steam’s grid folder before retrying Apply, or leave this game out of the selection."
+        ),
+        ArtworkConflictKind::RetainedColorPortrait => format!(
+            "{game} · {slot}. Sync2Steam couldn’t verify its separately saved original portrait. Select the original cover in Details → Artwork and retry Apply, or leave this game out. Deleting Steam grid files won’t clear the saved original."
+        ),
+    };
+    ShortcutSelectionError::Artwork {
+        message,
+        kind: conflict.kind,
     }
 }
 
@@ -112,8 +154,19 @@ pub(super) struct ReviewedSelection {
     portrait_observed: Option<PortraitEvidence>,
     gog_inputs: Vec<Product>,
     choices: Choices,
+    hidden_badges: BTreeSet<String>,
     pending_icons: PendingIcons,
     completed_icons: BTreeSet<String>,
+    blocked: BTreeMap<String, String>,
+    title_inputs: BTreeMap<StoreProductId, Option<String>>,
+    rename_inputs: BTreeMap<StoreProductId, RenameSelection>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct RenameSelection {
+    pub old_title: String,
+    pub title: String,
+    pub saved: Option<String>,
 }
 
 const SHORTCUT_BATCH_SIZE: usize = 64;
@@ -125,10 +178,15 @@ struct ShortcutBatch {
     include_icons: bool,
     artwork: String,
     choices: Choices,
+    hidden_badges: BTreeSet<String>,
     observed: Observations,
     portrait_observed: Option<PortraitEvidence>,
     gog_inputs: Vec<Product>,
     collections: Vec<sync2steam_steam::CollectionChange>,
+    groups: Vec<ShortcutCollectionReview>,
+    blocked: BTreeMap<String, String>,
+    title_inputs: BTreeMap<StoreProductId, Option<String>>,
+    changes: Vec<PlannedChange>,
 }
 
 struct ShortcutInventory {
@@ -149,6 +207,9 @@ pub(crate) struct ShortcutSelection {
     batches: Vec<ShortcutBatch>,
     pub profile: u32,
     pub changes: Vec<PlannedChange>,
+    pub blocked: BTreeMap<String, String>,
+    pub collection_groups: Vec<ShortcutCollectionReview>,
+    pub has_writes: bool,
     pub warnings: Vec<String>,
 }
 
@@ -162,30 +223,47 @@ impl ShortcutSelection {
 pub(crate) struct ShortcutApplyResult {
     pub additions: usize,
     pub removals: usize,
+    pub renames: usize,
     pub completed: BTreeSet<String>,
+    pub blocked: BTreeSet<String>,
     pub warnings: Vec<String>,
     pub error: Option<String>,
 }
 
-fn shortcut_draft(intents: &[(&String, bool)]) -> LibraryDraft {
+#[derive(Clone, Copy)]
+enum Intent<'a> {
+    Add,
+    Remove,
+    Rename(&'a RenameSelection),
+}
+
+fn shortcut_draft(intents: &[(&String, Intent<'_>)]) -> LibraryDraft {
     let mut draft = LibraryDraft::default();
-    for &(source, add) in intents {
-        if add {
-            draft.additions.insert(source.clone());
-        } else {
-            draft.removals.insert(source.clone());
+    for &(source, intent) in intents {
+        match intent {
+            Intent::Add => {
+                draft.additions.insert(source.clone());
+            }
+            Intent::Remove => {
+                draft.removals.insert(source.clone());
+            }
+            Intent::Rename(rename) => {
+                draft.renames.insert(source.clone(), rename.clone());
+            }
         }
     }
     draft
 }
 
 fn plan_shortcut_batches<T>(
-    intents: &[(&String, bool)],
+    intents: &[(&String, Intent<'_>)],
     include_icons: bool,
     review: &mut impl FnMut(LibraryDraft, bool) -> Result<T, ShortcutSelectionError>,
     output: &mut Vec<T>,
 ) -> Result<(), ShortcutSelectionError> {
-    match review(shortcut_draft(intents), include_icons) {
+    let draft = shortcut_draft(intents);
+    let include_icons = include_icons && !(draft.additions.is_empty() && draft.removals.is_empty());
+    match review(draft, include_icons) {
         Ok(batch) => output.push(batch),
         Err(ShortcutSelectionError::Capacity(_)) if include_icons => {
             plan_shortcut_batches(intents, false, review, output)?;
@@ -209,6 +287,10 @@ impl Workspace {
         skip: CollectionSkip,
     ) -> Result<ShortcutSelection, ShortcutSelectionError> {
         if !expected.additions.is_disjoint(&expected.removals)
+            || expected
+                .renames
+                .keys()
+                .any(|id| expected.additions.contains(id) || expected.removals.contains(id))
             || !expected.updates.is_empty()
             || expected.status
             || expected.artwork
@@ -219,18 +301,28 @@ impl Workspace {
         let intents: Vec<_> = expected
             .removals
             .iter()
-            .map(|id| (id, false))
-            .chain(expected.additions.iter().map(|id| (id, true)))
+            .map(|id| (id, Intent::Remove))
+            .chain(
+                expected
+                    .renames
+                    .iter()
+                    .map(|(id, rename)| (id, Intent::Rename(rename))),
+            )
+            .chain(expected.additions.iter().map(|id| (id, Intent::Add)))
             .collect();
         let icon_exclusions = expected
             .additions
             .union(&expected.removals)
+            .chain(expected.renames.keys())
             .cloned()
             .collect();
         let inventory = self.shortcut_inventory(settings, expected.additions.iter());
         let mut state = None;
         let mut changes = Vec::new();
         let mut warnings = BTreeSet::new();
+        let mut blocked = BTreeMap::new();
+        let mut collection_groups = BTreeMap::new();
+        let mut has_writes = false;
         let mut batches = Vec::new();
         let mut added_ids = BTreeSet::new();
         let mut added_titles = BTreeSet::new();
@@ -243,7 +335,8 @@ impl Workspace {
                 include_icons.then_some(&icon_exclusions),
                 &inventory,
             )?;
-            if (draft.additions.len() + draft.removals.len() > 1 || include_icons)
+            if (draft.additions.len() + draft.removals.len() + draft.renames.len() > 1
+                || include_icons)
                 && !preview.plan.shortcut_batch_has_backup_headroom()
             {
                 return Err(ShortcutSelectionError::Capacity(
@@ -270,24 +363,39 @@ impl Workspace {
                 state = Some(inputs);
             }
             for change in &preview.changes {
-                if change.kind == ChangeKind::Add
-                    && (!added_ids.insert(change.app_id)
-                        || !added_titles.insert(change.title.to_ascii_lowercase()))
+                if (change.kind == ChangeKind::Add && !added_ids.insert(change.app_id))
+                    || ((change.kind == ChangeKind::Add
+                        || draft.renames.contains_key(&change.source_id))
+                        && !added_titles.insert(change.title.to_ascii_lowercase()))
                 {
                     return Err("Two selected games would use the same Steam shortcut. Change the selection and try again.".into());
                 }
             }
             changes.extend(preview.changes.iter().cloned());
             warnings.extend(preview.warnings);
+            blocked.extend(reviewed.blocked.clone());
+            has_writes |= !preview.files.is_empty();
+            for group in preview.plan.collection_groups() {
+                let summary = collection_groups
+                    .entry(group.scope.clone())
+                    .or_insert_with(|| group.clone());
+                summary.added.extend(&group.added);
+                summary.removed.extend(&group.removed);
+            }
             Ok(ShortcutBatch {
                 draft,
                 include_icons,
                 artwork: preview.plan.artwork_fingerprint(),
                 choices: reviewed.choices.clone(),
+                hidden_badges: reviewed.hidden_badges.clone(),
                 observed: reviewed.observed.clone(),
                 portrait_observed: reviewed.portrait_observed.clone(),
                 gog_inputs: reviewed.gog_inputs.clone(),
                 collections: preview.collection_changes,
+                groups: preview.plan.collection_groups().to_vec(),
+                blocked: reviewed.blocked.clone(),
+                title_inputs: reviewed.title_inputs.clone(),
+                changes: preview.changes,
             })
         };
         let mut chunks = intents.chunks(SHORTCUT_BATCH_SIZE).peekable();
@@ -308,6 +416,9 @@ impl Workspace {
             icon_exclusions,
             batches,
             changes,
+            blocked,
+            collection_groups: collection_groups.into_values().collect(),
+            has_writes,
             warnings: warnings.into_iter().collect(),
         })
     }
@@ -344,11 +455,15 @@ impl Workspace {
                 .filter(|(source, _)| !committed_removals.contains(*source)));
         if preview.plan.shortcut_batch_state(false) != *before
             || fresh.choices != batch.choices
+            || fresh.hidden_badges != batch.hidden_badges
             || fresh.observed != batch.observed
             || fresh.portrait_observed != batch.portrait_observed
             || fresh.gog_inputs != batch.gog_inputs
             || fresh.preferences != selection.preferences
             || fresh.copies != selection.copies
+            || fresh.title_inputs != batch.title_inputs
+            || fresh.blocked != batch.blocked
+            || preview.changes != batch.changes
             || !pending_matches
             || preview.plan.artwork_fingerprint() != batch.artwork
         {
@@ -371,7 +486,9 @@ impl Workspace {
                 &committed_removals,
                 &inventory,
             )?;
-            if fresh.collection_changes != batch.collections {
+            if fresh.collection_changes != batch.collections
+                || fresh.plan.collection_groups() != batch.groups
+            {
                 return Err("Steam collections changed. Apply again to continue.".into());
             }
         }
@@ -382,7 +499,27 @@ impl Workspace {
         &self,
         selection: &ShortcutSelection,
     ) -> ShortcutApplyResult {
-        self.apply_shortcut_selection_with(selection, |preview| self.apply(preview).map(|_| ()))
+        let mut result = self
+            .apply_shortcut_selection_with(selection, |preview| self.apply(preview).map(|_| ()));
+        if result.renames != 0
+            && let Err(error) = self.finish_title_renames(&selection.settings, selection.profile)
+        {
+            result.error.get_or_insert(error);
+        }
+        if result.error.is_none()
+            && selection.has_writes
+            && let Err(error) = self.with_background_policy_lock(|| {
+                self.acknowledge_collection_names(
+                    &selection.settings,
+                    selection.profile,
+                    &selection.preferences,
+                    &selection.collection_groups,
+                )
+            })
+        {
+            result.error = Some(error);
+        }
+        result
     }
 
     fn shortcut_inventory<'a>(
@@ -415,26 +552,40 @@ impl Workspace {
         selection: &ShortcutSelection,
         mut apply: impl FnMut(&Preview) -> Result<(), String>,
     ) -> ShortcutApplyResult {
-        let mut result = ShortcutApplyResult::default();
+        let mut result = ShortcutApplyResult {
+            blocked: selection.blocked.keys().cloned().collect(),
+            ..Default::default()
+        };
         let update = sync2steam_steam::BackupUpdate::new();
         let mut before = selection.before.clone();
         let mut committed_removals = BTreeSet::new();
         let inventory = selection.inventory(self);
         for (index, batch) in selection.batches.iter().enumerate() {
+            let additions = batch
+                .changes
+                .iter()
+                .filter(|change| change.kind == ChangeKind::Add);
+            let removals = batch
+                .changes
+                .iter()
+                .filter(|change| change.kind == ChangeKind::Remove);
+            let renames = batch.changes.iter().filter(|change| {
+                change.kind == ChangeKind::Update
+                    && batch.draft.renames.contains_key(&change.source_id)
+            });
             let count = |prefix: &str| {
-                batch
-                    .draft
-                    .additions
-                    .iter()
-                    .chain(&batch.draft.removals)
-                    .filter(|id| id.starts_with(prefix))
+                additions
+                    .clone()
+                    .chain(removals.clone())
+                    .chain(renames.clone())
+                    .filter(|change| change.source_id.starts_with(prefix))
                     .count()
             };
             self.log(crate::diagnostics::Event::ShortcutBatch {
                 index: index + 1,
                 total: selection.batches.len(),
-                additions: batch.draft.additions.len(),
-                removals: batch.draft.removals.len(),
+                additions: additions.clone().count(),
+                removals: removals.clone().count(),
                 gog: count("gog:"),
                 epic: count("epic:"),
             });
@@ -449,6 +600,40 @@ impl Workspace {
                     )
                 })
                 .and_then(|mut preview| {
+                    let groups = preview.plan.collection_groups();
+                    // Earlier batches can already have repaired memberships that were
+                    // also visible during this batch's review.
+                    let collections_match =
+                        if index == 0 {
+                            groups == batch.groups
+                                && preview.collection_changes == batch.collections
+                        } else {
+                            let same_group = |fresh: &ShortcutCollectionReview,
+                                          reviewed: &ShortcutCollectionReview| {
+                            fresh.scope == reviewed.scope
+                                && fresh.id == reviewed.id
+                                && fresh.name == reviewed.name
+                        };
+                            batch.groups.iter().all(|reviewed| {
+                                groups.iter().any(|fresh| same_group(fresh, reviewed))
+                            }) && groups.iter().all(|fresh| {
+                                batch.groups.iter().any(|reviewed| {
+                                    same_group(fresh, reviewed)
+                                        && fresh.added.is_subset(&reviewed.added)
+                                        && fresh.removed.is_subset(&reviewed.removed)
+                                }) || (fresh.added.is_empty()
+                                    && fresh.removed.is_empty()
+                                    && selection.batches[..index].iter().any(|previous| {
+                                        previous
+                                            .groups
+                                            .iter()
+                                            .any(|reviewed| same_group(fresh, reviewed))
+                                    }))
+                            })
+                        };
+                    if !collections_match {
+                        return Err("Steam collections changed. Apply again to continue.".into());
+                    }
                     preview.plan.group_backup(&update);
                     let after = preview.plan.shortcut_batch_state(true);
                     apply(&preview)?;
@@ -457,13 +642,18 @@ impl Workspace {
             match applied {
                 Ok((after, warnings)) => {
                     before = after;
-                    result.additions += batch.draft.additions.len();
-                    result.removals += batch.draft.removals.len();
-                    result
-                        .completed
-                        .extend(batch.draft.additions.union(&batch.draft.removals).cloned());
+                    result.additions += additions.clone().count();
+                    result.removals += removals.clone().count();
+                    result.renames += renames.clone().count();
+                    committed_removals
+                        .extend(removals.clone().map(|change| change.source_id.clone()));
+                    result.completed.extend(
+                        additions
+                            .chain(removals)
+                            .chain(renames)
+                            .map(|change| change.source_id.clone()),
+                    );
                     result.warnings.extend(warnings);
-                    committed_removals.extend(batch.draft.removals.iter().cloned());
                 }
                 Err(error) => {
                     result.error = Some(error);
@@ -494,7 +684,7 @@ impl Workspace {
         icon_exclusions: Option<&BTreeSet<String>>,
         inventory: &ShortcutInventory,
     ) -> Result<Preview, ShortcutSelectionError> {
-        let count = expected.additions.len() + expected.removals.len();
+        let count = expected.additions.len() + expected.removals.len() + expected.renames.len();
         if count == 0
             || !expected.additions.is_disjoint(&expected.removals)
             || !expected.updates.is_empty()
@@ -511,30 +701,47 @@ impl Workspace {
         if planner.pending_recovery().map_err(planning_error)? {
             return Err("Open Settings → Advanced to recover the previous change.".into());
         }
-        let existing = planner.verified_managed().map_err(planning_error)?;
+        let existing = planner
+            .verified_shortcut_bindings()
+            .map_err(planning_error)?;
+        let resolutions = if expected.additions.is_empty() {
+            BTreeMap::new()
+        } else {
+            planner.shortcut_resolutions().map_err(planning_error)?
+        };
+        let mut blocked = BTreeMap::new();
         let managed: BTreeSet<_> = existing
             .iter()
             .map(|game| game.source_id.as_str())
             .collect();
-        if expected
+        let additions: BTreeSet<_> = expected
             .additions
             .iter()
-            .any(|source| managed.contains(source.as_str()))
-            || expected
-                .removals
-                .iter()
-                .any(|source| !managed.contains(source.as_str()))
-        {
-            return Err("This Steam library changed. Refresh and select the games again.".into());
-        }
+            .filter_map(|source| match resolutions.get(source) {
+                None | Some(ShortcutResolution::Missing) => Some(source.clone()),
+                Some(ShortcutResolution::Verified { .. }) => {
+                    blocked.insert(
+                        source.clone(),
+                        "The shortcut already exists in Steam.".into(),
+                    );
+                    None
+                }
+                Some(ShortcutResolution::Ambiguous | ShortcutResolution::Unreadable) => {
+                    blocked.insert(
+                        source.clone(),
+                        "The Steam shortcut could not be verified.".into(),
+                    );
+                    None
+                }
+            })
+            .collect();
         let dispatcher = current_dispatcher()?;
-        self.validate_copy_additions(
-            settings,
-            profile,
-            expected.additions.iter().map(String::as_str),
-        )?;
+        self.validate_copy_additions(settings, profile, additions.iter().map(String::as_str))?;
         let preferences = self.collection_preferences(settings, profile)?;
         let copies = self.copy_preferences(settings, profile)?;
+        let titles = self.title_overrides(settings, profile)?;
+        let mut title_inputs = BTreeMap::new();
+        let mut rename_inputs = BTreeMap::new();
         let mut stores = if preferences.enabled && !skip.all {
             preferences.store_names()
         } else {
@@ -551,32 +758,34 @@ impl Workspace {
                 .map(|(anchor, link)| (anchor.clone(), BTreeSet::from([link.other.clone()])))
                 .collect(),
         };
-        let epic_ids: BTreeSet<_> = expected
-            .additions
+        let epic_ids: BTreeSet<_> = additions
             .iter()
             .filter(|id| id.starts_with("epic:"))
             .cloned()
             .collect();
         let scanned = observe_epic_source(inventory.source.clone(), &epic_ids);
         let portrait_observed =
-            (settings.grayscale_uninstalled_steam && !expected.additions.is_empty()).then(|| {
+            (needs_artwork_evidence(settings) && !additions.is_empty()).then(|| {
                 // A GOG-only batch skips the Epic catalog scan, but linked copies
                 // still need the same installation sources used at commit time.
                 PortraitSources::for_settings(settings).observe(
-                    &expected.additions,
+                    &additions,
                     &managed,
                     &copies,
                     Instant::now() + Duration::from_secs(25),
                 )
             });
+        let hidden_badges = self.hidden_badges(settings, profile)?;
         let pending_icons = self.pending_icons(settings, profile)?;
         let mut warnings = Vec::new();
         let mut requests = Vec::new();
         let mut choices = Choices::new();
         let mut gog_inputs = Vec::new();
         let mut bytes = 0;
-        for source in &expected.additions {
+        for source in &additions {
             let id = parse_source_id(source)?;
+            let override_title = titles.get(&id).cloned();
+            title_inputs.insert(id.clone(), override_title.clone());
             let (product, status) = match id.store() {
                 "epic" => (
                     Self::selected_product(&inventory.epic, &id)?,
@@ -603,14 +812,18 @@ impl Workspace {
             let grayscale = portrait_observed
                 .as_ref()
                 .and_then(|observed| observed.grayscale(source));
-            let mut artwork =
-                self.review_assets(settings, source, &mut choices, &mut 0, &mut warnings)?;
-            if grayscale.is_some() {
-                artwork = artwork
-                    .into_iter()
-                    .map(|asset| asset.with_portrait_grayscale(grayscale))
-                    .collect();
-            }
+            let artwork = self.review_assets(
+                settings,
+                source,
+                ArtworkContext {
+                    evidence: portrait_observed.as_ref(),
+                    allow_fallback: true,
+                    synthetic_portrait_mode: None,
+                },
+                &mut choices,
+                &mut 0,
+                &mut warnings,
+            )?;
             bytes += artwork.iter().map(|asset| asset.size()).sum::<usize>();
             if bytes > 128 * 1024 * 1024 {
                 return Err(ShortcutSelectionError::Capacity(
@@ -619,7 +832,7 @@ impl Workspace {
             }
             requests.push(ChangeRequest::Upsert(DesiredShortcut {
                 source_id: source.clone(),
-                title: product.title.clone(),
+                title: override_title.unwrap_or_else(|| product.title.clone()),
                 dispatcher: dispatcher.clone(),
                 token: state::hash(source.as_bytes()),
                 status,
@@ -627,14 +840,69 @@ impl Workspace {
                 artwork,
             }));
         }
-        requests.extend(
-            expected
-                .removals
-                .iter()
-                .cloned()
-                .map(|source_id| ChangeRequest::Remove { source_id }),
-        );
-        for (source, choice) in pending_icons.iter().filter(|_| icon_exclusions.is_some()) {
+        requests.extend(expected.removals.iter().filter_map(|source| {
+            if managed.contains(source.as_str()) {
+                Some(ChangeRequest::Remove {
+                    source_id: source.clone(),
+                })
+            } else {
+                blocked.insert(
+                    source.clone(),
+                    "The Steam shortcut could not be verified or was removed.".into(),
+                );
+                None
+            }
+        }));
+        for (source, rename) in &expected.renames {
+            let id = parse_source_id(source)?;
+            let Some(entry) = existing.iter().find(|entry| entry.source_id == *source) else {
+                blocked.insert(
+                    source.clone(),
+                    "The Steam shortcut could not be verified or was removed.".into(),
+                );
+                continue;
+            };
+            if entry.title != rename.old_title {
+                blocked.insert(
+                    source.clone(),
+                    format!(
+                        "The Steam title is now '{}'. Select the rename again.",
+                        entry.title
+                    ),
+                );
+                continue;
+            }
+            if titles.get(&id) != rename.saved.as_ref()
+                || !self.pending_title_renames_match(
+                    settings,
+                    profile,
+                    [(&id, rename.old_title.as_str(), rename.title.as_str())],
+                )?
+            {
+                blocked.insert(
+                    source.clone(),
+                    "The pending rename changed. Select the rename again.".into(),
+                );
+                continue;
+            }
+            title_inputs.insert(id.clone(), rename.saved.clone());
+            rename_inputs.insert(id, rename.clone());
+            requests.push(ChangeRequest::Rename {
+                source_id: source.clone(),
+                old_title: rename.old_title.clone(),
+                title: rename.title.clone(),
+            });
+        }
+        let has_add_remove = requests.iter().any(|request| {
+            matches!(
+                request,
+                ChangeRequest::Upsert(_) | ChangeRequest::Remove { .. }
+            )
+        });
+        for (source, choice) in pending_icons
+            .iter()
+            .filter(|_| has_add_remove && icon_exclusions.is_some())
+        {
             if !managed.contains(source.as_str())
                 || icon_exclusions.is_some_and(|excluded| excluded.contains(source))
             {
@@ -648,10 +916,11 @@ impl Workspace {
             let Some(icon) = icon.filter(|current| current.path == *choice) else {
                 continue;
             };
+            let stamp = SelectionStamp::new(&icon, true);
             match icon.load() {
                 Ok(icon) if bytes + icon.size() <= 128 * 1024 * 1024 => {
                     bytes += icon.size();
-                    choices.insert((source.clone(), ArtworkSlot::Icon), Some(choice.clone()));
+                    choices.insert((source.clone(), ArtworkSlot::Icon), Some(stamp));
                     requests.push(ChangeRequest::RefreshArtwork {
                         source_id: source.clone(),
                         artwork: vec![icon],
@@ -662,8 +931,41 @@ impl Workspace {
             }
         }
         let plan = planner
-            .preview_add_remove(&requests, settings.grayscale_uninstalled_steam, &names)
-            .map_err(planning_error)?;
+            .preview_add_remove_with_collection_intent(
+                &requests,
+                settings.grayscale_uninstalled_steam,
+                &names,
+                &preferences.collection_intent(&names),
+            )
+            .map_err(|error| {
+                if let Some(conflict) = error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<ArtworkConflict>())
+                {
+                    let title = requests
+                        .iter()
+                        .find_map(|request| match request {
+                            ChangeRequest::Upsert(game) if game.source_id == conflict.source_id => {
+                                Some(game.title.as_str())
+                            }
+                            _ => None,
+                        })
+                        .or_else(|| {
+                            existing.iter().find_map(|game| {
+                                (game.source_id == conflict.source_id)
+                                    .then_some(game.title.as_str())
+                            })
+                        });
+                    shortcut_artwork_error(conflict, title)
+                } else {
+                    planning_error(error)
+                }
+            })?;
+        for source in plan.blocked_shortcuts() {
+            blocked
+                .entry(source.to_owned())
+                .or_insert_with(|| "The Steam shortcut could not be verified.".into());
+        }
         let mut added = BTreeSet::new();
         let mut removed = BTreeSet::new();
         let mut completed_icons = BTreeSet::new();
@@ -675,13 +977,23 @@ impl Workspace {
                 ChangeKind::Remove => {
                     removed.insert(change.source_id.clone());
                 }
-                ChangeKind::Update if change.artwork_changes != 0 => {
+                ChangeKind::Update
+                    if change.artwork_changes != 0
+                        && choices.contains_key(&(change.source_id.clone(), ArtworkSlot::Icon)) =>
+                {
                     completed_icons.insert(change.source_id.clone());
                 }
                 _ => {}
             }
         }
-        if added != expected.additions || removed != expected.removals {
+        let unblocked = |sources: &BTreeSet<String>| {
+            sources
+                .iter()
+                .filter(|source| !blocked.contains_key(*source))
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        };
+        if added != unblocked(&expected.additions) || removed != unblocked(&expected.removals) {
             return Err("This Steam library changed. Refresh and select the games again.".into());
         }
         completed_icons.extend(removed);
@@ -698,7 +1010,9 @@ impl Workspace {
             register_launch: false,
             status_inputs: None,
             portrait_inputs: None,
+            legacy_artwork_inputs: None,
             gog_inputs: Vec::new(),
+            title_inputs: BTreeMap::new(),
             unified: None,
             shortcut_selection: Some(Box::new(ReviewedSelection {
                 settings: settings.clone(),
@@ -708,8 +1022,12 @@ impl Workspace {
                 portrait_observed,
                 gog_inputs,
                 choices,
+                hidden_badges,
                 pending_icons,
                 completed_icons,
+                blocked,
+                title_inputs,
+                rename_inputs,
             })),
         })
     }
@@ -750,6 +1068,7 @@ impl Workspace {
             &dyn Fn() -> io::Result<()>,
         ) -> io::Result<ApplyOutcome>,
     ) -> Result<ApplyOutcome, String> {
+        let _artwork_lock = self.lock_artwork()?;
         self.with_background_policy_lock(|| {
             self.log_operation("Check shortcut inputs", || {
                 self.validate_shortcut_inputs(preview.profile, review)
@@ -805,12 +1124,15 @@ impl Workspace {
         if self.settings()? != review.settings
             || self.collection_preferences(&review.settings, profile)? != review.preferences
             || self.copy_preferences(&review.settings, profile)? != review.copies
+            || self.hidden_badges(&review.settings, profile)? != review.hidden_badges
         {
             return Err("Steam settings changed. Try Apply again.".into());
         }
         if self.pending_icons(&review.settings, profile)? != review.pending_icons {
             return Err("An icon choice changed. Try Apply again.".into());
         }
+        self.validate_title_inputs(&review.settings, profile, &review.title_inputs)?;
+        self.validate_rename_inputs(&review.settings, profile, &review.rename_inputs)?;
         let epic_ids: BTreeSet<_> = review.observed.states.keys().cloned().collect();
         if !epic_ids.is_empty()
             && observe_installation(&review.settings, &epic_ids) != review.observed
@@ -818,7 +1140,10 @@ impl Workspace {
             return Err("Installation status changed. Try Apply again.".into());
         }
         if let Some(observed) = &review.portrait_observed {
-            let entries = self.managed(&review.settings, profile)?;
+            let entries = self
+                .planner(&review.settings, profile)?
+                .verified_shortcut_bindings()
+                .map_err(|error| error.to_string())?;
             let managed = entries
                 .iter()
                 .map(|entry| entry.source_id.as_str())
@@ -845,15 +1170,25 @@ impl Workspace {
                 return Err("The selected GOG games changed. Try Apply again.".into());
             }
         }
-        for ((source, slot), expected) in &review.choices {
-            let choice = self.artwork_choice_for_preferences(
-                &review.settings,
-                &parse_source_id(source)?,
-                *slot,
-            )?;
-            if choice.map(|choice| choice.path) != *expected {
-                return Err("An artwork choice changed. Try Apply again.".into());
-            }
+        self.validate_artwork_choices(&review.settings, &review.choices)
+    }
+
+    fn validate_rename_inputs(
+        &self,
+        settings: &Settings,
+        profile: u32,
+        inputs: &BTreeMap<StoreProductId, RenameSelection>,
+    ) -> Result<(), String> {
+        if !inputs.is_empty()
+            && !self.pending_title_renames_match(
+                settings,
+                profile,
+                inputs
+                    .iter()
+                    .map(|(id, rename)| (id, rename.old_title.as_str(), rename.title.as_str())),
+            )?
+        {
+            return Err("A pending rename changed. Try Apply again.".into());
         }
         Ok(())
     }
@@ -865,6 +1200,30 @@ mod tests {
     use serde_json::{Value, json};
     use std::{collections::BTreeMap, fs, path::PathBuf};
     use sync2steam_core::{AccessEvidence, InstallationEvidence, ProductEvidence, StoreProductId};
+
+    #[test]
+    fn artwork_conflicts_name_the_game_and_slot_without_logging_the_title() {
+        let mut conflict = ArtworkConflict {
+            source_id: "gog:fixture".into(),
+            app_id: 42,
+            slot: ArtworkSlot::Hero,
+            kind: ArtworkConflictKind::ForeignGrid,
+        };
+        let error = shortcut_artwork_error(&conflict, Some("Fixture game"));
+        assert!(error.to_string().contains("“Fixture game” · hero"));
+        assert_eq!(
+            error.diagnostic_reason(),
+            "Existing Steam artwork would be overwritten"
+        );
+        conflict.slot = ArtworkSlot::Portrait;
+        conflict.kind = ArtworkConflictKind::RetainedColorPortrait;
+        let error = shortcut_artwork_error(&conflict, None);
+        assert!(error.to_string().contains("Steam shortcut 42 · portrait"));
+        assert_eq!(
+            error.diagnostic_reason(),
+            "Retained color portrait could not be verified"
+        );
+    }
 
     #[test]
     fn desktop_batch_adds_a_cached_gog_product_and_rejects_missing_product() {
@@ -1014,8 +1373,9 @@ mod tests {
             ..settings
         };
         workspace.save_settings(&settings).unwrap();
+        let missing = "gog:missing-shortcut";
         let remove = LibraryDraft {
-            removals: [game.id.to_string()].into(),
+            removals: [game.id.to_string(), missing.to_owned()].into(),
             ..Default::default()
         };
         for intent in [&draft, &remove] {
@@ -1034,7 +1394,7 @@ mod tests {
                 assert!(rejected.completed.is_empty());
                 crate::gog_source::FIXTURE.set(Some(game.clone()));
             }
-            let result = workspace.apply_shortcut_selection_with(&selection, |preview| {
+            let apply = |preview: &Preview| {
                 workspace
                     .apply_shortcut_batch_with(
                         preview,
@@ -1049,14 +1409,97 @@ mod tests {
                         },
                     )
                     .map(|_| ())
-            });
+            };
+            let result = workspace.apply_shortcut_selection_with(&selection, apply);
             assert_eq!(result.error, None);
             assert_eq!(result.additions, intent.additions.len());
-            assert_eq!(result.removals, intent.removals.len());
+            assert_eq!(result.removals, usize::from(!intent.removals.is_empty()));
+            if !intent.removals.is_empty() {
+                assert_eq!(result.completed, BTreeSet::from([game.id.to_string()]));
+                assert_eq!(result.blocked, BTreeSet::from([missing.to_owned()]));
+                assert!(selection.blocked.contains_key(missing));
+            }
             assert_eq!(
                 workspace.managed(&settings, 42).unwrap().len(),
                 intent.additions.len()
             );
+            if !intent.additions.is_empty() {
+                let before = workspace.managed(&settings, 42).unwrap().pop().unwrap();
+                let desired = "Renamed synthetic GOG game";
+                let stage = |title| workspace.stage_test_rename(&settings, 42, &before, title);
+                stage(desired).unwrap();
+                let rename = LibraryDraft {
+                    renames: BTreeMap::from([(
+                        game.id.to_string(),
+                        RenameSelection {
+                            old_title: before.title.clone(),
+                            title: desired.into(),
+                            saved: Some(desired.into()),
+                        },
+                    )]),
+                    ..Default::default()
+                };
+                let review = || {
+                    workspace
+                        .preview_shortcut_selection(
+                            &settings,
+                            42,
+                            &rename,
+                            CollectionSkip::default(),
+                        )
+                        .unwrap()
+                };
+                let selection = review();
+                assert_eq!(selection.changes[0].title, desired);
+                assert_eq!(selection.changes[0].app_id, before.app_id);
+                workspace.preflight_shortcut_selection(&selection).unwrap();
+                stage("Edited after review").unwrap();
+                assert!(workspace.preflight_shortcut_selection(&selection).is_err());
+                let rejected = workspace.apply_shortcut_selection_with(&selection, |_| {
+                    panic!("stale rename reached the writer")
+                });
+                assert!(rejected.error.is_some());
+                assert!(rejected.completed.is_empty());
+                stage(desired).unwrap();
+                let result = workspace.apply_shortcut_selection_with(&review(), apply);
+                assert_eq!(result.error, None);
+                assert_eq!(result.renames, 1);
+                let mut artwork = before.artwork.clone();
+                let portrait = artwork.get_mut(&ArtworkSlot::Portrait).unwrap();
+                assert_eq!(
+                    portrait.source,
+                    sync2steam_steam::ArtworkSource::Fallback {
+                        title: before.title.clone()
+                    },
+                );
+                portrait.source = sync2steam_steam::ArtworkSource::Fallback {
+                    title: desired.into(),
+                };
+                let expected = sync2steam_steam::ManagedShortcut {
+                    title: desired.into(),
+                    artwork,
+                    ..before
+                };
+                assert_eq!(workspace.managed(&settings, 42).unwrap(), [expected]);
+                let existing = workspace
+                    .preview(&settings, 42, std::slice::from_ref(&game.id), &[])
+                    .unwrap();
+                assert_eq!(existing.changes[0].title, desired);
+                workspace.finish_title_renames(&settings, 42).unwrap();
+                assert_eq!(
+                    workspace.title_overrides(&settings, 42).unwrap()[&game.id],
+                    desired
+                );
+                assert!(
+                    !workspace
+                        .pending_title_renames_match(
+                            &settings,
+                            42,
+                            [(&game.id, game.title.as_str(), desired)]
+                        )
+                        .unwrap()
+                );
+            }
         }
         crate::gog_source::FIXTURE.set(None);
         let history = fs::read_to_string(workspace.root.join("logs/sync2steam.log")).unwrap();
@@ -1069,7 +1512,7 @@ mod tests {
     #[test]
     fn a_capacity_boundary_splits_automatically_without_losing_any_intents() {
         let keys: Vec<_> = (0..17).map(|i| format!("game{i:02}")).collect();
-        let intents: Vec<_> = keys.iter().map(|key| (key, true)).collect();
+        let intents: Vec<_> = keys.iter().map(|key| (key, Intent::Add)).collect();
         let mut batches = Vec::new();
         plan_shortcut_batches(
             &intents,

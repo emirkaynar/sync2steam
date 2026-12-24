@@ -159,6 +159,7 @@ impl Plan {
             && self.grid == other.grid
             && self.art_before == other.art_before
             && self.scoped_bindings == other.scoped_bindings
+            && self.blocked_shortcuts == other.blocked_shortcuts
             && self.changes == other.changes
             && self.warnings == other.warnings
             && self.collections == other.collections

@@ -20,7 +20,7 @@ use super::{
 impl ManagedProfile {
     pub(super) fn upsert(
         &self,
-        desired: &DesiredShortcut,
+        (desired, position): (&DesiredShortcut, Option<usize>),
         ledger: &mut Ledger,
         document: &mut Document,
         plan: &mut Plan,
@@ -36,7 +36,7 @@ impl ManagedProfile {
         }
 
         let existing = ledger.entries.get(&desired.source_id);
-        if existing.is_none_or(|binding| !binding.title.eq_ignore_ascii_case(&desired.title))
+        if existing.is_none()
             && document
                 .list()?
                 .iter()
@@ -46,12 +46,12 @@ impl ManagedProfile {
                 "a shortcut already uses this title; choose a distinct display title",
             ));
         }
-        let (mut binding, old_fields, position) = if let Some(binding) = existing {
-            let position = self.verify_binding(document, binding)?;
+        let mut reclaimed_original = None;
+        let mut blocked_slots = BTreeSet::new();
+        let (mut binding, old_fields) = if let Some(position) = position {
             (
-                binding.clone(),
+                existing.expect("verified binding").clone(),
                 document.records[position].fields()?.to_vec(),
-                Some(position),
             )
         } else {
             validate_token(&desired.token)?;
@@ -81,12 +81,22 @@ impl ManagedProfile {
             }
             let dispatcher = path_text(&dispatcher)?;
             let app_id = candidate_app_id(&quote(&dispatcher), &desired.title);
-            if document.record(app_id)?.is_some() {
+            if super::ownership::ShortcutIndex::new(Some(document))?
+                .ids()
+                .contains(&app_id)
+            {
                 return Err(conflict(
                     "shortcut ID collides with an existing record; choose a different title",
                 ));
             }
-            let binding = Binding {
+            if ledger
+                .entries
+                .values()
+                .any(|binding| binding.app_id == app_id)
+            {
+                return Err(conflict("shortcut ID collides with a managed binding"));
+            }
+            let mut binding = Binding {
                 app_id,
                 title: desired.title.clone(),
                 dispatcher,
@@ -96,17 +106,14 @@ impl ManagedProfile {
                 color_original: None,
             };
             self.verify_unique_marker(document, &binding, None)?;
-            // Do not assign an ID to a row if Steam could associate existing custom grid art with it.
-            for slot in ArtworkSlot::ALL {
-                if self.art_at(app_id, slot, plan, artwork_index)?.1.is_some() {
-                    return Err(conflict("shortcut ID is already associated with artwork"));
-                }
-            }
-            (binding, default_fields(app_id), None)
+            (reclaimed_original, blocked_slots) =
+                self.reclaim_artwork(desired, &mut binding, plan, artwork_index, ledger)?;
+            (binding, default_fields(app_id))
         };
 
         let mut slots = BTreeSet::new();
         let before_edits = plan.edits.len();
+        let previous_status = binding.status;
         binding.status = desired.status;
         let grayscale = plan.grayscale
             && if desired.retain_portrait_mode {
@@ -114,9 +121,32 @@ impl ManagedProfile {
             } else {
                 desired.status == InstallStatus::NotInstalled
             };
+        let mut portrait_selected = false;
         for art in &desired.artwork {
             if !slots.insert(art.slot) {
                 return Err(invalid("multiple assets were specified for one slot"));
+            }
+            if blocked_slots.contains(&art.slot) {
+                continue;
+            }
+            if position.is_none()
+                && matches!(&art.cues, Some(crate::artwork::CueArtwork::Fallback(..)))
+                && (reclaimed_original.is_some()
+                    || binding
+                        .art
+                        .get(&ArtworkSlot::Portrait)
+                        .is_some_and(|owned| {
+                            !owned.metadata.as_ref().is_some_and(|metadata| {
+                                matches!(metadata.source, crate::ArtworkSource::Fallback { .. })
+                            })
+                        }))
+            {
+                continue;
+            }
+            portrait_selected |= art.slot == ArtworkSlot::Portrait;
+            if art.cues.is_some() {
+                self.plan_cue_artwork(None, &mut binding, art, plan, artwork_index)?;
+                continue;
             }
             if art.slot == ArtworkSlot::Portrait {
                 let grayscale = art.portrait_grayscale.unwrap_or(grayscale);
@@ -124,7 +154,7 @@ impl ManagedProfile {
                 continue;
             }
             let (target, before) = self.art_at(binding.app_id, art.slot, plan, artwork_index)?;
-            verify_art(before.as_ref(), binding.art.get(&art.slot))?;
+            self.verify_selected_artwork(plan, &binding, art, before.as_ref())?;
             if before.as_ref().map(|file| file.bytes.as_ref()) != Some(art.bytes.as_ref()) {
                 plan.edits
                     .push(Edit::new(target, before, Some(art.bytes.clone())));
@@ -133,16 +163,28 @@ impl ManagedProfile {
                 art.slot,
                 OwnedArt {
                     digest: files::hash(&art.bytes),
+                    metadata: None,
                 },
             );
         }
-        if !slots.contains(&ArtworkSlot::Portrait) {
+        if !portrait_selected && !blocked_slots.contains(&ArtworkSlot::Portrait) {
             self.plan_portrait_mode(&mut binding, None, grayscale, plan, artwork_index)?;
         }
+        if position.is_none() {
+            self.anchor_reclaimed_original(&binding, reclaimed_original, plan)?;
+        }
 
-        binding.title.clone_from(&desired.title);
         let mut fields = old_fields.clone();
-        write_binding(&mut fields, self, &binding)?;
+        if position.is_none() {
+            write_binding(&mut fields, self, &binding)?;
+        } else {
+            if previous_status != binding.status {
+                write_status_tag(&mut fields, binding.status)?;
+            }
+            if slots.contains(&ArtworkSlot::Icon) && binding.art.contains_key(&ArtworkSlot::Icon) {
+                shortcuts::set(&mut fields, "icon", Value::Text(binding.icon(self)?));
+            }
+        }
         let artwork_changes = plan.edits[before_edits..]
             .iter()
             .filter(|edit| matches!(edit.target, Target::Art { .. }))
@@ -158,15 +200,18 @@ impl ManagedProfile {
             document.add(fields)?;
             ChangeKind::Add
         };
-        plan.changes
-            .push(binding.change(&desired.source_id, kind, artwork_changes));
+        let mut change = binding.change(&desired.source_id, kind, artwork_changes);
+        if position.is_some() {
+            change.title = shortcuts::title(&old_fields)?.into();
+        }
+        plan.changes.push(change);
         ledger.entries.insert(desired.source_id.clone(), binding);
         Ok(())
     }
 
     pub(super) fn refresh_status(
         &self,
-        source_id: &str,
+        (source_id, position): (&str, usize),
         (status, update_portrait): (InstallStatus, bool),
         ledger: &mut Ledger,
         document: &mut Document,
@@ -177,7 +222,6 @@ impl ManagedProfile {
             .entries
             .get_mut(source_id)
             .ok_or_else(|| invalid("the selected source has no managed binding"))?;
-        let position = self.verify_binding(document, binding)?;
         let changed = binding.status != status;
         binding.status = status;
         let before = plan.edits.len();
@@ -202,9 +246,78 @@ impl ManagedProfile {
         Ok(())
     }
 
+    fn rename_fallback(
+        &self,
+        binding: &mut Binding,
+        plan: &mut Plan,
+        artwork_index: &GridIndex,
+    ) -> io::Result<bool> {
+        let Some(metadata) = binding
+            .art
+            .get(&ArtworkSlot::Portrait)
+            .and_then(|owned| owned.metadata.as_ref())
+            .filter(|metadata| matches!(metadata.source, crate::ArtworkSource::Fallback { .. }))
+        else {
+            return Ok(false);
+        };
+        let art = crate::Artwork::fallback_portrait(metadata.spec.clone())
+            .for_owned_source(metadata.clone());
+        if let Err(error) = self.plan_cue_artwork(None, binding, &art, plan, artwork_index) {
+            if error.kind() != io::ErrorKind::AlreadyExists {
+                return Err(error);
+            }
+            plan.warnings.push(format!(
+                "Kept the Steam portrait for {}. {error}.",
+                binding.title
+            ));
+        }
+        Ok(true)
+    }
+
+    pub(super) fn rename(
+        &self,
+        (source_id, position): (&str, usize),
+        (old_title, title): (&str, &str),
+        ledger: &mut Ledger,
+        document: &mut Document,
+        plan: &mut Plan,
+        artwork_index: &GridIndex,
+    ) -> io::Result<()> {
+        if title.trim().is_empty() || title.len() > 1024 || title.chars().any(char::is_control) {
+            return Err(invalid(
+                "shortcut title is empty, too long, or contains a control character",
+            ));
+        }
+        let binding = ledger
+            .entries
+            .get_mut(source_id)
+            .ok_or_else(|| invalid("the selected source has no managed binding"))?;
+        if shortcuts::title(document.records[position].fields()?)? != old_title
+            || title == old_title
+        {
+            return Err(conflict("the shortcut name changed since it was selected"));
+        }
+        if document.list()?.iter().any(|shortcut| {
+            shortcut.app_id != binding.app_id && shortcut.name.eq_ignore_ascii_case(title)
+        }) {
+            return Err(conflict(
+                "a shortcut already uses this title; choose a distinct display title",
+            ));
+        }
+        let mut fields = document.records[position].fields()?.to_vec();
+        shortcuts::set(&mut fields, "AppName", Value::Text(title.to_owned()));
+        document.records[position].value = Value::Object(fields);
+        binding.title = title.to_owned();
+        let prior = plan.edits.len();
+        self.rename_fallback(binding, plan, artwork_index)?;
+        plan.changes
+            .push(binding.change(source_id, ChangeKind::Update, plan.edits.len() - prior));
+        Ok(())
+    }
+
     pub(super) fn remove(
         &self,
-        source_id: &str,
+        (source_id, position): (&str, usize),
         ledger: &mut Ledger,
         document: &mut Document,
         plan: &mut Plan,
@@ -214,7 +327,7 @@ impl ManagedProfile {
             .entries
             .remove(source_id)
             .ok_or_else(|| invalid("the selected source has no managed binding"))?;
-        let position = self.verify_binding(document, &binding)?;
+        self.verify_remove_fields(document.records[position].fields()?, &binding)?;
         for (slot, art) in &binding.art {
             let (target, file) = self.art_at(binding.app_id, *slot, plan, artwork_index)?;
             verify_art(file.as_ref(), Some(art))?;

@@ -10,6 +10,15 @@ use sync2steam_steam::ManagedShortcut;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ShortcutIntent {
     Add,
+    Rename {
+        app_id: u32,
+        token: String,
+        title: String,
+        dispatcher: PathBuf,
+        desired: String,
+        previous: Option<String>,
+        saved: Option<String>,
+    },
     Remove {
         app_id: u32,
         token: String,
@@ -118,7 +127,15 @@ impl NameSort {
 
 #[derive(Default)]
 pub(crate) struct LibraryState {
+    pub(super) title_settings: super::titles::TitleSettings,
     pub rows: Vec<usize>,
+    pub(super) hidden_ids: BTreeSet<String>,
+    #[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
+    pub(super) hidden_error: Option<String>,
+    pub(super) hidden_expanded: bool,
+    pub(super) hidden_total: usize,
+    pub(super) hidden_matches: usize,
+    pub(super) visible_count: usize,
     pub stores: BTreeSet<String>,
     pub filter: Filter,
     pub steam_filter: SteamFilter,
@@ -129,6 +146,7 @@ pub(crate) struct LibraryState {
     pub selected: BTreeMap<StoreProductId, ShortcutIntent>,
     pub focused: Option<StoreProductId>,
     pub copies: CopyPreferences,
+    pub(crate) display_titles: BTreeMap<StoreProductId, String>,
     linked_states: BTreeMap<StoreProductId, InstallationState>,
     linked_count: usize,
     unavailable_alternates: BTreeSet<StoreProductId>,
@@ -147,6 +165,12 @@ pub(super) fn show_store_filter(connected_stores: usize) -> bool {
 }
 
 impl LibraryState {
+    pub(crate) fn display_title<'a>(&'a self, product: &'a Product) -> &'a str {
+        self.display_titles
+            .get(&product.id)
+            .map_or(product.title.as_str(), String::as_str)
+    }
+
     pub(super) fn active_filters(&self, connected_stores: usize) -> Vec<ActiveFilter> {
         let mut filters = Vec::new();
         if show_store_filter(connected_stores) {
@@ -180,17 +204,22 @@ impl LibraryState {
     }
 
     pub fn checked(&self, id: &StoreProductId) -> bool {
-        self.added_to_steam(id)
-            .is_some_and(|added| added ^ self.selected.contains_key(id))
+        self.added_to_steam(id).is_some_and(|added| {
+            added
+                ^ self
+                    .selected
+                    .get(id)
+                    .is_some_and(|intent| !matches!(intent, ShortcutIntent::Rename { .. }))
+        })
     }
 
     pub fn set_checked(&mut self, id: &StoreProductId, checked: bool) {
         match self.added_to_steam(id) {
             Some(added) if checked != added => self.select(id),
-            Some(_) => {
+            Some(_) if !matches!(self.selected.get(id), Some(ShortcutIntent::Rename { .. })) => {
                 self.selected.remove(id);
             }
-            None => {}
+            _ => {}
         }
     }
 
@@ -217,7 +246,7 @@ impl LibraryState {
 
     pub fn select(&mut self, id: &StoreProductId) {
         if let Some(intent) = self.intent(id) {
-            self.selected.entry(id.clone()).or_insert(intent);
+            self.selected.insert(id.clone(), intent);
         }
     }
 
@@ -226,12 +255,41 @@ impl LibraryState {
         destination: Option<(PathBuf, u32)>,
         managed: Option<BTreeMap<String, ShortcutIntent>>,
     ) -> bool {
-        let count = self.selected.len();
+        let mut invalidated = false;
         if self.destination != destination {
+            invalidated = !self.selected.is_empty();
             self.selected.clear();
+            self.hidden_expanded = false;
         } else if let Some(managed) = &managed {
             self.selected.retain(|id, intent| {
-                intent == managed.get(id.as_str()).unwrap_or(&ShortcutIntent::Add)
+                let current = managed.get(id.as_str()).unwrap_or(&ShortcutIntent::Add);
+                let matches = match (intent, current) {
+                    // Steam already fulfilled this pending removal.
+                    (ShortcutIntent::Remove { .. }, ShortcutIntent::Add) => return false,
+                    (
+                        ShortcutIntent::Rename {
+                            app_id,
+                            token,
+                            title,
+                            dispatcher,
+                            ..
+                        },
+                        ShortcutIntent::Remove {
+                            app_id: current_id,
+                            token: current_token,
+                            title: current_title,
+                            dispatcher: current_dispatcher,
+                        },
+                    ) => {
+                        app_id == current_id
+                            && token == current_token
+                            && title == current_title
+                            && dispatcher == current_dispatcher
+                    }
+                    (intent, current) => intent == current,
+                };
+                invalidated |= !matches;
+                matches
             });
         }
         self.destination = destination;
@@ -239,7 +297,7 @@ impl LibraryState {
         if self.selected.is_empty() {
             self.selected_only = false;
         }
-        count != self.selected.len()
+        invalidated
     }
 
     pub fn counts(&self) -> (usize, usize) {
@@ -248,7 +306,17 @@ impl LibraryState {
             .values()
             .filter(|intent| **intent == ShortcutIntent::Add)
             .count();
-        (additions, self.selected.len() - additions)
+        (
+            additions,
+            self.selected.len() - additions - self.rename_count(),
+        )
+    }
+
+    pub fn rename_count(&self) -> usize {
+        self.selected
+            .values()
+            .filter(|intent| matches!(intent, ShortcutIntent::Rename { .. }))
+            .count()
     }
 
     pub fn project(&mut self, products: &[Product]) {
@@ -292,8 +360,14 @@ impl LibraryState {
             self.selected_only = false;
         }
         self.linked_count = hidden.len();
+        self.hidden_total = products
+            .iter()
+            .filter(|product| {
+                !hidden.contains(&product.id) && self.hidden_ids.contains(product.id.as_str())
+            })
+            .count();
         let query = self.query.trim().to_lowercase();
-        self.rows = products
+        let mut rows: Vec<_> = products
             .iter()
             .enumerate()
             .filter_map(|(index, product)| {
@@ -302,7 +376,9 @@ impl LibraryState {
                     && if self.selected_only {
                         self.selected.contains_key(&product.id)
                     } else {
-                        (product.title.to_lowercase().contains(&query)
+                        (query.is_empty()
+                            || self.display_title(product).to_lowercase().contains(&query)
+                            || product.title.to_lowercase().contains(&query)
                             || other.is_some_and(|copy| copy.title.to_lowercase().contains(&query)))
                             && (self.stores.is_empty()
                                 || self.stores.contains(product.id.store())
@@ -315,11 +391,22 @@ impl LibraryState {
                 .then_some(index)
             })
             .collect();
-        self.rows
-            .sort_by_cached_key(|&index| (products[index].title.to_lowercase(), index));
+        rows.sort_by_cached_key(|&index| {
+            let product = &products[index];
+            super::name_sort::TitleKey::new(self.display_title(product), &product.id)
+        });
         if self.sort == NameSort::Descending {
-            self.rows.reverse();
+            rows.reverse();
         }
+        let (mut visible, hidden): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .partition(|&index| !self.hidden_ids.contains(products[index].id.as_str()));
+        self.visible_count = visible.len();
+        self.hidden_matches = hidden.len();
+        if self.hidden_expanded {
+            visible.extend(hidden);
+        }
+        self.rows = visible;
     }
 
     pub fn installation(&self, product: &Product) -> InstallationState {
@@ -358,6 +445,54 @@ impl LibraryState {
 mod tests {
     use super::*;
     use sync2steam_core::{AccessEvidence, InstallationEvidence, ProductEvidence};
+
+    #[test]
+    fn hidden_projection_preserves_pending_and_independent_copy_flags() {
+        let [first, second] = [
+            StoreProductId::new("epic", "store:item:release").unwrap(),
+            StoreProductId::new("gog", "12345").unwrap(),
+        ];
+        let products = [("Alpha", first.clone()), ("Beta", second.clone())].map(|(title, id)| {
+            let mut game = product(
+                title,
+                InstallationState::Installed,
+                InstallationEvidence::VerifiedManifest,
+                ProductEvidence::LocalManifest,
+            );
+            game.id = id;
+            game
+        });
+        let mut state = LibraryState {
+            managed: Some(BTreeMap::new()),
+            hidden_ids: BTreeSet::from([second.to_string()]),
+            ..Default::default()
+        };
+        state.select(&first);
+        state.copies.link(&first, &second).unwrap();
+        state.project(&products);
+        assert_eq!(state.rows, [0]);
+        assert_eq!(state.hidden_total, 0);
+        state.hidden_ids.insert(first.to_string());
+        state.project(&products);
+        assert!(state.rows.is_empty());
+        assert_eq!(state.hidden_matches, 1);
+        assert_eq!(state.selected.get(&first), Some(&ShortcutIntent::Add));
+
+        state.hidden_expanded = true;
+        state.project(&products);
+        assert_eq!(state.rows, [0]);
+        state.hidden_ids.remove(first.as_str());
+        state.copies.unlink(first.as_str());
+        state.project(&products);
+        assert_eq!(state.rows, [0, 1]);
+        assert_eq!(state.visible_count, 1);
+        state.query = "Alpha".into();
+        state.project(&products);
+        assert_eq!(state.rows, [0]);
+        assert_eq!((state.hidden_matches, state.hidden_total), (0, 1));
+        state.update_destination(Some((PathBuf::from("another-root"), 42)), None);
+        assert!(!state.hidden_expanded);
+    }
 
     #[test]
     fn linked_game_is_one_entry_with_both_search_names_and_uses_the_anchor_for_apply() {
@@ -640,6 +775,39 @@ mod tests {
     }
 
     #[test]
+    fn effective_title_controls_order_while_search_keeps_source_title() {
+        let products = [
+            product(
+                "Fixture 1 source",
+                InstallationState::Unknown,
+                InstallationEvidence::Unknown,
+                ProductEvidence::LauncherCache,
+            ),
+            product(
+                "Fixture 2",
+                InstallationState::Unknown,
+                InstallationEvidence::Unknown,
+                ProductEvidence::LauncherCache,
+            ),
+        ];
+        let mut library = LibraryState {
+            display_titles: BTreeMap::from([(products[0].id.clone(), "The Fixture 10".into())]),
+            ..LibraryState::default()
+        };
+        library.project(&products);
+        assert_eq!(library.rows, [1, 0]);
+        library.sort = NameSort::Descending;
+        library.project(&products);
+        assert_eq!(library.rows, [0, 1]);
+        for query in ["fixture 1 source", "the fixture 10"] {
+            library.query = query.into();
+            library.project(&products);
+            assert_eq!(library.rows, [0]);
+        }
+        assert_eq!(products[0].title, "Fixture 1 source");
+    }
+
+    #[test]
     fn name_sort_reorders_filtered_games_without_changing_selection_or_details() {
         use InstallationEvidence::{NoMatchingManifest, VerifiedManifest};
         use InstallationState::{Installed, NotInstalled};
@@ -696,6 +864,25 @@ mod tests {
         library.set_checked(&added, true);
         library.set_checked(&new, false);
         assert_eq!(library.counts(), (0, 0));
+    }
+
+    #[test]
+    fn removal_completed_in_steam_clears_only_that_selection_without_a_warning() {
+        let removed = StoreProductId::new("epic", "removed").unwrap();
+        let added = StoreProductId::new("gog", "123").unwrap();
+        let mut library = LibraryState::default();
+        let destination = Some((PathBuf::from("steam"), 100));
+        library.update_destination(
+            destination.clone(),
+            Some(BTreeMap::from([(removed.to_string(), removal(10))])),
+        );
+        library.select(&removed);
+        library.select(&added);
+        assert_eq!(library.counts(), (1, 1));
+        assert!(!library.update_destination(destination, Some(BTreeMap::new())));
+        assert_eq!(library.counts(), (1, 0));
+        assert!(!library.checked(&removed));
+        assert!(library.checked(&added));
     }
 
     #[test]

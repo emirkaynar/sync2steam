@@ -5,13 +5,17 @@ use std::{
 
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::{
-    Anchor, App, AppContext, AvailableSpace, BoxShadow, Context, DispatchPhase, Div, ElementId,
-    FocusHandle, Global, Hsla, InteractiveElement, IntoElement, MouseDownEvent, ParentElement,
-    Render, SharedString, Stateful, StatefulInteractiveElement, Styled, WeakFocusHandle, Window,
-    WindowId, anchored, canvas, div, point, px, rgb, size,
+    Anchor, App, AvailableSpace, BoxShadow, Context, DispatchPhase, Div, ElementId, FocusHandle,
+    Global, Hsla, InteractiveElement, IntoElement, MouseDownEvent, MouseMoveEvent, ParentElement,
+    ScrollEvent, SharedString, Stateful, Styled, WeakFocusHandle, Window, WindowId, anchored,
+    canvas, div, point, px, rgb, size,
 };
 
-use super::{Desktop, appearance::Palette};
+use super::{
+    Desktop,
+    appearance::Palette,
+    tooltips::{HoverTooltips, hover_hint},
+};
 
 pub const GAP: f32 = 12.;
 pub const INSET: f32 = 12.;
@@ -173,6 +177,7 @@ impl Modality {
 struct WindowDesign {
     modality: Cell<Modality>,
     hint_handles: RefCell<HashMap<ElementId, WeakFocusHandle>>,
+    tooltips: Option<HoverTooltips>,
 }
 
 #[derive(Default)]
@@ -224,6 +229,12 @@ fn window_design(window: WindowId, cx: &App) -> Option<&WindowDesign> {
     cx.try_global::<DesignWindows>()?.0.get(&window)
 }
 
+pub(super) fn hover_tooltips(window: &Window, cx: &App) -> Option<HoverTooltips> {
+    window_design(window.window_handle().window_id(), cx)?
+        .tooltips
+        .clone()
+}
+
 pub fn keyboard(cx: &App) -> bool {
     FRAME
         .get()
@@ -244,13 +255,18 @@ fn press(modality: Modality, window: &mut Window, cx: &mut App) {
 
 pub fn init(window: &mut Window, cx: &mut Context<Desktop>) {
     let id = window.window_handle().window_id();
+    let tooltips = HoverTooltips::new(cx);
     cx.default_global::<DesignWindows>()
         .0
         .entry(id)
-        .or_default();
+        .or_default()
+        .tooltips = Some(tooltips);
     let interceptor = cx.intercept_keystrokes(move |_, window, cx| {
         if window.window_handle().window_id() == id {
             press(Modality::Keyboard, window, cx);
+            if let Some(tooltips) = hover_tooltips(window, cx) {
+                tooltips.dismiss(cx);
+            }
         }
     });
     cx.on_release(move |_, cx| {
@@ -260,24 +276,46 @@ pub fn init(window: &mut Window, cx: &mut Context<Desktop>) {
     .detach();
 }
 
-pub fn capture(root: Stateful<Div>, _: &mut Context<Desktop>) -> Stateful<Div> {
+pub fn capture(root: Stateful<Div>, cx: &mut Context<Desktop>) -> Stateful<Div> {
     // The window dispatches this listener irrespective of hitboxes, so modal
     // overlays and obscured areas participate. An absolute canvas adds no
     // layout space and does not insert a hitbox.
-    root.child(
-        canvas(
-            |_, _, _| (),
-            |_, (), window, _| {
-                window.on_mouse_event(|_: &MouseDownEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Capture {
-                        press(Modality::Pointer, window, cx);
-                    }
-                });
-            },
+    let tooltips = FRAME
+        .get()
+        .and_then(|frame| window_design(frame.window, cx))
+        .and_then(|state| state.tooltips.clone());
+    root.children(tooltips.map(|tooltips| tooltips.layer()))
+        .child(
+            canvas(
+                |_, _, _| (),
+                |_, (), window, _| {
+                    window.on_mouse_event(|_: &MouseDownEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture {
+                            press(Modality::Pointer, window, cx);
+                            if let Some(tooltips) = hover_tooltips(window, cx) {
+                                tooltips.pointer_pressed(cx);
+                            }
+                        }
+                    });
+                    window.on_mouse_event(|event: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture
+                            && let Some(tooltips) = hover_tooltips(window, cx)
+                        {
+                            tooltips.pointer_moved(event.position);
+                        }
+                    });
+                    window.on_mouse_event(|_: &ScrollEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Capture
+                            && let Some(tooltips) = hover_tooltips(window, cx)
+                        {
+                            tooltips.dismiss(cx);
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0(),
         )
-        .absolute()
-        .size_0(),
-    )
 }
 
 /// Applies a hint and tracks focus for a control with a unique ID within the
@@ -324,15 +362,7 @@ fn attach_hint(
     focus: Option<FocusHandle>,
     text: SharedString,
 ) -> Stateful<Div> {
-    let hover_text = text.clone();
-    let hover_focus = focus.clone();
-    let element = element.tooltip(move |_, cx| {
-        cx.new(|_| HoverHint {
-            text: hover_text.clone(),
-            focus: hover_focus.clone(),
-        })
-        .into()
-    });
+    let element = hover_hint(element, text.clone());
 
     let Some(focus) = focus else {
         return element;
@@ -362,25 +392,6 @@ fn attach_hint(
         .left_0()
         .size_full(),
     )
-}
-
-struct HoverHint {
-    text: SharedString,
-    focus: Option<FocusHandle>,
-}
-
-impl Render for HoverHint {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self
-            .focus
-            .as_ref()
-            .is_some_and(|focus| keyboard_focus(focus, window, cx))
-        {
-            div().size_0()
-        } else {
-            hint_surface(self.text.clone(), cx)
-        }
-    }
 }
 
 fn hint_surface(text: SharedString, cx: &App) -> Div {

@@ -21,6 +21,7 @@ pub(crate) mod material;
 pub(crate) mod notices;
 pub(crate) mod pills;
 pub(crate) mod shell;
+pub(crate) mod tooltips;
 pub(crate) use shell::Desktop;
 
 #[cfg(all(windows, test, debug_assertions))]
@@ -50,6 +51,7 @@ pub(crate) fn open_preview(font: Vec<u8>, stores: u8, cx: &mut gpui_kit::App) {
         .add_fonts(vec![Cow::Owned(font)])
         .expect("Load the preview font");
     gpui_kit::init(cx);
+    tooltips::install(cx);
     gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |window, cx| {
         cx.new(|cx| {
             let mut desktop = Desktop::new(window, cx);
@@ -75,7 +77,16 @@ icon_assets!(
         CirclePlus,
         CircleMinus,
         Gamepad2,
-        LibraryBig
+        LibraryBig,
+        Minus,
+        Plus,
+        Image,
+        Store,
+        Link,
+        Unlink,
+        Trash,
+        Tags,
+        Shuffle
     ]
 );
 
@@ -135,6 +146,7 @@ pub fn run() -> bool {
         .with_assets(DesktopAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            tooltips::install(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -201,12 +213,26 @@ mod tests {
             IconName::Settings,
             IconName::Download,
             IconName::RefreshCw,
+            IconName::Tags,
+            IconName::Shuffle,
             IconName::Pencil,
             IconName::ImageOff,
             IconName::CirclePlus,
             IconName::CircleMinus,
             IconName::Gamepad2,
             IconName::LibraryBig,
+            IconName::Minus,
+            IconName::Plus,
+            IconName::Image,
+            IconName::Store,
+            IconName::Link,
+            IconName::Unlink,
+            IconName::Trash,
+            IconName::Eye,
+            IconName::EyeOff,
+            IconName::Ellipsis,
+            IconName::ChevronLeft,
+            IconName::ChevronRight,
             IconName::X,
         ] {
             let path = icon.path();

@@ -2,7 +2,7 @@ use std::ops::Range;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Scrollbar, ScrollbarMode, StyledExt};
-use gpui_kit::component::{Icon, tooltip::Tooltip};
+use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, Context, Div, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels,
@@ -33,6 +33,7 @@ pub(crate) struct Roving {
     index: usize,
     layout: Option<ResultsLayout>,
     reflow_anchor: Option<(ScrollAnchor, Pixels)>,
+    hidden_focus: Option<gpui_kit::FocusHandle>,
 }
 
 impl Roving {
@@ -104,6 +105,7 @@ impl ScrollAnchor {
         })
     }
 
+    #[cfg(test)]
     fn top(self, layout: ResultsLayout) -> Pixels {
         layout.row_height() * (self.index / layout.columns())
             + layout.row_height() * self.row_fraction
@@ -175,9 +177,7 @@ impl Desktop {
             );
             self.footer.clear_outcome();
         }
-        if let Some(snapshot) = &self.snapshot {
-            self.library.project(&snapshot.products);
-        }
+        self.restore_display_titles();
     }
 
     pub(crate) fn added_to_steam(&self, id: &StoreProductId) -> Option<bool> {
@@ -188,6 +188,140 @@ impl Desktop {
         if let Some(snapshot) = &self.snapshot {
             self.library.project(&snapshot.products);
         }
+        cx.notify();
+    }
+
+    pub(crate) fn game_is_hidden(&self, id: &StoreProductId) -> bool {
+        self.library.hidden_ids.contains(self.hidden_key(id))
+    }
+
+    fn hidden_key<'a>(&'a self, id: &'a StoreProductId) -> &'a str {
+        let Some((anchor, link)) = self.library.copies.link_for(id.as_str()) else {
+            return id.as_str();
+        };
+        if self
+            .library
+            .managed
+            .as_ref()
+            .is_some_and(|managed| managed.contains_key(&link.other))
+            || !self.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot
+                    .products
+                    .iter()
+                    .any(|product| product.id.as_str() == anchor)
+            })
+        {
+            return id.as_str();
+        }
+        anchor
+    }
+
+    pub(crate) fn game_toggle_hidden(
+        &mut self,
+        id: &StoreProductId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_busy()
+            || !self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.products.iter().any(|product| &product.id == id))
+        {
+            return;
+        }
+        if let Err(error) = self.save_hidden_toggle(id) {
+            self.error = Some(error);
+            cx.notify();
+            return;
+        }
+        if let Some(index) = self.library_index(id) {
+            self.roving.index = index;
+            self.roving.id = Some(id.clone());
+        }
+        self.update_library_projection(cx);
+        self.reconcile_roving();
+        self.roving.reflow_anchor = None;
+        if self.library.rows.is_empty() && self.library.hidden_total > 0 {
+            self.focus_hidden_disclosure(window, cx);
+        } else {
+            window.focus(&self.library_results_focus, cx);
+            if let Some(layout) = self.roving.layout.filter(|_| !self.library.rows.is_empty()) {
+                self.reveal_result(self.roving.index, layout);
+            }
+        }
+    }
+
+    fn save_hidden_toggle(&mut self, id: &StoreProductId) -> Result<(), String> {
+        let profile = self
+            .valid_account()
+            .ok_or("Choose a Steam profile first.")?;
+        if self.library.destination.as_ref() != Some(&(self.settings.steam_root.clone(), profile)) {
+            return Err("Refresh the selected profile before changing hidden games.".into());
+        }
+        if let Some(error) = &self.library.hidden_error {
+            return Err(error.clone());
+        }
+        let key = self.hidden_key(id);
+        let mut next = self.library.hidden_ids.clone();
+        if !next.remove(key) {
+            next.insert(key.to_owned());
+        }
+        if let Some(workspace) = self.workspace() {
+            workspace.replace_hidden_games(
+                &self.settings,
+                profile,
+                &self.library.hidden_ids,
+                &next,
+            )?;
+        } else if !crate::desktop::fixture_enabled() && !cfg!(target_arch = "wasm32") {
+            return Err("Library storage is unavailable.".into());
+        }
+        self.library.hidden_ids = next;
+        Ok(())
+    }
+
+    fn hidden_header_row(&self, layout: ResultsLayout) -> Option<usize> {
+        (self.library.hidden_total > 0)
+            .then(|| self.library.visible_count.div_ceil(layout.columns()))
+    }
+
+    fn result_row(&self, index: usize, layout: ResultsLayout) -> usize {
+        let columns = layout.columns();
+        if let Some(header) = self.hidden_header_row(layout)
+            && index >= self.library.visible_count
+        {
+            return header + 1 + (index - self.library.visible_count) / columns;
+        }
+        index / columns
+    }
+
+    fn result_row_count(&self, layout: ResultsLayout) -> usize {
+        self.hidden_header_row(layout).map_or_else(
+            || self.library.rows.len().div_ceil(layout.columns()),
+            |header| {
+                header
+                    + 1
+                    + (self.library.rows.len() - self.library.visible_count)
+                        .div_ceil(layout.columns())
+            },
+        )
+    }
+
+    fn focus_hidden_disclosure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(layout) = self.roving.layout else {
+            return;
+        };
+        let Some(row) = self.hidden_header_row(layout) else {
+            return;
+        };
+        self.results_scroll(layout)
+            .scroll_to_item(row, ScrollStrategy::Nearest);
+        let focus = self
+            .roving
+            .hidden_focus
+            .get_or_insert_with(|| cx.focus_handle());
+        window.focus(focus, cx);
         cx.notify();
     }
 
@@ -233,7 +367,7 @@ impl Desktop {
 
     fn reveal_result(&self, index: usize, layout: ResultsLayout) {
         let handle = self.results_scroll(layout);
-        let row = index / layout.columns();
+        let row = self.result_row(index, layout);
         let base = handle.0.borrow().base_handle.clone();
         let height = base.bounds().size.height;
         if height <= px(0.) {
@@ -242,10 +376,20 @@ impl Desktop {
         }
         let available = (height - self.library_notice_height).max(px(1.));
         let offset = reveal_offset(-base.offset().y, available, row, layout.row_height());
-        let total_rows = self.library.rows.len().div_ceil(layout.columns())
+        let total_rows = self.result_row_count(layout)
             + rows_for_notice(self.library_notice_height, layout.row_height());
         let max_offset = (layout.row_height() * total_rows - height).max(px(0.));
         base.set_offset(point(px(0.), -offset.min(max_offset)));
+    }
+
+    pub(crate) fn reveal_renamed_game(&mut self, id: &StoreProductId) {
+        if let Some(index) = self.library_index(id) {
+            self.roving.index = index;
+            self.roving.id = Some(id.clone());
+            if let Some(layout) = self.roving.layout {
+                self.reveal_result(index, layout);
+            }
+        }
     }
 
     pub(crate) fn reveal_focused_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -275,11 +419,31 @@ impl Desktop {
         let count = self.library.rows.len();
         let base = self.results_scroll(previous).0.borrow().base_handle.clone();
         let top = -base.offset().y;
+        let capture = || {
+            let columns = previous.columns();
+            let mut anchor =
+                ScrollAnchor::capture(top, previous, self.result_row_count(previous) * columns)?;
+            if let Some(header) = self.hidden_header_row(previous) {
+                let row = anchor.index / columns;
+                if row >= header {
+                    let visible = self.library.visible_count;
+                    anchor.index = if row == header {
+                        visible.min(count.checked_sub(1)?)
+                    } else {
+                        visible + (row - header - 1) * columns
+                    };
+                }
+            }
+            (anchor.index < count).then_some(anchor)
+        };
         if previous.grid.is_some() != layout.grid.is_some() {
+            let anchor = capture();
             self.roving.reflow_anchor = None;
-            if let Some(anchor) = ScrollAnchor::capture(top, previous, count) {
-                self.results_scroll(layout)
-                    .scroll_to_item_strict(anchor.index / layout.columns(), ScrollStrategy::Top);
+            if let Some(anchor) = anchor {
+                self.results_scroll(layout).scroll_to_item_strict(
+                    self.result_row(anchor.index, layout),
+                    ScrollStrategy::Top,
+                );
             }
         } else if previous.columns() != layout.columns()
             || previous.row_height() != layout.row_height()
@@ -295,9 +459,10 @@ impl Desktop {
                         && (top - (*requested).min(base.max_offset().y)).abs() < px(0.01)
                 })
                 .map(|(anchor, _)| anchor)
-                .or_else(|| ScrollAnchor::capture(top, previous, count));
+                .or_else(capture);
             self.roving.reflow_anchor = anchor.map(|anchor| {
-                let top = anchor.top(layout);
+                let top = layout.row_height() * self.result_row(anchor.index, layout)
+                    + layout.row_height() * anchor.row_fraction;
                 base.set_offset(point(px(0.), -top));
                 (anchor, top)
             });
@@ -334,7 +499,12 @@ impl Desktop {
         }
     }
 
-    fn toggle_result(&mut self, id: &StoreProductId, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_result(
+        &mut self,
+        id: &StoreProductId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.is_busy() || self.library.added_to_steam(id).is_none() {
             return;
         }
@@ -346,6 +516,9 @@ impl Desktop {
         self.clear_footer_success(cx);
         let checked = !self.library.checked(id);
         self.library.set_checked(id, checked);
+        if checked && self.library.added_to_steam(id) == Some(true) {
+            self.restore_display_titles();
+        }
         self.invalidate_preview();
         if self.library.selected_only {
             self.update_library_projection(cx);
@@ -353,21 +526,107 @@ impl Desktop {
         cx.notify();
     }
 
+    fn result_menu_position(&self, index: usize, layout: ResultsLayout) -> gpui_kit::Point<Pixels> {
+        let handle = self.results_scroll(layout).0.borrow();
+        let base = &handle.base_handle;
+        let bounds = base.bounds();
+        let group_index = if index >= self.library.visible_count {
+            index - self.library.visible_count
+        } else {
+            index
+        };
+        let column = group_index % layout.columns();
+        let row = self.result_row(index, layout);
+        point(
+            bounds.origin.x + bounds.size.width / layout.columns() as f32 * (column as f32 + 0.5),
+            bounds.origin.y + base.offset().y + layout.row_height() * (row as f32 + 0.5),
+        )
+    }
+
+    #[cfg(all(windows, test, debug_assertions))]
+    pub(crate) fn fixture_menu_result(
+        &self,
+        index: usize,
+    ) -> (StoreProductId, gpui_kit::Point<Pixels>) {
+        let result = self.result_product(index).expect("fixture result");
+        let layout = self.roving.layout.expect("rendered library layout");
+        (result.id.clone(), self.result_menu_position(index, layout))
+    }
+
     fn results_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.modifiers.modified() || self.is_busy() {
+        if self.is_busy() {
             return;
         }
         let Some(layout) = self.roving.layout else {
             return;
         };
+        let key = event.keystroke.key.as_str();
         self.reconcile_roving();
+        if self
+            .roving
+            .hidden_focus
+            .as_ref()
+            .is_some_and(|focus| focus.is_focused(window))
+        {
+            return;
+        }
+        let m = event.keystroke.modifiers;
+        if let Some(id) = self
+            .result_product(self.roving.index)
+            .map(|game| game.id.clone())
+            && !m.alt
+            && !m.platform
+            && matches!(
+                (key, m.control, m.shift),
+                ("h", true, false)
+                    | ("f2" | "menu" | "contextmenu", false, false)
+                    | ("f10", false, true)
+            )
+        {
+            if !event.is_held {
+                self.reveal_result(self.roving.index, layout);
+                match key {
+                    "h" => self.game_toggle_hidden(&id, window, cx),
+                    "f2" => self.begin_rename(&id, window, cx),
+                    _ => {
+                        let position = self.result_menu_position(self.roving.index, layout);
+                        self.open_game_menu(&id, position, window, cx);
+                    }
+                }
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if m.modified() {
+            return;
+        }
+        let visible = self.library.visible_count;
+        let index = self.roving.index;
+        let columns = layout.columns();
+        if self.library.hidden_total > 0
+            && match key {
+                "down" => {
+                    self.library.rows.is_empty()
+                        || (index < visible
+                            && visible - index <= columns
+                            && self.result_row(index, layout) + 1 == visible.div_ceil(columns))
+                }
+                "up" => index >= visible && index - visible < columns,
+                _ => false,
+            }
+        {
+            self.focus_hidden_disclosure(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let Some(id) = self
             .result_product(self.roving.index)
             .map(|game| game.id.clone())
         else {
             return;
         };
-        let key = event.keystroke.key.as_str();
         if layout.grid.is_none() && matches!(key, "left" | "right") {
             return;
         }
@@ -389,13 +648,15 @@ impl Desktop {
                     .height
                     - self.library_notice_height;
                 let page_rows = (height.to_f64() / layout.row_height().to_f64()).floor() as usize;
-                let Some(index) = move_index(
-                    self.roving.index,
-                    self.library.rows.len(),
-                    layout.columns(),
-                    page_rows.max(1),
-                    key,
-                ) else {
+                let (start, end) = match key {
+                    "left" | "right" | "up" | "down" if index < visible => (0, visible),
+                    "left" | "right" | "up" | "down" => (visible, self.library.rows.len()),
+                    _ => (0, self.library.rows.len()),
+                };
+                let Some(index) =
+                    move_index(index - start, end - start, columns, page_rows.max(1), key)
+                        .map(|index| start + index)
+                else {
                     return;
                 };
                 if let Some(id) = self.result_product(index).map(|game| game.id.clone()) {
@@ -414,6 +675,7 @@ impl Desktop {
         match self.library.selected.get(id) {
             Some(ShortcutIntent::Add) => "Pending addition",
             Some(ShortcutIntent::Remove { .. }) => "Pending removal",
+            Some(ShortcutIntent::Rename { .. }) => "Pending rename",
             None => management_status(self.added_to_steam(id)),
         }
     }
@@ -422,6 +684,7 @@ impl Desktop {
         let icon = match self.library.selected.get(id)? {
             ShortcutIntent::Add => IconName::CirclePlus,
             ShortcutIntent::Remove { .. } => IconName::CircleMinus,
+            ShortcutIntent::Rename { .. } => IconName::Pencil,
         };
         Some(Icon::new(icon).size(px(16.)))
     }
@@ -444,14 +707,7 @@ impl Desktop {
             .join(" and ");
         let installation = Filter::from_installation(self.library.installation(game)).name();
         let steam = self.result_steam_status(&id);
-        let tooltip = if steam == management_status(Some(true)) {
-            format!(
-                "{} · {installation} · {steam}\n{MANAGED_SHORTCUT_HINT}",
-                game.title
-            )
-        } else {
-            format!("{} · {installation} · {steam}", game.title)
-        };
+        let title = self.library.display_title(game);
         let inspected = if self.library.focused.as_ref() == Some(&id) {
             " Details open."
         } else {
@@ -462,10 +718,9 @@ impl Desktop {
         div()
             .id(format!("details:{}", id.as_str()))
             .role(Role::Button)
-            .aria_label(game.title.clone())
+            .aria_label(title.to_owned())
             .aria_description(description)
-            .aria_keyshortcuts("Enter")
-            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+            .aria_keyshortcuts("Enter Shift+F10 F2 Control+H")
             .when(active, |target| target.aria_active_descendant())
             .when(!self.is_busy(), |target| {
                 target
@@ -492,7 +747,10 @@ impl Desktop {
         div()
             .id(format!("steam-selection:{}", id.as_str()))
             .role(Role::CheckBox)
-            .aria_label(format!("Include {} in Steam", game.title))
+            .aria_label(format!(
+                "Include {} in Steam",
+                self.library.display_title(game)
+            ))
             .aria_description(if enabled {
                 self.result_steam_status(&id)
             } else {
@@ -551,6 +809,127 @@ impl Desktop {
             )
     }
 
+    fn toggle_hidden_disclosure(&mut self, cx: &mut Context<Self>) {
+        self.library.hidden_expanded = !self.library.hidden_expanded;
+        self.update_library_projection(cx);
+        self.reconcile_roving();
+    }
+
+    fn hidden_disclosure(
+        &mut self,
+        height: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let focus = self
+            .roving
+            .hidden_focus
+            .get_or_insert_with(|| cx.focus_handle())
+            .clone();
+        let total = self.library.hidden_total;
+        let matches = self.library.hidden_matches;
+        let filtered = self.library.selected_only
+            || !self.library.query.trim().is_empty()
+            || !self.library.stores.is_empty()
+            || self.library.filter != Filter::All
+            || self.library.steam_filter != super::model::SteamFilter::All;
+        let title = if filtered {
+            format!("Hidden games ({matches} of {total})")
+        } else {
+            format!("Hidden games ({total})")
+        };
+        let expanded = self.library.hidden_expanded;
+        let palette = Palette::read(cx);
+        let tokens = Tokens::read(cx);
+        let mut button = div()
+            .id("hidden-games")
+            .role(Role::Button)
+            .aria_label(title.clone())
+            .aria_expanded(expanded)
+            .track_focus(&focus)
+            .tab_stop(true)
+            .flex()
+            .items_center()
+            .gap(px(GAP))
+            .min_h(px(32.))
+            .px(px(CONTROL))
+            .rounded(px(CONTROL))
+            .cursor_pointer()
+            .hover(move |style| style.bg(tokens.hover))
+            .child(
+                Icon::new(if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .size(px(16.)),
+            )
+            .child(title)
+            .on_click(cx.listener(|this, _, window, cx| {
+                if let Some(focus) = &this.roving.hidden_focus {
+                    window.focus(focus, cx);
+                }
+                this.toggle_hidden_disclosure(cx);
+                cx.stop_propagation();
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "space" | "enter" => {
+                        if !event.is_held {
+                            this.toggle_hidden_disclosure(cx);
+                        }
+                    }
+                    "up" | "down" => {
+                        let visible = this.library.visible_count;
+                        let index = if event.keystroke.key == "up" {
+                            visible.checked_sub(1)
+                        } else {
+                            (visible < this.library.rows.len()).then_some(visible)
+                        };
+                        if let Some(index) = index
+                            && let Some(id) = this.result_product(index).map(|game| game.id.clone())
+                        {
+                            this.roving.index = index;
+                            this.roving.id = Some(id);
+                            window.focus(&this.library_results_focus, cx);
+                            if let Some(layout) = this.roving.layout {
+                                this.reveal_result(index, layout);
+                            }
+                            cx.notify();
+                        }
+                    }
+                    _ => return,
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+            }));
+        if filtered && matches == 0 {
+            button = button.aria_description("No hidden games match the current filters.");
+        }
+        if focus.is_focused(window) && keyboard(cx) {
+            button = ring(button, CONTROL, cx);
+        }
+        div()
+            .w_full()
+            .h(height)
+            .px(px(INSET))
+            .flex()
+            .items_center()
+            .gap(px(GAP))
+            .child(button)
+            .when(filtered && matches == 0, |row| {
+                row.child(
+                    div()
+                        .text_color(palette.muted)
+                        .child("No hidden games match."),
+                )
+            })
+            .into_any_element()
+    }
+
     fn virtual_rows(
         &mut self,
         range: Range<usize>,
@@ -565,11 +944,25 @@ impl Desktop {
         let mut artwork = Vec::new();
         let elements = range
             .map(|row| {
-                let first = (row * columns).min(total);
-                if first == total {
+                let mut end = total;
+                let first = match self.hidden_header_row(layout) {
+                    Some(header) if row == header => {
+                        return self.hidden_disclosure(row_height, window, cx);
+                    }
+                    Some(header) if row > header => {
+                        self.library.visible_count + (row - header - 1) * columns
+                    }
+                    Some(_) => {
+                        end = self.library.visible_count;
+                        row * columns
+                    }
+                    None => row * columns,
+                }
+                .min(end);
+                if first == end {
                     return div().h(row_height).into_any_element();
                 }
-                let last = (first + columns).min(total);
+                let last = (first + columns).min(end);
                 let items = (first..last).filter_map(|index| {
                     let product = self.result_product(index)?;
                     artwork.push((product.id.clone(), product.title.clone()));
@@ -653,7 +1046,7 @@ impl Desktop {
                 "Library list"
             })
             .aria_description(
-                "Use arrows to browse, Space to change Steam selection, and Enter for details.",
+                "Use arrows to browse, Space to change Steam selection, Enter for details and Shift+F10 for game actions.",
             )
             .track_focus(&self.library_results_focus)
             .tab_stop(true)
@@ -663,7 +1056,7 @@ impl Desktop {
             .min_h_0()
             .min_w_0();
 
-        if count == 0 {
+        if count == 0 && self.library.hidden_total == 0 {
             let (icon, title, hint) = if self.snapshot.is_none() && self.is_busy() {
                 (IconName::LibraryBig, "Loading your library…", "")
             } else if self
@@ -710,12 +1103,12 @@ impl Desktop {
         } else {
             if self.grid {
                 results = results
-                    .aria_row_count(count.div_ceil(layout.columns()))
+                    .aria_row_count(self.result_row_count(layout))
                     .aria_column_count(layout.columns());
             }
             let scroll = self.results_scroll(layout).clone();
-            let rows = count.div_ceil(layout.columns())
-                + rows_for_notice(notice_height, layout.row_height());
+            let rows =
+                self.result_row_count(layout) + rows_for_notice(notice_height, layout.row_height());
             let rows_view = cx.processor(move |this, range, window, cx| {
                 this.virtual_rows(range, layout, window, cx)
             });

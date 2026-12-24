@@ -3,17 +3,16 @@ use gpui_kit::base::StyledExt;
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    Context, Div, InteractiveElement, ObjectFit, ParentElement, Role, Stateful,
-    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px,
+    Context, Div, InteractiveElement, ParentElement, Role, Stateful, StatefulInteractiveElement,
+    Styled, Window, div, px,
 };
-use sync2steam_steam::ArtworkSlot;
 
 use crate::desktop::{
     design::{CONTROL, GAP, Tokens, keyboard, ring_style},
     shell::{Desktop, Palette},
 };
 
-use super::{store_badges::STORE_BADGES_COLUMN, view::ResultItem};
+use super::{store_badges::STORE_BADGES_COLUMN, summary::game_context_target, view::ResultItem};
 
 pub(super) const ROW_HEIGHT: f32 = 52.;
 
@@ -34,36 +33,11 @@ impl Desktop {
         let marked = self.library.selected.contains_key(&game.id);
         let steam = self.result_steam_status(&game.id);
 
-        let icon = div()
-            .size(px(32.))
-            .flex_shrink_0()
-            .rounded(px(crate::desktop::design::ICON_RADIUS))
-            .overflow_hidden()
-            .bg(colors.raised)
-            .flex()
-            .items_center()
-            .justify_center()
-            .map(
-                |tile| match self.library_image(&game.id, ArtworkSlot::Icon) {
-                    Some(image) => tile.child(
-                        img(image)
-                            .size_full()
-                            .rounded(px(crate::desktop::design::ICON_RADIUS))
-                            .object_fit(ObjectFit::Contain),
-                    ),
-                    None => tile.child(
-                        Icon::new(IconName::Gamepad2)
-                            .size(px(16.))
-                            .text_color(colors.muted),
-                    ),
-                },
-            );
-
-        div()
+        let row = div()
             .when(active, |row| ring_style(row, CONTROL, cx))
             .id(format!("list:{}", game.id.as_str()))
             .role(Role::ListItem)
-            .aria_label(game.title.clone())
+            .aria_label(self.library.display_title(game).to_owned())
             .aria_position_in_set(item.index)
             .aria_size_of_set(self.library.rows.len())
             .aria_selected(inspected)
@@ -99,7 +73,7 @@ impl Desktop {
                     .items_center()
                     .gap(px(GAP))
                     .rounded(px(CONTROL))
-                    .child(icon)
+                    .child(self.game_icon(game, cx))
                     .child(
                         div()
                             .min_w_0()
@@ -107,7 +81,7 @@ impl Desktop {
                             .truncate()
                             .text_size(px(13.))
                             .font_semibold()
-                            .child(game.title.clone()),
+                            .child(self.library.display_title(game).to_owned()),
                     )
                     .child(
                         div()
@@ -135,6 +109,13 @@ impl Desktop {
                             .size(px(14.))
                             .text_color(colors.muted),
                     ),
-            )
+            );
+        game_context_target(
+            row,
+            &game.id,
+            self.game_menu.is_some(),
+            gpui_kit::base::Align::End,
+            cx,
+        )
     }
 }

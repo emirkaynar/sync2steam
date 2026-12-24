@@ -21,6 +21,7 @@ pub struct LiveArtworkPlan {
     plan: Plan,
     slots: Vec<LiveArtworkChange>,
     app_ids: Vec<u32>,
+    scheduled_cues: bool,
 }
 
 /// A review limited to rendering existing owned portraits from their color originals.
@@ -139,6 +140,92 @@ impl ManagedProfile {
         })
     }
 
+    /// Bounded artwork-only plan for refreshing existing, verified owned slots.
+    pub fn preview_scheduled_cues(
+        &self,
+        requests: &[ChangeRequest],
+    ) -> io::Result<LiveArtworkPlan> {
+        use crate::artwork::CueArtwork;
+        if requests.iter().any(|request| {
+            !matches!(request, ChangeRequest::RefreshArtwork { artwork, .. } if artwork.iter().all(|art| {
+                art.changed_approval.is_none() && art.replacement.is_none() && (art.expected.is_some() || art.expected_clean.is_some())
+                    && matches!(art.cues, Some(CueArtwork::Prepared(_) | CueArtwork::Fallback(..)))
+            }))
+        }) {
+            return Err(invalid("scheduled cues require a previously owned portrait or hero"));
+        }
+        let mut result = self.preview_live_artwork(requests, false)?;
+        result.scheduled_cues = true;
+        Ok(result)
+    }
+
+    /// Legacy consent authorizes only grayscale transitions on otherwise clean portraits.
+    pub fn preview_scheduled_grayscale_cues(
+        &self,
+        requests: &[ChangeRequest],
+    ) -> io::Result<LiveArtworkPlan> {
+        use crate::artwork::CueArtwork;
+        if requests.iter().any(|request| {
+            !matches!(request, ChangeRequest::RefreshArtwork { artwork, .. } if artwork.iter().all(|art| {
+                let Some(CueArtwork::Prepared(next)) = &art.cues else { return false; };
+                let clean = |spec: &crate::cues::RenderSpec| spec.status.is_none() && spec.stores.is_empty();
+                art.slot == ArtworkSlot::Portrait && clean(&next.spec)
+                    && art.expected.as_ref().is_some_and(|prior| {
+                        !matches!(prior.source, crate::ArtworkSource::Fallback { .. })
+                            && clean(&prior.spec) && prior.source == next.source
+                    })
+            }))
+        }) {
+            return Err(invalid("legacy artwork consent permits only grayscale portrait changes"));
+        }
+        self.preview_scheduled_cues(requests)
+    }
+
+    pub fn apply_scheduled_cues_closed(
+        &self,
+        reviewed: &LiveArtworkPlan,
+        before_commit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<ApplyOutcome> {
+        if !reviewed.scheduled_cues {
+            return Err(invalid("a scheduled cues review is required"));
+        }
+        self.apply_reviewed(
+            reviewed.plan(),
+            &files::steam_closed,
+            || Ok(self.preview_scheduled_cues(&reviewed.plan.requested)?.plan),
+            before_commit,
+        )
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    pub fn apply_scheduled_cues_closed_fixture(
+        &self,
+        reviewed: &LiveArtworkPlan,
+        fence: &dyn Fn() -> io::Result<()>,
+        before_commit: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<ApplyOutcome> {
+        if !reviewed.scheduled_cues {
+            return Err(invalid("a scheduled cues review is required"));
+        }
+        let fixture_fence = || {
+            fence()?;
+            let launcher = self.location.root.join("steam.exe");
+            if files::read(&launcher, 0)?.is_some_and(|snapshot| snapshot.id == self.launcher) {
+                Ok(())
+            } else {
+                Err(conflict(
+                    "fixture apply requires the original empty steam.exe",
+                ))
+            }
+        };
+        self.apply_reviewed(
+            reviewed.plan(),
+            &fixture_fence,
+            || Ok(self.preview_scheduled_cues(&reviewed.plan.requested)?.plan),
+            before_commit,
+        )
+    }
+
     fn finish_live_artwork(&self, plan: Plan) -> io::Result<LiveArtworkPlan> {
         let slots = self.validate_live_artwork_plan(&plan)?;
         let app_ids = slots
@@ -151,6 +238,7 @@ impl ManagedProfile {
             plan,
             slots,
             app_ids,
+            scheduled_cues: false,
         })
     }
 
@@ -170,7 +258,7 @@ impl ManagedProfile {
             .find(|edit| edit.target == Target::Ledger)
             .filter(|edit| edit.before == plan.state_before && edit.before.is_some())
             .and_then(|edit| edit.after.as_deref())
-            .ok_or_else(|| invalid("live artwork requires a verified ownership update"))?;
+            .ok_or_else(|| conflict("Close Steam before restoring the same cleared artwork"))?;
         let next = self.parse_ledger(ledger)?;
         let mut expected = prior;
         let sources: BTreeMap<_, _> = plan
@@ -182,11 +270,7 @@ impl ManagedProfile {
         for edit in &plan.edits {
             let (app_id, slot) = match edit.target {
                 Target::Ledger => continue,
-                Target::Art { app_id, slot }
-                    if slot != ArtworkSlot::Icon && edit.after.is_some() =>
-                {
-                    (app_id, slot)
-                }
+                Target::Art { app_id, slot } if slot != ArtworkSlot::Icon => (app_id, slot),
                 Target::OriginalPortrait { app_id } => (app_id, ArtworkSlot::Portrait),
                 _ => {
                     return Err(invalid(
@@ -206,9 +290,67 @@ impl ManagedProfile {
             if matches!(edit.target, Target::OriginalPortrait { .. }) {
                 binding.color_original = digest;
             } else if let Some(digest) = digest {
-                binding.art.insert(slot, OwnedArt { digest });
+                let updated = next
+                    .entries
+                    .get(source_id.as_str())
+                    .ok_or_else(|| conflict("the reviewed shortcut is no longer managed"))?;
+                if slot == ArtworkSlot::Portrait
+                    && edit.before.is_none()
+                    && plan.art_before.get(&Target::OriginalPortrait { app_id }) == Some(&None)
+                    && updated.color_original.is_none()
+                {
+                    // A freshly selected image can fill a cleared slot whose
+                    // old private original is also gone.
+                    binding.color_original = None;
+                }
+                let metadata = updated
+                    .art
+                    .get(&slot)
+                    .and_then(|owned| owned.metadata.clone());
+                binding.art.insert(slot, OwnedArt { digest, metadata });
+            } else if slot == ArtworkSlot::Portrait
+                && binding.art.get(&slot).is_some_and(|owned| {
+                    owned.metadata.as_ref().is_some_and(|metadata| {
+                        matches!(metadata.source, crate::ArtworkSource::Fallback { .. })
+                    })
+                })
+            {
+                binding.art.remove(&slot);
+            } else {
+                return Err(invalid(
+                    "only an owned fallback portrait may be removed live",
+                ));
             }
             changed.insert((app_id, slot));
+        }
+        for (target, before) in &plan.art_before {
+            let Target::Art { app_id, slot } = target else {
+                continue;
+            };
+            if !matches!(slot, ArtworkSlot::Portrait | ArtworkSlot::Hero) {
+                continue;
+            }
+            let Some((source_id, _)) = sources.get(app_id) else {
+                continue;
+            };
+            let binding = expected
+                .entries
+                .get_mut(source_id.as_str())
+                .ok_or_else(|| conflict("the reviewed shortcut is no longer managed"))?;
+            let Some(existing) = binding.art.get_mut(slot) else {
+                continue;
+            };
+            let Some(updated) = next
+                .entries
+                .get(source_id.as_str())
+                .and_then(|binding| binding.art.get(slot))
+            else {
+                continue;
+            };
+            if existing != updated && existing.digest == updated.digest && before.is_some() {
+                existing.metadata.clone_from(&updated.metadata);
+                changed.insert((*app_id, *slot));
+            }
         }
         if expected != next || changed.is_empty() {
             return Err(invalid(
@@ -247,7 +389,13 @@ impl ManagedProfile {
     ) -> io::Result<ApplyOutcome> {
         self.apply_reviewed_live_artwork(
             reviewed,
-            || self.preview_live_artwork(&reviewed.plan.requested, reviewed.plan.grayscale),
+            || {
+                if reviewed.scheduled_cues {
+                    self.preview_scheduled_cues(&reviewed.plan.requested)
+                } else {
+                    self.preview_live_artwork(&reviewed.plan.requested, reviewed.plan.grayscale)
+                }
+            },
             fence,
             before_commit,
         )
@@ -385,7 +533,8 @@ impl ManagedProfile {
             let binding = bindings.get(app_id).ok_or_else(|| {
                 conflict("the live artwork backup has no managed shortcut binding")
             })?;
-            self.verify_binding(&document, binding)?;
+            let row = self.verify_binding(&document, binding)?;
+            self.verify_remove_fields(document.records[row].fields()?, binding)?;
         }
         Ok(())
     }

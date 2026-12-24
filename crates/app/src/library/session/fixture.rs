@@ -126,6 +126,8 @@ fn scan_fixture(profile: u32, store_count: u8, title_count: Option<usize>) -> Sc
             };
             if index % 4 == usize::from(profile != PROFILE) {
                 managed.push(ManagedShortcut {
+                    artwork: Default::default(),
+                    clean_artwork_digests: Default::default(),
                     source_id: id.to_string(),
                     title: title.clone(),
                     app_id: 100 + index as u32,
@@ -175,6 +177,9 @@ fn scan_fixture(profile: u32, store_count: u8, title_count: Option<usize>) -> Sc
             },
         ]),
         target: Some(TargetState {
+            hidden: Ok(Default::default()),
+            hidden_badges: Default::default(),
+            titles: Default::default(),
             managed,
             steam_running: Some(false),
             collections: Ok(Default::default()),

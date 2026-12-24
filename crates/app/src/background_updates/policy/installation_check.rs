@@ -7,10 +7,34 @@ use std::{
 
 use super::*;
 use crate::{diagnostics::Event, platform::live_session::LiveSteamSession};
+use sync2steam_steam::{
+    ArtworkSlot, ArtworkSource, ChangeRequest, LiveArtworkPlan, ScheduledPortraitPlan,
+};
 
 const PLAN_BUDGET: Duration = Duration::from_secs(25);
 const BATCH: usize = 3;
 const RENEW_CONSENT: &str = "Confirm background updates again in Settings → Background updates.";
+const EXPAND_CONSENT: &str = "Allow scheduled visual cue updates in Settings → Background updates to refresh badged portraits.";
+
+enum PreparedArtwork {
+    Portraits(ScheduledPortraitPlan),
+    Cues(LiveArtworkPlan),
+}
+
+struct CheckTarget<'a> {
+    scope: &'a Scope,
+    policy: &'a Policy,
+    settings: &'a Settings,
+}
+
+impl PreparedArtwork {
+    fn slots(&self) -> &[sync2steam_steam::LiveArtworkChange] {
+        match self {
+            Self::Portraits(plan) => plan.slots(),
+            Self::Cues(plan) => plan.slots(),
+        }
+    }
+}
 
 pub(super) enum ClientFence<'a> {
     Closed,
@@ -35,7 +59,7 @@ impl Workspace {
         }
         let source = Cell::new(None);
         let result = (|| {
-            if policy.schema != SCHEMA {
+            if !policy.supported() {
                 return Ok(deferred(RENEW_CONSENT));
             }
             self.check_background_observing(
@@ -66,8 +90,8 @@ impl Workspace {
         self.log(Event::BackgroundCheck {
             source: source.get(),
             result: check.map_or("Failed", |check| match check.result {
-                BackgroundResult::Current => "Covers up to date",
-                BackgroundResult::Applied => "Updated covers",
+                BackgroundResult::Current => "Artwork up to date",
+                BackgroundResult::Applied => "Updated artwork",
                 BackgroundResult::ClientUnverified => "Could not verify the active Steam profile",
                 BackgroundResult::EvidenceUnavailable => "Could not confirm installation status",
                 BackgroundResult::Deferred => "Check deferred",
@@ -142,16 +166,18 @@ impl Workspace {
         };
         let settings = self.settings()?;
         if !policy.authorizes(consent, &settings) {
-            return Ok(deferred(if policy.schema != SCHEMA {
+            return Ok(deferred(if !policy.supported() {
                 RENEW_CONSENT
             } else {
                 "Confirm the Steam profile in Settings → Background updates."
             }));
         }
-        if !settings.grayscale_uninstalled_steam {
-            return Ok(deferred(
-                "Scheduled checks are paused while grayscale covers are off.",
-            ));
+        if !artwork_enabled(&settings, policy.expanded()) {
+            return Ok(deferred(if policy.expanded() {
+                "Scheduled checks are paused while visual cues are off."
+            } else {
+                "Scheduled checks are paused while grayscale covers are off."
+            }));
         }
         if !consent.schedule.on_battery && !on_ac_power {
             return Ok(deferred(
@@ -177,8 +203,11 @@ impl Workspace {
         current.summary.result =
             match Scope::from_sources(&settings, consent.scope.profile, locate(&settings)) {
                 Ok(scope) => self.perform_check(
-                    &scope,
-                    consent,
+                    CheckTarget {
+                        scope: &scope,
+                        policy: &policy,
+                        settings: &settings,
+                    },
                     &mut current,
                     started + PLAN_BUDGET,
                     select_client,
@@ -186,7 +215,8 @@ impl Workspace {
                         session_allowed()
                             && task_matches(key, scheduler, consent)
                             && self.settings().is_ok_and(|current| {
-                                scope.matches_settings(&current)
+                                current == settings
+                                    && scope.matches_settings(&current)
                                     && Scope::from_sources(
                                         &current,
                                         scope.profile,
@@ -209,8 +239,7 @@ impl Workspace {
 
     fn perform_check<'a>(
         &self,
-        scope: &Scope,
-        consent: &Consent,
+        target: CheckTarget<'_>,
         check: &mut Diagnostics,
         deadline: Instant,
         select_client: impl FnOnce(&Scope) -> io::Result<ClientFence<'a>>,
@@ -218,6 +247,11 @@ impl Workspace {
     ) -> BackgroundResult {
         use BackgroundResult::*;
 
+        let CheckTarget {
+            scope,
+            policy,
+            settings,
+        } = target;
         let Ok(planner) = self.planner_at(&scope.steam_root, scope.profile) else {
             return EvidenceUnavailable;
         };
@@ -227,27 +261,39 @@ impl Workspace {
         let Ok(entries) = self.background_shortcuts(&planner) else {
             return NeedsReview;
         };
-        let target = Settings {
-            steam_root: scope.steam_root.clone(),
-            ..Settings::default()
-        };
-        let Ok(copies) = self.copy_preferences(&target, scope.profile) else {
+        let Ok(copies) = self.copy_preferences(settings, scope.profile) else {
             return EvidenceUnavailable;
         };
-        let managed = entries
-            .iter()
-            .map(|entry| entry.source_id.as_str())
-            .collect::<BTreeSet<_>>();
+        // An unresolved binding still counts as a separately managed copy.
+        // Missing verification alone cannot change which store supplies evidence.
+        let Ok(managed) = planner.recorded_source_ids() else {
+            return NeedsReview;
+        };
+        let managed = managed.iter().map(String::as_str).collect::<BTreeSet<_>>();
         let eligible = entries
             .iter()
-            .filter(|entry| entry.has_owned_portrait && self.background_binding_matches(entry))
+            .filter(|entry| {
+                (entry.has_owned_portrait || (policy.expanded() && owns_hero(entry)))
+                    && self.background_binding_matches(entry)
+            })
             .collect::<Vec<_>>();
-        check.summary.skipped_portraits = entries.len() - eligible.len();
+        check.summary.skipped_portraits = entries.len()
+            - eligible
+                .iter()
+                .filter(|entry| entry.has_owned_portrait)
+                .count();
+        if policy.expanded() {
+            check.summary.skipped_heroes = entries.iter().filter(|entry| owns_hero(entry)).count()
+                - eligible.iter().filter(|entry| owns_hero(entry)).count();
+        }
         if eligible.is_empty() {
-            check
-                .summary
-                .detail
-                .get_or_insert_with(|| "No eligible Sync2Steam portraits in this profile.".into());
+            check.summary.detail.get_or_insert_with(|| {
+                if policy.expanded() {
+                    "No eligible Sync2Steam artwork in this profile.".into()
+                } else {
+                    "No eligible Sync2Steam portraits in this profile.".into()
+                }
+            });
             return Current;
         }
         let ids = eligible
@@ -261,17 +307,54 @@ impl Workspace {
             .filter(|status| status.is_none())
             .count();
 
+        let hidden = if policy.expanded() {
+            let Ok(hidden) = self.hidden_badges(settings, scope.profile) else {
+                return Deferred;
+            };
+            hidden
+        } else {
+            BTreeSet::new()
+        };
         let mut candidates: Vec<_> = eligible
             .into_iter()
             .filter_map(|entry| {
                 let grayscale = observed.grayscale(&entry.source_id)?;
-                (grayscale != entry.grayscale_portrait).then_some((entry, grayscale))
+                if policy.expanded() {
+                    let slots =
+                        crate::artwork::cues::pending_slots(settings, entry, &observed, &hidden);
+                    check.summary.pending_portraits +=
+                        usize::from(slots.contains(&ArtworkSlot::Portrait));
+                    check.summary.pending_heroes += usize::from(slots.contains(&ArtworkSlot::Hero));
+                    return (!slots.is_empty()).then_some((entry, grayscale));
+                }
+                if grayscale == entry.grayscale_portrait {
+                    return None;
+                }
+                if entry
+                    .artwork
+                    .get(&ArtworkSlot::Portrait)
+                    .is_some_and(|meta| {
+                        matches!(meta.source, ArtworkSource::Fallback { .. })
+                            || meta.spec.status.is_some()
+                            || !meta.spec.stores.is_empty()
+                    })
+                {
+                    check.summary.skipped_portraits += 1;
+                    check.summary.detail = Some(EXPAND_CONSENT.into());
+                    return None;
+                }
+                Some((entry, grayscale))
             })
             .collect();
         candidates.sort_unstable_by_key(|(entry, _)| &entry.source_id);
-        check.summary.pending = candidates.len();
+        if !policy.expanded() {
+            check.summary.pending_portraits = candidates.len();
+        }
+        check.summary.pending = check.summary.pending_portraits + check.summary.pending_heroes;
         if candidates.is_empty() {
-            return if check.summary.unknown == 0 {
+            return if check.summary.detail.is_some() {
+                Deferred
+            } else if check.summary.unknown == 0 {
                 Current
             } else {
                 EvidenceUnavailable
@@ -280,67 +363,191 @@ impl Workspace {
         if Instant::now() >= deadline {
             return Deferred;
         }
-        let Ok(client) = select_client(scope) else {
-            return ClientUnverified;
-        };
         let first = check.cursor.as_ref().map_or(0, |cursor| {
             candidates.partition_point(|(entry, _)| &entry.source_id <= cursor)
         });
+        let uses_cues = policy.expanded()
+            || candidates[first % candidates.len()]
+                .0
+                .artwork
+                .contains_key(&ArtworkSlot::Portrait);
         let batch: Vec<_> = candidates
             .iter()
             .cycle()
             .skip(first)
             .take(candidates.len().min(BATCH))
+            .take_while(|(entry, _)| {
+                policy.expanded() || entry.artwork.contains_key(&ArtworkSlot::Portrait) == uses_cues
+            })
             .copied()
             .collect();
         check.cursor = batch.last().map(|(entry, _)| entry.source_id.clone());
-        let modes = batch
-            .iter()
-            .map(|(entry, grayscale)| (entry.source_id.clone(), *grayscale))
-            .collect();
-        let plan = match planner.preview_scheduled_portraits(&modes) {
+        let Ok(_cache_lock) = uses_cues.then(|| self.lock_artwork()).transpose() else {
+            return Deferred;
+        };
+        let mut prepared_assets = Vec::new();
+        let (requested_portraits, requested_heroes, prepared) = if uses_cues {
+            let mut cue_settings = settings.clone();
+            if !policy.expanded() {
+                cue_settings.visual_cues = Default::default();
+            }
+            let inputs = crate::artwork::cues::CueInputs {
+                planner: &planner,
+                settings: &cue_settings,
+                evidence: &observed,
+                hidden: &hidden,
+                scheduled: true,
+            };
+            let mut preparation_failed = false;
+            let mut requested_portraits = 0;
+            let mut requested_heroes = 0;
+            let mut requests = Vec::new();
+            for (entry, _) in &batch {
+                let slots = if policy.expanded() {
+                    crate::artwork::cues::pending_slots(settings, entry, &observed, &hidden)
+                } else {
+                    BTreeSet::from([ArtworkSlot::Portrait])
+                };
+                let mut artwork = Vec::new();
+                for slot in slots {
+                    if Instant::now() >= deadline {
+                        return Deferred;
+                    }
+                    if let Ok(Some(asset)) = inputs.prepare(self, entry, slot) {
+                        prepared_assets.push((&entry.source_id, slot, asset.clone()));
+                        artwork.push(asset);
+                        requested_portraits += usize::from(slot == ArtworkSlot::Portrait);
+                        requested_heroes += usize::from(slot == ArtworkSlot::Hero);
+                    } else {
+                        preparation_failed = true;
+                        if slot == ArtworkSlot::Portrait {
+                            check.summary.skipped_portraits += 1;
+                            check.summary.pending_portraits -= 1;
+                        } else {
+                            check.summary.skipped_heroes += 1;
+                            check.summary.pending_heroes -= 1;
+                        }
+                        check.summary.pending -= 1;
+                    }
+                }
+                if !artwork.is_empty() {
+                    requests.push(ChangeRequest::RefreshArtwork {
+                        source_id: entry.source_id.clone(),
+                        artwork,
+                    });
+                }
+            }
+            if requests.is_empty() {
+                if preparation_failed {
+                    check
+                        .summary
+                        .detail
+                        .get_or_insert_with(|| "Some owned artwork could not be refreshed.".into());
+                }
+                return no_changes(check);
+            }
+            let result = if policy.expanded() {
+                planner.preview_scheduled_cues(&requests)
+            } else {
+                planner.preview_scheduled_grayscale_cues(&requests)
+            };
+            (
+                requested_portraits,
+                requested_heroes,
+                result.map(PreparedArtwork::Cues),
+            )
+        } else {
+            let modes = batch
+                .iter()
+                .map(|(entry, grayscale)| (entry.source_id.clone(), *grayscale))
+                .collect();
+            let result = planner.preview_scheduled_portraits(&modes);
+            (batch.len(), 0, result.map(PreparedArtwork::Portraits))
+        };
+        let plan = match prepared {
             Ok(plan) => plan,
             Err(_) => return blocked(&planner),
         };
-        let batch_skips = plan.plan().warnings().len();
-        check.summary.skipped_portraits += batch_skips;
-        check.summary.pending -= batch_skips.min(batch.len());
-        if plan.slots().is_empty() {
-            return if check.summary.pending > 0 {
-                Deferred
-            } else if check.summary.unknown > 0 {
-                EvidenceUnavailable
-            } else {
-                Current
-            };
-        }
-
-        let ids = batch
+        let portraits = plan
+            .slots()
             .iter()
-            .map(|(entry, _)| entry.source_id.clone())
+            .filter(|change| change.slot == ArtworkSlot::Portrait)
+            .count();
+        let heroes = plan
+            .slots()
+            .iter()
+            .filter(|change| change.slot == ArtworkSlot::Hero)
+            .count();
+        let skipped_portraits = requested_portraits.saturating_sub(portraits);
+        let skipped_heroes = requested_heroes.saturating_sub(heroes);
+        check.summary.skipped_portraits += skipped_portraits;
+        check.summary.skipped_heroes += skipped_heroes;
+        check.summary.pending_portraits -= skipped_portraits;
+        check.summary.pending_heroes -= skipped_heroes;
+        check.summary.pending = check.summary.pending_portraits + check.summary.pending_heroes;
+        if plan.slots().is_empty() {
+            if skipped_portraits + skipped_heroes > 0 {
+                check.summary.detail.get_or_insert_with(|| {
+                    "Some owned artwork is missing or has changed in Steam.".into()
+                });
+            }
+            return no_changes(check);
+        }
+        let ids = plan
+            .slots()
+            .iter()
+            .map(|change| change.source_id.clone())
+            .collect::<BTreeSet<_>>();
+        let planned_cue_sources: Vec<_> = prepared_assets
+            .into_iter()
+            .filter(|(source_id, slot, _)| {
+                plan.slots()
+                    .iter()
+                    .any(|change| &change.source_id == *source_id && change.slot == *slot)
+            })
+            .map(|(source_id, _, asset)| ChangeRequest::RefreshArtwork {
+                source_id: source_id.clone(),
+                artwork: vec![asset],
+            })
             .collect();
+        let Ok(client) = select_client(scope) else {
+            return ClientUnverified;
+        };
+
         let Ok(Some(_consent_lock)) = self.background_lock("policy.lock") else {
             return Deferred;
         };
-        let Ok(policy) = self.read_background_policy() else {
+        let Ok(latest) = self.read_background_policy() else {
             return Deferred;
         };
-        if policy.schema != SCHEMA
-            || policy.revision != check.revision
-            || policy.consent.as_ref() != Some(consent)
+        if latest.schema != policy.schema
+            || latest.revision != check.revision
+            || latest.consent != policy.consent
         {
             return Off;
         }
         let before_commit = || {
+            let fresh_managed = planner.recorded_source_ids()?;
+            let fresh_managed = fresh_managed.iter().map(String::as_str).collect();
             if Instant::now() >= deadline
                 || !scope.pinned()
-                || batch
-                    .iter()
-                    .any(|(entry, _)| !self.background_binding_matches(entry))
+                || self.verify_cue_sources(&planned_cue_sources).is_err()
+                || batch.iter().any(|(entry, _)| {
+                    ids.contains(&entry.source_id) && !self.background_binding_matches(entry)
+                })
                 || !self
-                    .copy_preferences(&target, scope.profile)
+                    .copy_preferences(settings, scope.profile)
                     .is_ok_and(|latest| latest == copies)
-                || !observed.confirms(&scope.sources.observe(&ids, &managed, &copies, deadline))
+                || (policy.expanded()
+                    && !self
+                        .hidden_badges(settings, scope.profile)
+                        .is_ok_and(|latest| latest == hidden))
+                || !observed.confirms(&scope.sources.observe(
+                    &ids,
+                    &fresh_managed,
+                    &copies,
+                    deadline,
+                ))
                 || !still_authorized()
                 || Instant::now() >= deadline
                 || !scope.pinned()
@@ -352,26 +559,59 @@ impl Workspace {
             }
             Ok(())
         };
-        let outcome = match client {
-            ClientFence::Live(fence) => {
+        let outcome = match (client, plan) {
+            (ClientFence::Live(fence), PreparedArtwork::Portraits(plan)) => {
                 planner.apply_scheduled_portraits_live(&plan, fence, before_commit)
             }
+            (ClientFence::Live(fence), PreparedArtwork::Cues(plan)) => {
+                planner.apply_live_artwork_with_check(&plan, fence, before_commit)
+            }
             #[cfg(not(test))]
-            ClientFence::Closed => planner.apply_scheduled_portraits_closed(&plan, before_commit),
+            (ClientFence::Closed, PreparedArtwork::Portraits(plan)) => {
+                planner.apply_scheduled_portraits_closed(&plan, before_commit)
+            }
+            #[cfg(not(test))]
+            (ClientFence::Closed, PreparedArtwork::Cues(plan)) => {
+                planner.apply_scheduled_cues_closed(&plan, before_commit)
+            }
             #[cfg(test)]
-            ClientFence::Closed => {
+            (ClientFence::Closed, PreparedArtwork::Portraits(plan)) => {
                 planner.apply_scheduled_portraits_closed_fixture(&plan, &|| Ok(()), before_commit)
+            }
+            #[cfg(test)]
+            (ClientFence::Closed, PreparedArtwork::Cues(plan)) => {
+                planner.apply_scheduled_cues_closed_fixture(&plan, &|| Ok(()), before_commit)
             }
         };
         match outcome {
             Ok(outcome) if outcome.files_changed > 0 => {
-                check.summary.pending = check.summary.pending.saturating_sub(plan.slots().len());
-                check.summary.updated_portraits = plan.slots().len();
+                check.summary.pending_portraits =
+                    check.summary.pending_portraits.saturating_sub(portraits);
+                check.summary.pending_heroes = check.summary.pending_heroes.saturating_sub(heroes);
+                check.summary.pending =
+                    check.summary.pending_portraits + check.summary.pending_heroes;
+                check.summary.updated_portraits = portraits;
+                check.summary.updated_heroes = heroes;
                 Applied
             }
             Ok(_) => Deferred,
             Err(_) => blocked(&planner),
         }
+    }
+}
+
+pub(super) fn owns_hero(entry: &ManagedShortcut) -> bool {
+    entry.artwork.contains_key(&ArtworkSlot::Hero)
+        || entry.clean_artwork_digests.contains_key(&ArtworkSlot::Hero)
+}
+
+fn no_changes(check: &Diagnostics) -> BackgroundResult {
+    if check.summary.pending > 0 || check.summary.detail.is_some() {
+        BackgroundResult::Deferred
+    } else if check.summary.unknown > 0 {
+        BackgroundResult::EvidenceUnavailable
+    } else {
+        BackgroundResult::Current
     }
 }
 
@@ -400,6 +640,10 @@ fn summary(result: BackgroundResult) -> BackgroundSummary {
         duration_ms: 0,
         skipped_portraits: 0,
         updated_portraits: 0,
+        pending_portraits: 0,
+        pending_heroes: 0,
+        skipped_heroes: 0,
+        updated_heroes: 0,
         detail: None,
     }
 }

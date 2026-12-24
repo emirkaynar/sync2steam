@@ -37,12 +37,39 @@ impl Desktop {
         let Some(workspace) = self.workspace() else {
             return;
         };
+        let revision = self.open_artwork_lightbox(None, window, cx);
+        let settings = self.settings.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let bytes = workspace.preview_artwork_image(&settings, &asset)?;
+                    render_artwork_image(ImageReader::new(Cursor::new(bytes)), 2048)
+                })
+                .await;
+            let _ = view.update_in(cx, |this, _, cx| {
+                if let Some(preview) = &mut this.artwork.preview
+                    && preview.revision == revision
+                {
+                    preview.image = Some(result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn open_artwork_lightbox(
+        &mut self,
+        rendered: Option<(&'static str, Arc<RenderImage>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         self.artwork.preview_revision = self.artwork.preview_revision.wrapping_add(1);
         let revision = self.artwork.preview_revision;
-        let settings = self.settings.clone();
+        let title = rendered.as_ref().map(|(title, _)| *title);
         self.artwork.preview = Some(CandidatePreview {
             revision,
-            image: None,
+            image: rendered.map(|(_, image)| Ok(image)),
         });
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -52,7 +79,7 @@ impl Desktop {
             let _design_frame =
                 crate::desktop::design::begin_frame(window, view.read(cx).high_contrast, cx);
             let (extent, content) = view.update(cx, |this, cx| {
-                this.preview_contents(window.viewport_size(), cx)
+                this.preview_contents(window.viewport_size(), title, cx)
             });
             let cancel = view.downgrade();
             dialog
@@ -75,29 +102,20 @@ impl Desktop {
                 })
                 .child(content)
         });
-        cx.spawn_in(window, async move |view, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let bytes = workspace.preview_artwork_image(&settings, &asset)?;
-                    render_artwork_image(ImageReader::new(Cursor::new(bytes)), 2048)
-                })
-                .await;
-            let _ = view.update_in(cx, |this, _, cx| {
-                if let Some(preview) = &mut this.artwork.preview
-                    && preview.revision == revision
-                {
-                    preview.image = Some(result);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        revision
     }
 
-    fn preview_contents(&self, viewport: Size<Pixels>, cx: &Context<Self>) -> (Size<Pixels>, Div) {
+    fn preview_contents(
+        &self,
+        viewport: Size<Pixels>,
+        title: Option<&'static str>,
+        cx: &Context<Self>,
+    ) -> (Size<Pixels>, Div) {
+        // The upper-right corner can contain the very badge being inspected.
+        let header = if title.is_some() { px(44.) } else { px(0.) };
         let frame = size(
             (viewport.width - px(64.)).max(px(1.)),
-            (viewport.height - px(64.)).max(px(1.)),
+            (viewport.height - px(64.) - header).max(px(1.)),
         );
         let ready = self
             .artwork
@@ -145,13 +163,24 @@ impl Desktop {
             .rounded(px(CONTROL))
             .overflow_hidden()
             .bg(Tokens::read(cx).island)
+            .pt(header)
+            .children(title.map(|label| {
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_3()
+                    .h(header)
+                    .flex()
+                    .items_center()
+                    .child(label)
+            }))
             .child(image)
             .child(div().absolute().top_2().right_2().child(hint(
                 close,
                 "Close artwork preview",
                 cx,
             )));
-        (extent, content)
+        (size(extent.width, extent.height + header), content)
     }
 }
 

@@ -1,13 +1,16 @@
 use std::{
     io::{self, Cursor},
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use image::{ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 
-use crate::{files, invalid};
+use crate::{
+    cues::{self, RenderSpec},
+    files, invalid,
+};
 
 pub(crate) const MAX_ART: usize = 16 * 1024 * 1024;
 
@@ -45,11 +48,144 @@ pub struct Artwork {
     pub(crate) slot: ArtworkSlot,
     pub(crate) bytes: Arc<[u8]>,
     pub(crate) portrait_grayscale: Option<bool>,
+    pub(crate) cues: Option<CueArtwork>,
+    pub(crate) expected: Option<ArtworkMetadata>,
+    pub(crate) expected_clean: Option<String>,
+    pub(crate) replacement: Option<Arc<crate::CachedReplacement>>,
+    pub(crate) changed_approval: Option<Arc<crate::ChangedArtwork>>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ArtworkFormat {
+    Png,
+    Jpeg,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum ArtworkSource {
+    RetainedPortrait {
+        clean_digest: String,
+    },
+    Cached {
+        digest: String,
+        clean_digest: String,
+        format: ArtworkFormat,
+    },
+    Fallback {
+        title: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtworkMetadata {
+    pub source: ArtworkSource,
+    pub spec: RenderSpec,
+    pub renderer_version: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum CueArtwork {
+    Prepared(ArtworkMetadata),
+    Fallback(RenderSpec, Arc<OnceLock<PreparedFallback>>),
+    RemoveFallback,
+}
+
+#[derive(Debug)]
+pub(crate) struct PreparedFallback {
+    pub(crate) title: String,
+    pub(crate) bytes: Arc<[u8]>,
 }
 
 impl Artwork {
+    pub fn from_cached_bytes(
+        slot: ArtworkSlot,
+        bytes: Vec<u8>,
+        mut spec: RenderSpec,
+    ) -> io::Result<Self> {
+        if bytes.len() > MAX_ART {
+            return Err(invalid("artwork exceeds the compressed size limit"));
+        }
+        if !matches!(slot, ArtworkSlot::Portrait | ArtworkSlot::Hero)
+            || (slot == ArtworkSlot::Hero && spec.grayscale)
+        {
+            return Err(invalid("visual cues are limited to portraits and heroes"));
+        }
+        if spec.stores.is_empty() {
+            spec.store_corner = cues::Corner::default();
+        }
+        let digest = files::hash(&bytes);
+        let format = if bytes.starts_with(b"\xff\xd8") {
+            ArtworkFormat::Jpeg
+        } else {
+            ArtworkFormat::Png
+        };
+        let (mut artwork, image) = Self::normalize(slot, bytes)?;
+        let clean_digest = files::hash(&artwork.bytes);
+        if spec != RenderSpec::default() {
+            artwork.bytes = cues::render_decoded(slot, image, &spec)?.into();
+        }
+        artwork.cues = Some(CueArtwork::Prepared(ArtworkMetadata {
+            source: ArtworkSource::Cached {
+                digest,
+                clean_digest,
+                format,
+            },
+            spec,
+            renderer_version: cues::renderer_version(slot),
+        }));
+        Ok(artwork)
+    }
+
+    pub fn fallback_portrait(spec: RenderSpec) -> Self {
+        Self::generated(CueArtwork::Fallback(spec, Arc::new(OnceLock::new())))
+    }
+
+    pub fn remove_fallback_portrait() -> Self {
+        Self::generated(CueArtwork::RemoveFallback)
+    }
+
+    fn generated(cues: CueArtwork) -> Self {
+        Self {
+            slot: ArtworkSlot::Portrait,
+            bytes: Arc::from([]),
+            portrait_grayscale: None,
+            cues: Some(cues),
+            expected: None,
+            expected_clean: None,
+            replacement: None,
+            changed_approval: None,
+        }
+    }
+
+    pub fn for_owned_source(mut self, expected: ArtworkMetadata) -> Self {
+        self.expected_clean = None;
+        self.expected = Some(expected);
+        self
+    }
+    pub fn for_owned_clean_digest(mut self, expected: String) -> Self {
+        self.expected_clean = Some(expected);
+        self
+    }
+
+    pub fn with_changed_approval(mut self, approval: crate::ChangedArtwork) -> Self {
+        self.changed_approval = Some(Arc::new(approval));
+        self
+    }
+
     pub fn size(&self) -> usize {
         self.bytes.len()
+    }
+
+    /// The shared original that must remain available through publication.
+    pub fn cached_source(&self) -> Option<(&str, ArtworkFormat)> {
+        match self.cues.as_ref()? {
+            CueArtwork::Prepared(ArtworkMetadata {
+                source: ArtworkSource::Cached { digest, format, .. },
+                ..
+            }) => Some((digest, *format)),
+            _ => None,
+        }
     }
 
     /// Set the portrait rendering independently of the shortcut's installation tag.
@@ -67,6 +203,10 @@ impl Artwork {
     }
 
     pub fn from_bytes(slot: ArtworkSlot, bytes: Vec<u8>) -> io::Result<Self> {
+        Self::normalize(slot, bytes).map(|(artwork, _)| artwork)
+    }
+
+    fn normalize(slot: ArtworkSlot, bytes: Vec<u8>) -> io::Result<(Self, image::DynamicImage)> {
         if bytes.len() > MAX_ART {
             return Err(invalid("artwork exceeds the compressed size limit"));
         }
@@ -100,11 +240,19 @@ impl Artwork {
         if bytes.len() > MAX_ART {
             return Err(invalid("normalized artwork exceeds the size limit"));
         }
-        Ok(Self {
-            slot,
-            bytes: bytes.into(),
-            portrait_grayscale: None,
-        })
+        Ok((
+            Self {
+                slot,
+                bytes: bytes.into(),
+                portrait_grayscale: None,
+                cues: None,
+                expected: None,
+                expected_clean: None,
+                replacement: None,
+                changed_approval: None,
+            },
+            image,
+        ))
     }
 }
 
@@ -121,7 +269,7 @@ pub(crate) fn grayscale_portrait(color: &[u8]) -> io::Result<Arc<[u8]>> {
     Ok(bytes.into())
 }
 
-fn decode(bytes: &[u8], format: ImageFormat) -> io::Result<image::DynamicImage> {
+pub(crate) fn decode(bytes: &[u8], format: ImageFormat) -> io::Result<image::DynamicImage> {
     let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
     let mut limits = Limits::default();
     limits.max_image_width = Some(4096);
@@ -133,7 +281,7 @@ fn decode(bytes: &[u8], format: ImageFormat) -> io::Result<image::DynamicImage> 
         .map_err(|_| invalid("artwork failed bounded decoding"))
 }
 
-fn static_png(bytes: &[u8]) -> bool {
+pub(crate) fn static_png(bytes: &[u8]) -> bool {
     let Some(mut chunks) = bytes.get(8..) else {
         return false;
     };

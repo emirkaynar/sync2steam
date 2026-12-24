@@ -11,13 +11,27 @@ Sync2Steam is a Windows-first, on-demand shortcut publisher. Epic and GOG use lo
 | [steam](../../crates/steam/src) | Validate a root and numbered profile. Decode and patch the supported VDF layout. Compare managed ownership evidence, render the exact change set and guard Steam writes, artwork changes, backups, restore and interrupted recovery. |
 | [app](../../crates/app/src/main.rs) | Routes desktop, CLI and headless launches into feature modules. Each feature owns its operations and presentation. The [source map](../../docs/contributing/source-map.md) identifies their entry points. [Platform bindings](../../crates/app/src/platform) handle Steam registry discovery, credentials, HTTP and launcher activation. |
 
+## Library names
+
+[Display titles](../../crates/app/src/library/titles.rs) are scoped to the Steam root, profile and store product ID. A linked entry uses its anchor's title regardless of launch preference. Retain each copy's override across unlinking. Search the displayed title and both original names. Keep store evidence, copy matching, artwork lookup and launch identity independent of edits.
+
+The [shared comparison key](../../crates/app/src/library/name_sort.rs) ignores leading English articles, trademark marks and punctuation for primary ordering. Compare digit runs naturally, treat eligible uppercase Roman numerals as sequel numbers and compare terminal edition descriptors after the base title. Preserve exact spelling for display and use stable product IDs to break ties. Keep the rules independent of game names.
+
+Store a pending managed rename alongside the profile override. Review it against the existing shortcut identity and prior title, then update only the name and ownership record through closed-client Apply. An unmanaged rename never selects a game for publication.
+
+## Game actions
+
+The [game menu](../../crates/app/src/library/menu.rs) binds one product to the library snapshot, Steam root and account. [Hidden games](../../crates/app/src/library/hidden.rs) are profile-local display preferences keyed by store product ID. A combined row uses its anchor. Collapsing the group excludes hidden rows from bulk actions and preserves staged intent.
+
+[Per-game artwork](../../crates/app/src/artwork/ui/game_actions.rs) refreshes automatic choices and preserves manual pins. Only explicitly requested, verified shortcut publication can send non-icon slots to Steam. Confirmed local deletion affects the shared workspace cache across profiles. Its [refill setting](../../crates/app/src/artwork/game_cache.rs) prevents automatic repopulation until a new choice or refresh. Keep pending and shared originals, and leave published artwork untouched.
+
 ## Request flow
 
 The desktop [shell](../../crates/app/src/desktop/shell.rs) owns window navigation, focus and job lifecycle. The [library model](../../crates/app/src/library/model.rs) tracks filters and profile-bound selection intent. [Apply](../../crates/app/src/steam_sync/apply_selection.rs) freezes that intent and prepares guarded Steam transactions. [Backup review](../../crates/app/src/backups/review.rs) handles explicit recovery and restore.
 
 Library refresh reads Epic and GOG independently of Steam. A verified manifest outweighs a cached row. After a successful local scan, a cached product without a matching installation record can appear as Not installed. A missing or partial scan can leave gaps. No shortcut is removed because a product disappears. A selected profile is always explicit, using its numeric user folder and optional persona label.
 
-Library Apply freezes selected additions and removals in a profile-bound plan. The app can gracefully restart the confirmed client for this operation. The Steam adapter rejects unsupported formats, stale data, unsafe paths, collisions and unexpected changes to managed files. It preserves unrelated records, backs up touched files and verifies the commit. Artwork uses a separate write scope and never restarts Steam. An opt-in scheduled check can render an existing owned portrait for its verified profile. Startup dispatch uses its opaque local token and current installation evidence to choose between Epic launch and install handoffs. [Steam contract](steam-and-artwork.md)
+Library Apply freezes selected additions and removals in a profile-bound plan. The app can gracefully restart the confirmed client for this operation. The Steam adapter rejects unsupported formats, stale data, unsafe paths, collisions and unexpected changes to managed files. It preserves unrelated records, backs up touched files and verifies the commit. Artwork uses a separate write scope and never restarts Steam. A profile can opt into scheduled visual cue updates for existing owned portraits and heroes. Legacy grants remain limited to grayscale portraits. Startup dispatch uses its opaque local token and current installation evidence to choose between Epic launch and install handoffs. [Steam contract](steam-and-artwork.md)
 
 Provider errors are independent of discovery and local image import. Artwork results are manually selected and validated as static PNG or JPEG before caching. SteamGridDB is disabled unless enabled in Settings, using a key in Windows Credential Manager. API requests use the provider's allowed HTTPS host. Asset downloads do not carry the key. Local paths and profile IDs never go to the provider. The desktop handles local and network jobs outside the rendering path.
 
@@ -32,7 +46,7 @@ The current-user state root is `%LOCALAPPDATA%\Sync2Steam`. Files beneath it are
 | `artwork/choices/`, `artwork/cache/` and `artwork/previews/` | Choices per product and slot, content-addressed selected or reusable assets, and bounded provider thumbnails. |
 | `steam/<root-digest>-<account>/` | Profile-scoped managed shortcut ledger, write lock, active journal and immutable backup batches under `backups/`. The transaction verifies both Steam and application state after-images. |
 
-Existing profile bindings preserve shortcut identity and the original dispatcher. Keep the executable at its published path. Conflicting after-images stop recovery or latest-backup restore and retain their journal or backup for review. A manual shortcut is available when automatic writing cannot be used. Library Apply can maintain the configured store and aggregate collections during the closed-client shortcut transaction. The adapter checks ownership and preserves manual members. Scheduled portrait updates have a separate write scope.
+Bind ordinary sync to the current Steam profile and verified shortcut identity. Treat a user edit since the previous sync as input to the next review. Track contributions by shortcut field, collection member and artwork slot. Refuse stale writes where evidence changed after review. Retain strict backup, recovery and historical rollback checks independently of normal membership repair. See the [Steam and artwork contract](steam-and-artwork.md).
 
 ## Direct dependencies
 

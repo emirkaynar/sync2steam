@@ -48,17 +48,48 @@ impl Default for ShortcutCollectionNames {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum ShortcutCollectionScope {
     Store(String),
     Aggregate,
     All,
 }
 
+/// Explicit actions for individual groups in a reviewed shortcut collection request.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ShortcutCollectionIntent {
+    pub rename: BTreeSet<ShortcutCollectionScope>,
+    pub recreate: BTreeSet<ShortcutCollectionScope>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShortcutCollectionIssue {
+    Missing,
+    Tombstoned,
+    Unsupported,
+    Ambiguous,
+    NameCollision,
+    RemovalConflict,
+    Namespace,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShortcutCollectionReview {
+    pub scope: ShortcutCollectionScope,
+    pub id: String,
+    pub name: String,
+    pub added: BTreeSet<u32>,
+    pub removed: BTreeSet<u32>,
+    pub manual_preserved: usize,
+    pub unresolved: usize,
+    pub retired: usize,
+}
+
 /// A collection-specific preview error that can be addressed by an explicit skip.
 #[derive(Debug)]
 pub struct ShortcutCollectionError {
     pub scope: ShortcutCollectionScope,
+    reason: ShortcutCollectionIssue,
     source: io::Error,
 }
 
@@ -82,8 +113,27 @@ impl std::error::Error for ShortcutCollectionError {
 }
 
 impl ShortcutCollectionError {
+    pub fn reason(&self) -> ShortcutCollectionIssue {
+        self.reason
+    }
+
     pub(crate) fn scoped(scope: ShortcutCollectionScope, source: io::Error) -> io::Error {
-        io::Error::new(source.kind(), Self { scope, source })
+        Self::with_reason(scope, ShortcutCollectionIssue::Namespace, source)
+    }
+
+    fn with_reason(
+        scope: ShortcutCollectionScope,
+        reason: ShortcutCollectionIssue,
+        source: io::Error,
+    ) -> io::Error {
+        io::Error::new(
+            source.kind(),
+            Self {
+                scope,
+                reason,
+                source,
+            },
+        )
     }
 }
 
@@ -95,6 +145,7 @@ pub struct CollectionChange {
     pub id: Option<String>,
     pub added: BTreeSet<u32>,
     pub removed: BTreeSet<u32>,
+    next_members: Option<BTreeSet<u32>>,
 }
 
 impl CollectionChange {
@@ -103,6 +154,9 @@ impl CollectionChange {
             None => format!("Create {}", self.name),
             Some(previous) if *previous != self.name => {
                 format!("Rename {previous} to {}", self.name)
+            }
+            Some(_) if self.added.is_empty() && self.removed.is_empty() => {
+                return format!("Update ownership for {}", self.name);
             }
             Some(_) => format!("Update {}", self.name),
         };
@@ -120,13 +174,19 @@ enum Purpose {
 }
 
 impl Purpose {
+    fn scope(&self) -> Option<ShortcutCollectionScope> {
+        match self {
+            Self::Store(store) => Some(ShortcutCollectionScope::Store(store.clone())),
+            Self::Aggregate => Some(ShortcutCollectionScope::Aggregate),
+            _ => None,
+        }
+    }
+
     fn collection_error(&self, source: io::Error) -> io::Error {
-        let scope = match self {
-            Self::Store(store) => ShortcutCollectionScope::Store(store.clone()),
-            Self::Aggregate => ShortcutCollectionScope::Aggregate,
-            _ => return source,
-        };
-        ShortcutCollectionError::scoped(scope, source)
+        match self.scope() {
+            Some(scope) => ShortcutCollectionError::scoped(scope, source),
+            None => source,
+        }
     }
 
     fn epic() -> Self {
@@ -218,10 +278,21 @@ struct Envelope {
 struct Collection {
     id: String,
     name: String,
+    #[serde(default, deserialize_with = "collection_members")]
     added: Option<Vec<u32>>,
+    #[serde(default, deserialize_with = "collection_members")]
     removed: Option<Vec<u32>>,
     #[serde(flatten)]
     attributes: BTreeMap<String, Value>,
+}
+
+fn collection_members<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<Vec<u32>>, D::Error> {
+    let raw = Value::deserialize(input)?;
+    // A recognized group can use a different membership shape. Leave its raw
+    // envelope available to the writer when that group is skipped.
+    Ok(serde_json::from_value(raw).ok())
 }
 
 pub(crate) struct Namespace {
@@ -388,59 +459,6 @@ impl Namespace {
         )
     }
 
-    pub(crate) fn plan_shortcut_collections(
-        &self,
-        names: &ShortcutCollectionNames,
-        stores: &BTreeMap<&str, BTreeSet<u32>>,
-        aggregate: &BTreeSet<u32>,
-        ownership: Option<&CollectionOwnership>,
-    ) -> io::Result<Vec<CollectionChange>> {
-        if ownership.is_some_and(|owned| owned.namespace_id != self.id) {
-            return Err(ShortcutCollectionError::scoped(
-                ShortcutCollectionScope::All,
-                conflict("the Steam collection namespace changed"),
-            ));
-        }
-        let groups = names
-            .stores
-            .iter()
-            .map(|(store, name)| (Purpose::Store(store.clone()), name.trim()))
-            .chain(
-                names
-                    .aggregate
-                    .as_ref()
-                    .map(|name| (Purpose::Aggregate, name.trim())),
-            )
-            .filter(|(purpose, _)| match purpose {
-                Purpose::Store(store) => {
-                    stores
-                        .get(store.as_str())
-                        .is_some_and(|members| !members.is_empty())
-                        || ownership.is_some_and(|owned| owned.groups.contains_key(purpose))
-                }
-                Purpose::Aggregate => {
-                    !aggregate.is_empty()
-                        || ownership.is_some_and(|owned| owned.groups.contains_key(purpose))
-                }
-                _ => false,
-            });
-        self.plan_groups(
-            groups,
-            ownership,
-            false,
-            Purpose::collection_error,
-            |purpose, _| {
-                Ok(match purpose {
-                    Purpose::Store(store) => {
-                        stores.get(store.as_str()).cloned().unwrap_or_default()
-                    }
-                    Purpose::Aggregate => aggregate.clone(),
-                    _ => BTreeSet::new(),
-                })
-            },
-        )
-    }
-
     pub(crate) fn plan_history_undo(
         &self,
         prior: Option<&CollectionOwnership>,
@@ -489,6 +507,25 @@ impl Namespace {
                 Ok(wanted.members.clone())
             },
         )
+    }
+
+    pub(crate) fn verify_rollback_preimage(
+        id: u32,
+        bytes: &[u8],
+        ownership: &CollectionOwnership,
+    ) -> io::Result<()> {
+        if ownership.namespace_id != id {
+            return Err(conflict("the Steam collection namespace changed"));
+        }
+        let namespace = Self::parse(id, bytes)?;
+        let mut seen = BTreeSet::new();
+        for group in ownership.groups.values() {
+            if !seen.insert(&group.id) {
+                return Err(conflict("two managed Steam collections share an ID"));
+            }
+            namespace.verify(group)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn plan_undo(
@@ -615,6 +652,7 @@ impl Namespace {
                     id: owned.map(|owned| owned.id.clone()),
                     added,
                     removed,
+                    next_members: None,
                 });
             }
         }
@@ -650,7 +688,9 @@ impl Namespace {
     }
 }
 
+mod repair;
 mod write;
+pub(crate) use repair::ShortcutMembership;
 pub(crate) use write::CollectionFiles;
 
 #[cfg(test)]

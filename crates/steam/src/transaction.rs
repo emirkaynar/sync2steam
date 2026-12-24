@@ -18,6 +18,8 @@ mod edits;
 mod journal;
 mod recovery;
 mod retention;
+#[cfg(test)]
+pub(crate) use retention::RETAINED_UPDATES;
 pub use retention::{BACKUP_BUDGET, BackupSummary, BackupUpdate};
 pub(crate) use retention::{backup_bytes, prune_backups, update_groups};
 mod restore;
@@ -27,7 +29,7 @@ mod verification;
 
 pub(crate) use edits::validate_rollback_edits;
 pub(crate) use edits::{Edit, Target, read, shortcut_batch_has_backup_headroom, validate_edits};
-pub(crate) use journal::{Manifest, active, history, pending, verify_backup};
+pub(crate) use journal::{Manifest, active, history, pending, verify_backup, visit_backup_ledgers};
 pub(crate) use recovery::recover;
 pub(crate) use restore::{Restore, collection_undo_ledger, preview_restore, restore_from};
 
@@ -288,6 +290,7 @@ pub(crate) fn commit(
     for (index, edit) in edits.iter().enumerate() {
         fence()?;
         let check = || {
+            fence()?;
             profile.check_location()?;
             verify_directories(profile, &manifest)?;
             if edit.target.is_collection() {
@@ -307,8 +310,6 @@ pub(crate) fn commit(
                     ) {
                         return Err(conflict("shortcuts changed during the transaction"));
                     }
-                } else {
-                    verify_shortcuts_anchor(profile, &manifest)?;
                 }
             }
             if edit.target == Target::Shortcuts {
@@ -316,8 +317,7 @@ pub(crate) fn commit(
             } else if matches!(edit.target, Target::Art { .. }) {
                 profile.grid_index()?.check(&edit.target)?;
             }
-            fence()?;
-            if matches!(scope, CommitScope::LiveArtwork(..)) {
+            if edit.target.is_collection() || matches!(scope, CommitScope::LiveArtwork(..)) {
                 verify_shortcuts_anchor(profile, &manifest)?;
             }
             Ok(())
@@ -349,6 +349,7 @@ pub(crate) fn commit(
         }
     }
 
+    // Run caller fences before the reconciliation that authorizes the commit marker.
     fence()?;
     profile.check_location()?;
     verify_directories(profile, &manifest)?;
@@ -366,7 +367,6 @@ pub(crate) fn commit(
     if active(profile)?.as_ref() != Some(&manifest) {
         return Err(conflict("transaction journal changed before commit"));
     }
-    fence()?;
     files::move_new(
         &profile.state.join("active.json"),
         &batch_path.join("committed.json"),

@@ -50,12 +50,11 @@ impl Namespace {
             namespace_id: self.id,
             groups: BTreeMap::new(),
         });
+        let mut wrote_namespace = false;
         for change in changes {
-            let purpose = String::from(change.purpose.clone());
-            let input = format!("{}:{purpose}", profile.config.display());
-            let id = format!("s2s-{}", &files::hash(input.as_bytes())[..24]);
+            let id = super::repair::collection_id(&profile.config, &change.purpose);
             if change.id.as_ref().is_some_and(|expected| expected != &id)
-                || (change.id.is_none() && self.entries.contains_key(&id))
+                || (change.previous_name.is_none() && self.entries.contains_key(&id))
             {
                 return Err(change.purpose.collection_error(conflict(
                     "the Steam collection ID does not match this managed group",
@@ -63,27 +62,45 @@ impl Namespace {
             }
             let key = format!("{PREFIX}{id}");
             let current = self.entries.get(&id).and_then(Option::as_ref);
-            let mut added: BTreeSet<_> = current
-                .and_then(|entry| entry.added.as_ref())
-                .into_iter()
-                .flatten()
-                .copied()
-                .collect();
+            let mut added = current
+                .and_then(|entry| entry.added.clone())
+                .unwrap_or_default();
             added.retain(|app_id| !change.removed.contains(app_id));
             added.extend(&change.added);
-            let mut owned_members = owned
-                .groups
-                .get(&change.purpose)
-                .map(|group| group.members.clone())
-                .unwrap_or_default();
-            owned_members.retain(|app_id| !change.removed.contains(app_id));
-            owned_members.extend(&change.added);
+            let owned_members = change.next_members.clone().unwrap_or_else(|| {
+                let mut members = owned
+                    .groups
+                    .get(&change.purpose)
+                    .map(|group| group.members.clone())
+                    .unwrap_or_default();
+                members.retain(|app_id| !change.removed.contains(app_id));
+                members.extend(&change.added);
+                members
+            });
             let previous_removals = current
                 .and_then(|entry| entry.removed.clone())
                 .unwrap_or_default();
             let attributes = current
                 .map(|entry| entry.attributes.clone())
                 .unwrap_or_default();
+            change.id = Some(id.clone());
+            owned.groups.insert(
+                change.purpose.clone(),
+                OwnedCollection {
+                    id: id.clone(),
+                    name: change.name.clone(),
+                    members: owned_members,
+                    previous_removals: previous_removals.clone(),
+                    attributes: attributes.clone(),
+                },
+            );
+            if change.previous_name.as_ref() == Some(&change.name)
+                && change.added.is_empty()
+                && change.removed.is_empty()
+            {
+                continue;
+            }
+            wrote_namespace = true;
             let mut payload: Map<String, Value> = attributes.clone().into_iter().collect();
             payload.extend([
                 ("id".into(), json!(id)),
@@ -120,17 +137,9 @@ impl Namespace {
             if !dirty.contains(&key) {
                 dirty.push(key);
             }
-            change.id = Some(id.clone());
-            owned.groups.insert(
-                change.purpose.clone(),
-                OwnedCollection {
-                    id,
-                    name: change.name.clone(),
-                    members: owned_members,
-                    previous_removals,
-                    attributes,
-                },
-            );
+        }
+        if !wrote_namespace {
+            return Ok(Vec::new());
         }
         *index_version = highest.to_string();
         let mut edits = vec![Edit::new(

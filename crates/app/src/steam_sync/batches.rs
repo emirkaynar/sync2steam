@@ -10,7 +10,7 @@ use sync2steam_core::StoreProductId;
 use sync2steam_steam::{ApplyOutcome, ChangeRequest, ManagedProfile, Plan, PlannedChange};
 
 use crate::{
-    artwork::{self, slot_name},
+    artwork::{self, portrait_installation::Evidence, slot_name},
     settings::Settings,
     workspace::Workspace,
 };
@@ -22,6 +22,7 @@ const MAX_INPUT_BYTES: usize = 128 * 1024 * 1024;
 pub(super) struct ArtworkGame {
     pub source_id: String,
     pub title: String,
+    has_owned_portrait: bool,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -30,11 +31,13 @@ struct SelectionStamp {
     provider_id: Option<u32>,
     game_id: Option<u32>,
     automatic: bool,
+    digest: String,
 }
 
 #[derive(Clone, Eq, PartialEq)]
 enum SavedSlot {
     Missing,
+    Fallback,
     Unavailable(String),
     Ready(SelectionStamp),
 }
@@ -88,9 +91,10 @@ impl Workspace {
         first: &Plan,
         excluded: &BTreeSet<String>,
         selected: Option<&BTreeSet<String>>,
+        evidence: Option<&Evidence>,
     ) -> Result<Vec<ArtworkContinuation>, String> {
         let games: Vec<_> = planner
-            .managed()
+            .verified_shortcut_bindings()
             .map_err(|error| format!("Managed shortcuts: {error}"))?
             .into_iter()
             .filter(|entry| !excluded.contains(&entry.source_id))
@@ -98,6 +102,7 @@ impl Workspace {
             .map(|entry| ArtworkGame {
                 source_id: entry.source_id,
                 title: entry.title,
+                has_owned_portrait: entry.has_owned_portrait,
             })
             .collect();
         let shared_before = first.shared_state_before();
@@ -143,7 +148,7 @@ impl Workspace {
         review_loaded_artwork(
             games
                 .iter()
-                .map(|game| self.load_managed_artwork(settings, game)),
+                .map(|game| self.load_managed_artwork(settings, game, evidence)),
             &mut review,
         )?;
         Ok(continuations)
@@ -155,13 +160,14 @@ impl Workspace {
         settings: &Settings,
         first: &Plan,
         batches: &[ArtworkContinuation],
+        evidence: Option<&Evidence>,
     ) -> Result<(), String> {
         if batches.is_empty() {
             return Ok(());
         }
         let shared_before = first.shared_state_before();
         for batch in batches {
-            self.rebuild_artwork_batch(planner, settings, batch, &shared_before)?;
+            self.rebuild_artwork_batch(planner, settings, batch, &shared_before, evidence)?;
         }
         Ok(())
     }
@@ -172,18 +178,19 @@ impl Workspace {
         settings: &Settings,
         first: &Plan,
         batches: &[ArtworkContinuation],
-        outcome: ApplyOutcome,
+        (outcome, evidence): (ApplyOutcome, Option<&Evidence>),
         mut revalidate: impl FnMut() -> Result<(), String>,
     ) -> Result<ApplyOutcome, ArtworkContinuationError> {
         let mut shared_before = first.shared_state_after();
         apply_in_order(batches, outcome, |batch| {
             revalidate()?;
-            let mut plan = self.rebuild_artwork_batch(planner, settings, batch, &shared_before)?;
+            let mut plan =
+                self.rebuild_artwork_batch(planner, settings, batch, &shared_before, evidence)?;
             plan.continue_backup_from(first);
             let applied = planner
                 .apply_unified_with_check(&plan, &BTreeMap::new(), || {
                     revalidate().map_err(io::Error::other)?;
-                    self.load_reviewed_artwork(settings, batch)
+                    self.load_reviewed_artwork(settings, batch, evidence)
                         .map(|_| ())
                         .map_err(io::Error::other)
                 })
@@ -205,8 +212,9 @@ impl Workspace {
         settings: &Settings,
         batch: &ArtworkContinuation,
         shared_before: &SharedPlanState,
+        evidence: Option<&Evidence>,
     ) -> Result<Plan, String> {
-        let loaded = self.load_reviewed_artwork(settings, batch)?;
+        let loaded = self.load_reviewed_artwork(settings, batch, evidence)?;
         let plan = preview_chunk(planner, settings, &loaded)
             .map_err(|error| format!("Recheck Steam artwork: {error}"))?;
         if &plan.shared_state_before() != shared_before {
@@ -225,10 +233,11 @@ impl Workspace {
         &self,
         settings: &Settings,
         batch: &'a ArtworkContinuation,
+        evidence: Option<&Evidence>,
     ) -> Result<Vec<LoadedArtwork<'a>>, String> {
         let mut loaded = Vec::with_capacity(batch.games.len());
         for (game, reviewed) in batch.games.iter().zip(&batch.saved_slots) {
-            let current = self.load_managed_artwork(settings, game);
+            let current = self.load_managed_artwork(settings, game, evidence);
             if &current.slots != reviewed {
                 return Err(format!(
                     "Saved artwork for {} changed after review. Review the artwork again.",
@@ -244,8 +253,9 @@ impl Workspace {
         &self,
         settings: &Settings,
         game: &'a ArtworkGame,
+        evidence: Option<&Evidence>,
     ) -> LoadedArtwork<'a> {
-        self.load_artwork_slots(settings, game, &artwork::SLOTS)
+        self.load_artwork_slots(settings, game, &artwork::SLOTS, evidence)
     }
 
     fn load_artwork_slots<'a>(
@@ -253,6 +263,7 @@ impl Workspace {
         settings: &Settings,
         game: &'a ArtworkGame,
         slots: &[ArtworkSlot],
+        evidence: Option<&Evidence>,
     ) -> LoadedArtwork<'a> {
         let mut loaded = LoadedArtwork {
             game,
@@ -275,12 +286,14 @@ impl Workspace {
                 .and_then(|choice| {
                     choice
                         .map(|choice| {
-                            let asset = choice.load()?;
+                            let asset =
+                                self.cue_asset(settings, &game.source_id, &choice, evidence)?;
                             let stamp = SelectionStamp {
                                 path: choice.path,
                                 provider_id: choice.provider_id,
                                 game_id: choice.game_id,
                                 automatic: choice.automatic,
+                                digest: choice.digest,
                             };
                             Ok((asset, stamp))
                         })
@@ -291,6 +304,16 @@ impl Workspace {
                     loaded.bytes += asset.size();
                     assets.push(asset);
                     SavedSlot::Ready(stamp)
+                }
+                Ok(None) if slot == ArtworkSlot::Portrait && !game.has_owned_portrait => {
+                    match self.cue_fallback(settings, &game.source_id, evidence) {
+                        Ok(asset) => {
+                            loaded.bytes += asset.size();
+                            assets.push(asset);
+                            SavedSlot::Fallback
+                        }
+                        Err(error) => SavedSlot::Unavailable(error),
+                    }
                 }
                 Ok(None) => SavedSlot::Missing,
                 Err(error) => SavedSlot::Unavailable(error),
@@ -352,7 +375,7 @@ fn saved_artwork_warnings(games: &[LoadedArtwork<'_>]) -> Vec<String> {
                     loaded.game.title,
                     slot_name(slot)
                 )),
-                SavedSlot::Ready(_) => {}
+                SavedSlot::Ready(_) | SavedSlot::Fallback => {}
             }
         }
     }
@@ -492,8 +515,9 @@ mod tests {
         let game = ArtworkGame {
             source_id: id.to_string(),
             title: "Fixture game".into(),
+            has_owned_portrait: false,
         };
-        let saved = workspace.load_managed_artwork(&settings, &game).slots;
+        let saved = workspace.load_managed_artwork(&settings, &game, None).slots;
         let batch = ArtworkContinuation {
             games: vec![game],
             saved_slots: vec![saved],
@@ -502,7 +526,11 @@ mod tests {
             files: Vec::new(),
             warnings: Vec::new(),
         };
-        assert!(workspace.load_reviewed_artwork(&settings, &batch).is_ok());
+        assert!(
+            workspace
+                .load_reviewed_artwork(&settings, &batch, None)
+                .is_ok()
+        );
 
         let path = directory.path().join("cover.png");
         image::RgbaImage::from_pixel(1, 1, image::Rgba([100, 150, 200, 255]))
@@ -511,7 +539,7 @@ mod tests {
         workspace
             .import_artwork(&id, ArtworkSlot::Portrait, &path)
             .unwrap();
-        let result = workspace.load_reviewed_artwork(&settings, &batch);
+        let result = workspace.load_reviewed_artwork(&settings, &batch, None);
         assert!(matches!(result, Err(message) if message.contains("Fixture game")));
     }
 
@@ -537,7 +565,14 @@ mod tests {
         let planner = workspace.planner(&settings, 41).unwrap();
         let first = planner.preview(&[]).unwrap();
         let empty = workspace
-            .preview_managed_artwork_batches(&planner, &settings, &first, &BTreeSet::new(), None)
+            .preview_managed_artwork_batches(
+                &planner,
+                &settings,
+                &first,
+                &BTreeSet::new(),
+                None,
+                None,
+            )
             .unwrap();
         assert!(empty.is_empty());
 
@@ -547,6 +582,7 @@ mod tests {
             &settings,
             &first,
             &BTreeSet::new(),
+            None,
             None,
         );
         assert!(matches!(result, Err(message) if message == shared_state_changed()));
@@ -558,6 +594,7 @@ mod tests {
             games: vec![ArtworkGame {
                 source_id: format!("epic:fixture:item:{name}"),
                 title: name.into(),
+                has_owned_portrait: false,
             }],
             saved_slots: Vec::new(),
             fingerprint: String::new(),

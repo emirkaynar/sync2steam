@@ -411,6 +411,21 @@ impl Desktop {
         self.library_art.entries.get(&key)?.image.clone()
     }
 
+    pub(crate) fn game_icon_pending(&self, id: &StoreProductId) -> bool {
+        let key = ArtworkKey {
+            id: id.clone(),
+            slot: ArtworkSlot::Icon,
+        };
+        self.library_art.in_flight.contains(&key)
+            || self.library_art.entries.get(&key).map_or_else(
+                || {
+                    self.workspace.is_some()
+                        && self.library_art.visible.iter().any(|(k, _)| k == &key)
+                },
+                |entry| entry.pending.is_some(),
+            )
+    }
+
     pub(crate) fn cover_state(&self, id: &StoreProductId) -> CoverState {
         let key = ArtworkKey {
             id: id.clone(),
@@ -444,10 +459,23 @@ impl Desktop {
         if crate::desktop::fixture_enabled() {
             return;
         }
-        let visible = items
+        let mut visible: Vec<_> = items
             .into_iter()
             .map(|(id, title)| (ArtworkKey { id, slot }, title))
             .collect();
+        // Keep grid covers first in the viewport queue. Summaries share list icons.
+        if slot == ArtworkSlot::Portrait {
+            for i in 0..visible.len() {
+                let (key, title) = &visible[i];
+                visible.push((
+                    ArtworkKey {
+                        id: key.id.clone(),
+                        slot: ArtworkSlot::Icon,
+                    },
+                    title.clone(),
+                ));
+            }
+        }
         // UniformList also calls its renderer to measure a sample row. Use
         // the last range, captured when it lays out the actual viewport.
         if self.library_art.deferred.replace(visible).is_some() {

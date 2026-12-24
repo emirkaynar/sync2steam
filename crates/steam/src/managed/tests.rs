@@ -10,7 +10,10 @@ use crate::{
 };
 
 mod backup_rollback;
+mod collection_repair;
+mod reclaim;
 mod simple_apply;
+mod steam_deletions;
 
 struct Fixture {
     _directory: tempfile::TempDir,
@@ -24,6 +27,10 @@ fn fixture() -> Fixture {
     let fixture_root = std::env::var_os("SYNC2STEAM_TEST_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::current_dir().unwrap());
+    fixture_at(fixture_root)
+}
+
+fn fixture_at(fixture_root: PathBuf) -> Fixture {
     fs::create_dir_all(&fixture_root).unwrap();
     let directory = tempfile::tempdir_in(fixture_root).unwrap();
     let root = directory.path().join("Synthetic Steam");
@@ -931,7 +938,7 @@ fn status_refresh_keeps_shortcut_identity_and_retains_color_for_recovery() {
 }
 
 #[test]
-fn unowned_title_and_alternate_artwork_extensions_block_new_bindings() {
+fn foreign_title_blocks_add_but_foreign_hero_is_preserved_without_claiming_it() {
     let fixture = fixture();
     foreign_record(&fixture.profile, "synthetic GAME");
     assert!(
@@ -945,11 +952,21 @@ fn unowned_title_and_alternate_artwork_extensions_block_new_bindings() {
     let grid = fixture.profile.config.join("grid");
     fs::create_dir(&grid).unwrap();
     fs::write(grid.join(format!("{id}_HERO.JPG")), b"foreign bytes").unwrap();
+    let add = upsert(&fixture);
     assert!(
-        fixture
-            .profile
-            .preview(&[ChangeRequest::Upsert(fixture.desired.clone())])
-            .is_err()
+        add.warnings()
+            .iter()
+            .any(|warning| warning.contains("Hero"))
+    );
+    fixture.profile.apply_with(&add, &closed).unwrap();
+    assert_eq!(
+        fs::read(grid.join(format!("{id}_HERO.JPG"))).unwrap(),
+        b"foreign bytes"
+    );
+    assert!(
+        !fixture.profile.managed().unwrap()[0]
+            .artwork
+            .contains_key(&ArtworkSlot::Hero)
     );
 }
 
@@ -1116,9 +1133,13 @@ fn recovers_replacefile_failure_only_with_verified_displaced_original() {
     let original = transaction::read(profile, &Target::Shortcuts)
         .unwrap()
         .unwrap();
-    let mut changed = fixture.desired.clone();
-    changed.title = "New shortcut name".into();
-    let updated = profile.preview(&[ChangeRequest::Upsert(changed)]).unwrap();
+    let updated = profile
+        .preview(&[ChangeRequest::Rename {
+            source_id: fixture.desired.source_id.clone(),
+            old_title: fixture.desired.title.clone(),
+            title: "New shortcut name".into(),
+        }])
+        .unwrap();
     let stage_path = |recovery: &RecoveryPlan| {
         profile
             .config
@@ -1734,3 +1755,614 @@ fn fixture_apply_checks_launcher_before_and_during_the_supplied_fence() {
     assert_eq!(outcome.files_changed, 2);
     assert_eq!(profile.backup_history().unwrap().committed.len(), 1);
 }
+
+#[test]
+fn visual_cues_reuse_a_legacy_original_without_cache_or_new_files() {
+    use crate::cues::RenderSpec;
+    let mut fixture = fixture();
+    let profile = &fixture.profile;
+    let color = image(ImageFormat::Png, [210, 95, 10]);
+    let digest = files::hash(&color);
+    fixture.desired.status = InstallStatus::NotInstalled;
+    fixture.desired.artwork =
+        vec![Artwork::from_bytes(ArtworkSlot::Portrait, color.clone()).unwrap()];
+    let initial = profile
+        .preview_with_portraits(&[ChangeRequest::Upsert(fixture.desired.clone())], true)
+        .unwrap();
+    let app_id = initial.changes()[0].app_id;
+    profile.apply_with(&initial, &closed).unwrap();
+    let original = Target::OriginalPortrait { app_id };
+    let prior = transaction::read(profile, &original).unwrap();
+    assert!(prior.is_some());
+    for grayscale in [false, true, false] {
+        let game = &profile.managed().unwrap()[0];
+        let mut art = profile
+            .retained_portrait(
+                app_id,
+                &digest,
+                RenderSpec {
+                    grayscale,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        if let Some(metadata) = game.artwork.get(&ArtworkSlot::Portrait) {
+            art = art.for_owned_source(metadata.clone());
+        }
+        let review = profile
+            .preview_scheduled_cues(&[ChangeRequest::RefreshArtwork {
+                source_id: game.source_id.clone(),
+                artwork: vec![art],
+            }])
+            .unwrap();
+        profile.apply_live_artwork(&review, closed).unwrap();
+        assert_eq!(profile.managed().unwrap()[0].grayscale_portrait, grayscale);
+        assert_eq!(transaction::read(profile, &original).unwrap(), prior);
+    }
+    let grid = Target::Art {
+        app_id,
+        slot: ArtworkSlot::Portrait,
+    }
+    .path(profile);
+    assert_eq!(fs::read(grid).unwrap(), color);
+    fs::write(original.path(profile), b"edited").unwrap();
+    assert!(
+        profile
+            .retained_portrait(app_id, &digest, RenderSpec::default())
+            .is_err()
+    );
+}
+
+#[test]
+fn legacy_cue_mismatches_require_explicit_verified_cached_replacements() {
+    use crate::cues::RenderSpec;
+    let mut f = fixture();
+    let profile = &f.profile;
+    let slots = [ArtworkSlot::Portrait, ArtworkSlot::Hero];
+    let old = image(ImageFormat::Png, [85, 10, 170]);
+    f.desired.artwork = slots
+        .map(|slot| Artwork::from_bytes(slot, old.clone()).unwrap())
+        .into();
+    let initial = upsert(&f);
+    let app_id = initial.changes()[0].app_id;
+    profile.apply_with(&initial, &closed).unwrap();
+    let candidate = |slot, color| {
+        let format = if slot == ArtworkSlot::Hero {
+            ImageFormat::Jpeg
+        } else {
+            ImageFormat::Png
+        };
+        Artwork::from_cached_bytes(slot, image(format, color), RenderSpec::default())
+            .unwrap()
+            .for_owned_clean_digest(files::hash(&old))
+    };
+    let request = |artwork| {
+        [ChangeRequest::RefreshArtwork {
+            source_id: f.desired.source_id.clone(),
+            artwork,
+        }]
+    };
+    let assets = slots.map(|slot| candidate(slot, [40, 120, 180]));
+    let skipped = profile
+        .preview_live_artwork(&request(assets.clone().into()), false)
+        .unwrap();
+    assert!(skipped.slots().is_empty());
+    assert_eq!(skipped.plan().warnings().len(), 2);
+    let offers = skipped.plan().cached_replacements();
+    assert_eq!(offers.len(), 2);
+    let retry = profile
+        .preview_artwork_only(&request(assets.clone().into()), false)
+        .unwrap();
+    assert_eq!(retry.cached_replacements(), offers);
+    assert!(retry.files().is_empty());
+    assert!(offers[0].authorize(assets[1].clone()).is_err());
+    assert!(offers[0].authorize(candidate(slots[0], [1, 2, 3])).is_err());
+    let approved = request(
+        offers
+            .iter()
+            .zip(assets)
+            .map(|(offer, asset)| {
+                assert_eq!(offer.source_id(), f.desired.source_id);
+                assert_eq!(offer.title(), f.desired.title);
+                offer.authorize(asset).unwrap()
+            })
+            .collect(),
+    );
+    assert!(profile.preview_scheduled_cues(&approved).is_err());
+    let review = profile.preview_live_artwork(&approved, false).unwrap();
+    assert_eq!(review.slots().len(), 2);
+    assert!(review.plan().warnings().is_empty());
+    profile.apply_live_artwork(&review, closed).unwrap();
+    let managed = &profile.managed().unwrap()[0];
+    for offer in offers {
+        assert!(matches!(&managed.artwork[&offer.slot()].source,
+            crate::ArtworkSource::Cached { digest, .. } if digest == offer.cached_digest()));
+    }
+    let stale = profile.preview_artwork_only(&approved, false).unwrap();
+    assert!(stale.files().is_empty());
+    assert!(stale.cached_replacements().is_empty());
+    assert_eq!(stale.warnings().len(), 2);
+    assert!(!Target::OriginalPortrait { app_id }.path(profile).exists());
+}
+
+#[test]
+fn external_legacy_edits_never_offer_or_accept_a_cached_replacement() {
+    let mut f = fixture();
+    let profile = &f.profile;
+    let slot = ArtworkSlot::Hero;
+    let old = image(ImageFormat::Png, [1, 2, 3]);
+    f.desired
+        .artwork
+        .push(Artwork::from_bytes(slot, old.clone()).unwrap());
+    let initial = upsert(&f);
+    let app_id = initial.changes()[0].app_id;
+    profile.apply_with(&initial, &closed).unwrap();
+    let request = |asset| {
+        [ChangeRequest::RefreshArtwork {
+            source_id: f.desired.source_id.clone(),
+            artwork: vec![asset],
+        }]
+    };
+    let art =
+        Artwork::from_cached_bytes(slot, image(ImageFormat::Png, [4, 5, 6]), Default::default())
+            .unwrap()
+            .for_owned_clean_digest(files::hash(&old));
+    let plan = profile
+        .preview_artwork_only(&request(art.clone()), false)
+        .unwrap();
+    let approved = plan.cached_replacements()[0]
+        .authorize(art.clone())
+        .unwrap();
+    let grid = Target::Art { app_id, slot }.path(profile);
+    fs::write(&grid, b"external artwork").unwrap();
+    for asset in [art, approved] {
+        let review = profile
+            .preview_live_artwork(&request(asset), false)
+            .unwrap();
+        assert!(review.slots().is_empty());
+        assert!(review.plan().cached_replacements().is_empty());
+        assert_eq!(review.plan().warnings().len(), 1);
+    }
+    assert_eq!(fs::read(grid).unwrap(), b"external artwork");
+}
+
+#[test]
+fn cached_cues_publish_restore_and_protect_original_without_profile_copy() {
+    use crate::cues::RenderSpec;
+
+    let mut fixture = fixture();
+    let profile = &fixture.profile;
+    let base = image(ImageFormat::Jpeg, [85, 10, 170]);
+    let clean = Artwork::from_bytes(ArtworkSlot::Portrait, base.clone()).unwrap();
+    fixture.desired.artwork = vec![
+        Artwork::from_cached_bytes(
+            ArtworkSlot::Portrait,
+            base.clone(),
+            RenderSpec {
+                grayscale: true,
+                ..RenderSpec::default()
+            },
+        )
+        .unwrap(),
+    ];
+    let initial = upsert(&fixture);
+    let app_id = initial.changes()[0].app_id;
+    profile.apply_with(&initial, &closed).unwrap();
+    assert!(!Target::OriginalPortrait { app_id }.path(profile).exists());
+    let managed = &profile.managed().unwrap()[0];
+    assert!(managed.grayscale_portrait);
+    let prior = managed.artwork[&ArtworkSlot::Portrait].clone();
+    let legacy = profile
+        .preview_scheduled_portraits(&BTreeMap::from([(managed.source_id.clone(), false)]))
+        .unwrap();
+    assert!(legacy.slots().is_empty());
+
+    let request = ChangeRequest::RefreshArtwork {
+        source_id: managed.source_id.clone(),
+        artwork: vec![
+            Artwork::from_cached_bytes(ArtworkSlot::Portrait, base.clone(), RenderSpec::default())
+                .unwrap()
+                .for_owned_source(prior),
+        ],
+    };
+    let plan = profile
+        .preview_scheduled_grayscale_cues(&[request])
+        .unwrap();
+    profile.apply_live_artwork(&plan, closed).unwrap();
+    let grid = Target::Art {
+        app_id,
+        slot: ArtworkSlot::Portrait,
+    }
+    .path(profile);
+    assert_eq!(fs::read(grid).unwrap(), clean.bytes.as_ref());
+    assert_eq!(
+        profile.protected_artwork_sources().unwrap(),
+        [files::hash(&base)].into()
+    );
+}
+
+#[test]
+fn scheduled_cues_cannot_create_or_remove_fallbacks() {
+    use crate::cues::RenderSpec;
+
+    let fixture = fixture();
+    let profile = &fixture.profile;
+    let source_id = fixture.desired.source_id.clone();
+    let request = |art| ChangeRequest::RefreshArtwork {
+        source_id: source_id.clone(),
+        artwork: vec![art],
+    };
+    assert!(
+        profile
+            .preview_scheduled_cues(&[request(Artwork::fallback_portrait(RenderSpec::default()))])
+            .is_err()
+    );
+    assert!(
+        profile
+            .preview_scheduled_cues(&[request(Artwork::remove_fallback_portrait())])
+            .is_err()
+    );
+}
+
+#[test]
+fn owned_fallback_tracks_committed_title_and_only_removes_unchanged_bytes() {
+    use crate::{ArtworkSource, cues::RenderSpec};
+
+    let mut fixture = fixture();
+    fixture.desired.artwork = vec![Artwork::fallback_portrait(RenderSpec::default())];
+    let initial = upsert(&fixture);
+    let app_id = initial.changes()[0].app_id;
+    fixture.profile.apply_with(&initial, &closed).unwrap();
+    let grid = Target::Art {
+        app_id,
+        slot: ArtworkSlot::Portrait,
+    }
+    .path(&fixture.profile);
+    let original = fs::read(&grid).unwrap();
+
+    fixture.desired.artwork.clear();
+    let old_title = std::mem::replace(&mut fixture.desired.title, "Renamed Game".into());
+    let renamed = fixture
+        .profile
+        .preview(&[ChangeRequest::Rename {
+            source_id: fixture.desired.source_id.clone(),
+            old_title,
+            title: fixture.desired.title.clone(),
+        }])
+        .unwrap();
+    let profile = &fixture.profile;
+    profile.apply_with(&renamed, &closed).unwrap();
+    let published = fs::read(&grid).unwrap();
+    assert_ne!(published, original);
+    let managed = &profile.managed().unwrap()[0];
+    assert_eq!(
+        managed.artwork[&ArtworkSlot::Portrait].source,
+        ArtworkSource::Fallback {
+            title: fixture.desired.title.clone()
+        }
+    );
+
+    let remove = ChangeRequest::RefreshArtwork {
+        source_id: fixture.desired.source_id.clone(),
+        artwork: vec![Artwork::remove_fallback_portrait()],
+    };
+    fs::write(&grid, &original).unwrap();
+    let skipped = profile
+        .preview_live_artwork(std::slice::from_ref(&remove), false)
+        .unwrap();
+    assert!(skipped.slots().is_empty());
+    fs::write(&grid, published).unwrap();
+    let removal = profile.preview_live_artwork(&[remove], false).unwrap();
+    profile.apply_live_artwork(&removal, closed).unwrap();
+    assert!(!grid.exists());
+    let restore = profile.preview_restore().unwrap().unwrap();
+    profile.restore_with(&restore, &closed).unwrap();
+    assert!(grid.exists());
+}
+
+#[test]
+#[ignore = "synthetic 250-game storage experiment"]
+fn visual_cues_storage_footprint() {
+    use crate::cues::{Corner, RenderSpec};
+    use std::time::Instant;
+
+    fn bytes_in(path: &std::path::Path) -> u64 {
+        let Ok(entries) = fs::read_dir(path) else {
+            return 0;
+        };
+        entries
+            .map(|item| {
+                let item = item.unwrap();
+                let metadata = item.metadata().unwrap();
+                if metadata.is_dir() {
+                    bytes_in(&item.path())
+                } else {
+                    metadata.len()
+                }
+            })
+            .sum()
+    }
+
+    let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap();
+    let fixture = fixture_at(workspace.join("target/visual-cues"));
+    let profile = &fixture.profile;
+    let cache = fixture._directory.path().join("artwork-cache");
+    fs::create_dir(&cache).unwrap();
+    let base = |width, height, color| {
+        let mut output = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(width, height, Rgb(color)))
+            .write_to(&mut output, ImageFormat::Png)
+            .unwrap();
+        let bytes = output.into_inner();
+        fs::write(cache.join(files::hash(&bytes)), &bytes).unwrap();
+        bytes
+    };
+    let portrait = base(600, 900, [105, 35, 65]);
+    let hero = base(1920, 620, [54, 89, 174]);
+    let snapshot = |path: &std::path::Path| {
+        fs::read_dir(path)
+            .unwrap()
+            .map(|item| {
+                let item = item.unwrap();
+                let data = fs::read(item.path()).unwrap();
+                (item.file_name(), data.len(), files::hash(&data))
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let cache_snapshot = || snapshot(&cache);
+    let original_cache = cache_snapshot();
+    let profile_originals = || {
+        fs::read_dir(&profile.state)
+            .unwrap()
+            .map(Result::unwrap)
+            .filter(|item| {
+                item.file_name()
+                    .to_string_lossy()
+                    .ends_with("-original-portrait.png")
+            })
+            .map(|item| item.metadata().unwrap().len())
+            .sum::<u64>()
+    };
+    let stage_bytes = Cell::new(0);
+    let count_stage = |plan: &Plan| {
+        for edit in &plan.edits {
+            stage_bytes.set(
+                stage_bytes
+                    .get()
+                    .max(edit.after.as_ref().map_or(0, |bytes| bytes.len())),
+            );
+        }
+    };
+    let report = |stage: &str, elapsed: std::time::Duration| {
+        println!(
+            "{stage}: {elapsed:?}, cache={} files/{} bytes, grid={} bytes, ledger={} bytes, backups={} bytes, profile originals={} bytes",
+            cache_snapshot().len(),
+            bytes_in(&cache),
+            bytes_in(&profile.config.join("grid")),
+            fs::metadata(Target::Ledger.path(profile)).unwrap().len(),
+            bytes_in(&profile.state.join("backups")),
+            profile_originals()
+        );
+        println!(
+            "Largest single staged replacement: {} bytes",
+            stage_bytes.replace(0)
+        );
+        assert_eq!(cache_snapshot(), original_cache);
+        assert_eq!(profile_originals(), 0);
+    };
+
+    let begin = Instant::now();
+    let mut requests = Vec::new();
+    let clean_portrait = Artwork::from_cached_bytes(
+        ArtworkSlot::Portrait,
+        portrait.clone(),
+        RenderSpec::default(),
+    )
+    .unwrap();
+    let clean_hero =
+        Artwork::from_cached_bytes(ArtworkSlot::Hero, hero.clone(), RenderSpec::default()).unwrap();
+    for index in 0..250 {
+        let mut item = fixture.desired.clone();
+        item.source_id = format!("epic:bench:game:{index}");
+        item.title = format!("Synthetic Game {index:03}");
+        item.token = format!("bench_{index:016x}");
+        item.artwork = vec![clean_hero.clone()];
+        if index % 10 != 0 {
+            item.artwork.push(clean_portrait.clone());
+        }
+        requests.push(ChangeRequest::Upsert(item));
+    }
+    for batch in requests.chunks(25) {
+        let reviewed = profile.preview(batch).unwrap();
+        count_stage(&reviewed);
+        profile.apply_with(&reviewed, &closed).unwrap();
+    }
+    report("baseline", begin.elapsed());
+    let grid = profile.config.join("grid");
+    let original_grid = snapshot(&grid);
+    let begin = Instant::now();
+    let preview_spec = RenderSpec {
+        grayscale: true,
+        stores: vec![("Epic".into(), 0x245450)],
+        ..RenderSpec::default()
+    };
+    crate::cues::render(ArtworkSlot::Portrait, &portrait, &preview_spec).unwrap();
+    crate::cues::fallback("Synthetic Game Preview").unwrap();
+    report("in-memory preview", begin.elapsed());
+
+    for (stage, enabled, installed, scheduled) in [
+        ("enabled", true, false, false),
+        ("installed", true, true, true),
+        ("installed unchanged", true, true, true),
+        ("uninstalled", true, false, true),
+        ("disabled", false, true, false),
+    ] {
+        let begin = Instant::now();
+        let spec_for = |slot| {
+            if enabled {
+                RenderSpec {
+                    grayscale: slot == ArtworkSlot::Portrait && !installed,
+                    status: (!installed).then_some(Corner::TopRight),
+                    stores: vec![("Epic".into(), 0x245450)],
+                    store_corner: Corner::BottomRight,
+                }
+            } else {
+                RenderSpec::default()
+            }
+        };
+        let renders = [
+            (
+                ArtworkSlot::Portrait,
+                Artwork::from_cached_bytes(
+                    ArtworkSlot::Portrait,
+                    portrait.clone(),
+                    spec_for(ArtworkSlot::Portrait),
+                )
+                .unwrap(),
+            ),
+            (
+                ArtworkSlot::Hero,
+                Artwork::from_cached_bytes(
+                    ArtworkSlot::Hero,
+                    hero.clone(),
+                    spec_for(ArtworkSlot::Hero),
+                )
+                .unwrap(),
+            ),
+        ];
+        let mut batch = Vec::new();
+        for managed in profile.managed().unwrap() {
+            let mut artwork = Vec::new();
+            for (slot, rendered) in &renders {
+                let slot = *slot;
+                let spec = spec_for(slot);
+                let next = match managed.artwork.get(&slot) {
+                    Some(prior) if matches!(prior.source, crate::ArtworkSource::Cached { .. }) => {
+                        rendered.clone().for_owned_source(prior.clone())
+                    }
+                    Some(prior) if enabled => {
+                        Artwork::fallback_portrait(spec).for_owned_source(prior.clone())
+                    }
+                    Some(prior) => {
+                        Artwork::remove_fallback_portrait().for_owned_source(prior.clone())
+                    }
+                    None if enabled && slot == ArtworkSlot::Portrait => {
+                        Artwork::fallback_portrait(spec)
+                    }
+                    None => continue,
+                };
+                artwork.push(next);
+            }
+            batch.push(ChangeRequest::RefreshArtwork {
+                source_id: managed.source_id,
+                artwork,
+            });
+            if batch.len() == 25 {
+                let reviewed = if scheduled {
+                    profile.preview_scheduled_cues(&batch)
+                } else {
+                    profile.preview_live_artwork(&batch, false)
+                }
+                .unwrap();
+                count_stage(reviewed.plan());
+                let outcome = profile.apply_live_artwork(&reviewed, closed).unwrap();
+                if stage == "installed unchanged" {
+                    assert_eq!(outcome.files_changed, 0);
+                }
+                batch.clear();
+            }
+        }
+        assert!(batch.is_empty());
+        report(stage, begin.elapsed());
+    }
+    assert_eq!(snapshot(&grid), original_grid);
+}
+
+#[test]
+fn changed_managed_artwork_requires_exact_manual_approval() {
+    let mut fixture = fixture();
+    let profile = &fixture.profile;
+    let slots = [
+        ArtworkSlot::Portrait,
+        ArtworkSlot::Landscape,
+        ArtworkSlot::Hero,
+        ArtworkSlot::Logo,
+    ];
+    let original = image(ImageFormat::Png, [195, 20, 40]);
+    let external = image(ImageFormat::Png, [44, 21, 89]);
+    let selected = image(ImageFormat::Png, [10, 200, 150]);
+    fixture.desired.artwork = slots
+        .iter()
+        .map(|slot| Artwork::from_bytes(*slot, original.clone()).unwrap())
+        .collect();
+    let initial = upsert(&fixture);
+    let app_id = initial.changes()[0].app_id;
+    profile.apply_with(&initial, &closed).unwrap();
+
+    for slot in slots {
+        let path = Target::Art { app_id, slot }.path(profile);
+        fs::write(&path, &external).unwrap();
+        let art = if matches!(slot, ArtworkSlot::Portrait | ArtworkSlot::Hero) {
+            Artwork::from_cached_bytes(slot, selected.clone(), Default::default()).unwrap()
+        } else {
+            Artwork::from_bytes(slot, selected.clone()).unwrap()
+        };
+        let request = |art| ChangeRequest::RefreshArtwork {
+            source_id: fixture.desired.source_id.clone(),
+            artwork: vec![art],
+        };
+        let review = profile
+            .preview_live_artwork(&[request(art.clone())], false)
+            .unwrap();
+        assert!(review.slots().is_empty());
+        let [approval] = review.plan().changed_artwork() else {
+            panic!("expected one replacement approval for {slot:?}");
+        };
+        assert_eq!(approval.slot(), slot);
+        assert_eq!(approval.source_id(), fixture.desired.source_id);
+        let altered_selection = Artwork::from_bytes(slot, original.clone())
+            .unwrap()
+            .with_changed_approval(approval.clone());
+        assert!(
+            profile
+                .preview_live_artwork(&[request(altered_selection)], false)
+                .is_err()
+        );
+
+        let approved = request(art.with_changed_approval(approval.clone()));
+        assert!(
+            profile
+                .preview_scheduled_cues(std::slice::from_ref(&approved))
+                .is_err()
+        );
+        let reviewed = profile
+            .preview_live_artwork(std::slice::from_ref(&approved), false)
+            .unwrap();
+        assert_eq!(reviewed.slots()[0].slot, slot);
+        fs::write(&path, &original).unwrap();
+        assert!(profile.apply_live_artwork(&reviewed, closed).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        fs::write(&path, &external).unwrap();
+        if slot == ArtworkSlot::Logo {
+            let plan = profile.preview_artwork_only(&[approved], false).unwrap();
+            profile.apply_with(&plan, &closed).unwrap();
+        } else {
+            profile.apply_live_artwork(&reviewed, closed).unwrap();
+        }
+        assert_eq!(fs::read(&path).unwrap(), selected);
+    }
+    assert_eq!(profile.backup_history().unwrap().committed.len(), 5);
+    let restore = profile.preview_restore().unwrap().unwrap();
+    profile.restore_with(&restore, &closed).unwrap();
+    let logo = Target::Art {
+        app_id,
+        slot: ArtworkSlot::Logo,
+    };
+    assert_eq!(fs::read(logo.path(profile)).unwrap(), external);
+}
+
+mod sync_measurements;

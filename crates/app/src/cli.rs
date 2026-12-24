@@ -19,7 +19,7 @@ const USAGE: &str = "Usage: sync2steam [command]
   configure <epic-manifest-directory> <steam-root>
   library [epic|gog]
   profiles
-  background-enable <5m|15m|30m> [--on-battery] [--while-locked] (Windows)
+  background-enable <5m|15m|30m> [--on-battery] [--while-locked] [--visual-cues] (Windows)
   background-status | background-check | background-off (Windows)
   preview-changes <profile> | apply-changes <profile> [--yes]
   managed <profile>
@@ -74,15 +74,14 @@ pub fn run(arguments: &[OsString]) -> ExitCode {
     };
     let valid = match command {
         #[cfg(windows)]
-        "background-enable" => match args {
-            [_] => true,
-            [_, flag] => flag == "--on-battery" || flag == "--while-locked",
-            [_, first, second] => {
-                (first == "--on-battery" && second == "--while-locked")
-                    || (first == "--while-locked" && second == "--on-battery")
-            }
-            _ => false,
-        },
+        "background-enable" => args.split_first().is_some_and(|(_, flags)| {
+            flags.iter().enumerate().all(|(index, flag)| {
+                matches!(
+                    flag.to_str(),
+                    Some("--on-battery" | "--while-locked" | "--visual-cues")
+                ) && !flags[..index].contains(flag)
+            })
+        }),
         #[cfg(windows)]
         "background-status" | "background-check" | "background-off" => args.is_empty(),
         "library" => {
@@ -434,9 +433,14 @@ fn background(command: &str, args: &[OsString], workspace: &Workspace) -> Result
                 on_battery: args[1..].iter().any(|arg| arg == "--on-battery"),
                 while_locked: args[1..].iter().any(|arg| arg == "--while-locked"),
             };
-            let review = workspace.background_review(&settings, profile, schedule)?;
+            let expanded = args[1..].iter().any(|arg| arg == "--visual-cues");
+            let review = if expanded {
+                workspace.background_cue_review(&settings, profile, schedule)?
+            } else {
+                workspace.background_review(&settings, profile, schedule)?
+            };
             println!(
-                "Update covers for {} eligible managed Epic and GOG games in Steam profile {} ({}).",
+                "Refresh artwork for {} eligible managed Epic and GOG games in Steam profile {} ({}).",
                 review.eligible_games,
                 review.profile,
                 review.steam_root.display()
@@ -460,7 +464,15 @@ fn background(command: &str, args: &[OsString], workspace: &Workspace) -> Result
                 }
             );
             println!(
-                "Allow Sync2Steam to grayscale and restore its managed covers using artwork saved on this PC. Covers can change while Steam is open on this profile or while Steam is closed."
+                "{}",
+                if expanded {
+                    "Allow Sync2Steam to refresh visual cues on existing owned portraits and heroes using artwork saved on this PC."
+                } else {
+                    "Allow Sync2Steam to grayscale and restore its owned portraits using artwork saved on this PC."
+                }
+            );
+            println!(
+                "Updates can run while Steam is open on this profile or while Steam is closed."
             );
             if confirm()? {
                 workspace.enable_background(&review)?;
@@ -470,9 +482,17 @@ fn background(command: &str, args: &[OsString], workspace: &Workspace) -> Result
         "background-status" => {
             let status = workspace.background_status()?;
             println!("{} · {:?}", status.task_name, status.state);
+            if status.expanded {
+                println!("Scheduled permission covers existing owned portraits and heroes.");
+            }
             if status.state == crate::background_updates::BackgroundState::NeedsConfirmation {
+                let flag = if status.expanded {
+                    " --visual-cues"
+                } else {
+                    ""
+                };
                 println!(
-                    "Confirm the Steam profile and permission to update covers while Steam is open using background-enable."
+                    "Confirm the Steam profile and artwork permission using background-enable <cadence>{flag}."
                 );
             }
             if let Some(schedule) = status.schedule {
@@ -493,22 +513,16 @@ fn background(command: &str, args: &[OsString], workspace: &Workspace) -> Result
             }
             if let Some(summary) = status.summary {
                 println!(
-                    "{:?} · {} pending · {} unknown · {} portraits skipped · checked at Unix time {}",
-                    summary.result,
-                    summary.pending,
-                    summary.unknown,
-                    summary.skipped_portraits,
-                    summary.last_checked
+                    "{:?} · checked at Unix time {}",
+                    summary.result, summary.last_checked
                 );
+                print_background_counts(&summary);
             }
         }
         "background-check" => {
             let summary = workspace.check_background_now()?;
             println!("{}", summary.message());
-            println!(
-                "{} pending · {} with unknown installation status · {} portraits skipped",
-                summary.pending, summary.unknown, summary.skipped_portraits
-            );
+            print_background_counts(&summary);
         }
         "background-off" => {
             workspace.disable_background()?;
@@ -517,6 +531,22 @@ fn background(command: &str, args: &[OsString], workspace: &Workspace) -> Result
         _ => unreachable!("validated background command"),
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn print_background_counts(summary: &crate::background_updates::BackgroundSummary) {
+    println!(
+        "Portraits · {} updated · {} skipped · {} deferred",
+        summary.updated_portraits, summary.skipped_portraits, summary.pending_portraits
+    );
+    println!(
+        "Heroes · {} updated · {} skipped · {} deferred",
+        summary.updated_heroes, summary.skipped_heroes, summary.pending_heroes
+    );
+    println!("{} with unknown installation status", summary.unknown);
+    if summary.skipped_portraits > 0 || summary.skipped_heroes > 0 {
+        println!("Check skipped images in Details → Artwork before choosing a replacement.");
+    }
 }
 
 fn print_warnings(warnings: &[String]) {
@@ -541,6 +571,12 @@ fn print_preview(preview: &Preview) {
     print_warnings(&preview.warnings);
     for collection in &preview.collection_changes {
         println!("{}", collection.summary());
+    }
+    for group in preview.collection_groups() {
+        println!(
+            "{} · {} manual members kept · {} unresolved · {} old records retired",
+            group.name, group.manual_preserved, group.unresolved, group.retired
+        );
     }
     for change in &preview.changes {
         println!(
