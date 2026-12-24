@@ -536,14 +536,17 @@ fn background(command: &str, args: &[OsString], workspace: &Workspace) -> Result
 #[cfg(windows)]
 fn print_background_counts(summary: &crate::background_updates::BackgroundSummary) {
     println!(
-        "Portraits · {} updated · {} skipped · {} pending",
+        "Portraits · {} updated · {} skipped · {} deferred",
         summary.updated_portraits, summary.skipped_portraits, summary.pending_portraits
     );
     println!(
-        "Heroes · {} updated · {} skipped · {} pending",
+        "Heroes · {} updated · {} skipped · {} deferred",
         summary.updated_heroes, summary.skipped_heroes, summary.pending_heroes
     );
     println!("{} with unknown installation status", summary.unknown);
+    if summary.skipped_portraits > 0 || summary.skipped_heroes > 0 {
+        println!("Check skipped images in Details → Artwork before choosing a replacement.");
+    }
 }
 
 fn print_warnings(warnings: &[String]) {
@@ -568,6 +571,12 @@ fn print_preview(preview: &Preview) {
     print_warnings(&preview.warnings);
     for collection in &preview.collection_changes {
         println!("{}", collection.summary());
+    }
+    for group in preview.collection_groups() {
+        println!(
+            "{} · {} manual members kept · {} unresolved · {} old records retired",
+            group.name, group.manual_preserved, group.unresolved, group.retired
+        );
     }
     for change in &preview.changes {
         println!(

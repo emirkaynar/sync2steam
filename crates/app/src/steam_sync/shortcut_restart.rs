@@ -95,19 +95,33 @@ fn expected_draft(selection: &Selection) -> LibraryDraft {
     draft
 }
 
+#[cfg(test)]
 fn matches_selection(selection: &Selection, changes: &[PlannedChange]) -> bool {
+    matches_review(selection, changes, &BTreeMap::new())
+}
+
+fn matches_review(
+    selection: &Selection,
+    changes: &[PlannedChange],
+    blocked: &BTreeMap<String, String>,
+) -> bool {
     let expected: BTreeMap<_, _> = selection
         .iter()
         .map(|(id, intent)| (id.as_str(), intent))
         .collect();
     let mut covered = BTreeSet::new();
     for change in changes {
+        let id = change.source_id.as_str();
         if !matches!(change.kind, ChangeKind::Add | ChangeKind::Remove)
-            && !(change.kind == ChangeKind::Update && change.artwork_changes == 0)
+            && !(change.kind == ChangeKind::Update
+                && (change.artwork_changes == 0
+                    || matches!(expected.get(id), Some(ShortcutIntent::Rename { .. }))))
         {
             continue;
         }
-        let id = change.source_id.as_str();
+        if blocked.contains_key(id) {
+            return false;
+        }
         let matches = match (expected.get(id), change.kind) {
             (Some(ShortcutIntent::Add), ChangeKind::Add) => true,
             (
@@ -129,14 +143,13 @@ fn matches_selection(selection: &Selection, changes: &[PlannedChange]) -> bool {
                 Some(ShortcutIntent::Remove {
                     app_id,
                     token,
-                    title,
                     dispatcher,
+                    ..
                 }),
                 ChangeKind::Remove,
             ) => {
                 *app_id == change.app_id
                     && *token == change.token
-                    && *title == change.title
                     && *dispatcher == change.dispatcher
             }
             _ => false,
@@ -145,7 +158,9 @@ fn matches_selection(selection: &Selection, changes: &[PlannedChange]) -> bool {
             return false;
         }
     }
-    covered.len() == selection.len()
+    expected
+        .keys()
+        .all(|id| covered.contains(id) || blocked.contains_key(*id))
 }
 
 fn selection_changed() -> String {
@@ -252,7 +267,7 @@ impl Desktop {
                 let plan = workspace
                     .preview_shortcut_selection(&settings, account, &draft, skip)
                     .and_then(|mut plan| {
-                        if !matches_selection(&expected, &plan.changes) {
+                        if !matches_review(&expected, &plan.changes, &plan.blocked) {
                             return Err(ShortcutSelectionError::Other(selection_changed()));
                         }
                         if let Some(session) = &session {
@@ -372,10 +387,14 @@ impl Desktop {
             self.settings.ask_before_steam_restart,
             restart_noted,
         );
-        if action != RestartAction::Confirm
-            && selection
-                .values()
-                .any(|intent| matches!(intent, ShortcutIntent::Rename { .. }))
+        if !plan.has_writes
+            || (action != RestartAction::Confirm
+                && (!plan.blocked.is_empty()
+                    || !plan.warnings.is_empty()
+                    || !plan.collection_groups.is_empty()
+                    || selection
+                        .values()
+                        .any(|intent| matches!(intent, ShortcutIntent::Rename { .. }))))
         {
             self.open_shortcut_prompt(
                 ShortcutPrompt::Review {
@@ -502,6 +521,7 @@ impl Desktop {
         };
         let settings = self.settings.clone();
         let account = plan.profile;
+        let root = settings.steam_root.clone();
         let restart_log = workspace.clone();
         self.library_job(
             "Applying changes…",
@@ -521,6 +541,7 @@ impl Desktop {
                         ..ShortcutApplyResult::default()
                     },
                 };
+                result.blocked.extend(plan.blocked.keys().cloned());
                 result.warnings.extend(plan.warnings);
                 let target = TargetState::load(&workspace, &settings, account);
                 Ok((result, target))
@@ -533,7 +554,17 @@ impl Desktop {
                 this.library
                     .selected
                     .retain(|id, _| !result.completed.contains(id.as_str()));
+                let blocked: Vec<_> = this
+                    .library
+                    .selected
+                    .iter()
+                    .filter(|(id, _)| result.blocked.contains(id.as_str()))
+                    .map(|(id, intent)| (id.clone(), intent.clone()))
+                    .collect();
                 this.accept_target(Some(target));
+                if this.valid_account() == Some(account) && this.settings.steam_root == root {
+                    this.library.selected.extend(blocked);
+                }
                 if let Some(client) = restart {
                     this.library_job(
                         "Reopening Steam…",
@@ -599,6 +630,9 @@ impl Desktop {
             .any(|warning| warning.to_ascii_lowercase().contains("collection"))
         {
             notes.push("Check Steam collections");
+        }
+        if !result.blocked.is_empty() {
+            notes.push("Some changes still pending");
         }
         if !reopened {
             notes.push("Open Steam to see your changes");
@@ -668,17 +702,43 @@ impl Desktop {
     }
 
     fn shortcut_prompt_content(&self, cx: &Context<Self>) -> (&'static str, gpui_kit::Div) {
-        let (additions, removals) = self.library.counts();
-        let renames = self
+        let reviewed = match &self.shortcut_prompt {
+            Some(ShortcutPrompt::Review { plan, .. } | ShortcutPrompt::Restart { plan, .. }) => {
+                Some(plan)
+            }
+            _ => None,
+        };
+        let (additions, removals) = reviewed.map_or_else(
+            || self.library.counts(),
+            |plan| {
+                (
+                    plan.changes
+                        .iter()
+                        .filter(|change| change.kind == ChangeKind::Add)
+                        .count(),
+                    plan.changes
+                        .iter()
+                        .filter(|change| change.kind == ChangeKind::Remove)
+                        .count(),
+                )
+            },
+        );
+        let renames: Vec<_> = self
             .library
             .selected
-            .values()
-            .filter_map(|intent| match intent {
-                ShortcutIntent::Rename { title, desired, .. } => {
-                    Some(format!("{title} → {desired}"))
+            .iter()
+            .filter_map(|(id, intent)| {
+                if reviewed.is_some_and(|plan| plan.blocked.contains_key(id.as_str())) {
+                    return None;
                 }
-                _ => None,
-            });
+                match intent {
+                    ShortcutIntent::Rename { title, desired, .. } => {
+                        Some(format!("{title} → {desired}"))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
         let body = div()
             .flex()
             .flex_col()
@@ -688,19 +748,75 @@ impl Desktop {
             .when(additions != 0 || removals != 0, |body| {
                 body.child(format!("{additions} to add · {removals} to remove"))
             })
-            .when(self.library.rename_count() > 0, |body| {
+            .when(!renames.is_empty(), |body| {
                 body.child(
                     div()
                         .id("review-title-changes")
                         .max_h(px(180.))
                         .overflow_y_scroll()
-                        .children(renames.map(|title| div().pb_1().child(title))),
+                        .children(renames.into_iter().map(|title| div().pb_1().child(title))),
                 )
             })
-            .when(self.profiles.len() > 1, |body| {
+            .when_some(reviewed, |body, plan| {
+                let collections = plan.collection_groups.iter().map(|group| {
+                    let mut message = format!(
+                        "{} · {} memberships to add · {} to remove · {} manual members kept",
+                        group.name,
+                        group.added.len(),
+                        group.removed.len(),
+                        group.manual_preserved
+                    );
+                    if group.unresolved != 0 {
+                        message.push_str(&format!(" · {} unresolved", group.unresolved));
+                    }
+                    div().pb_1().child(message)
+                });
+                let blocked = plan.blocked.iter().map(|(id, reason)| {
+                    let title = self
+                        .library
+                        .selected
+                        .iter()
+                        .find_map(|(source, intent)| {
+                            if source.as_str() != id {
+                                return None;
+                            }
+                            match intent {
+                                ShortcutIntent::Remove { title, .. }
+                                | ShortcutIntent::Rename { title, .. } => Some(title.as_str()),
+                                ShortcutIntent::Add => {
+                                    self.snapshot.as_ref().and_then(|snapshot| {
+                                        snapshot
+                                            .products
+                                            .iter()
+                                            .find(|product| product.id == *source)
+                                            .map(|product| product.title.as_str())
+                                    })
+                                }
+                            }
+                        })
+                        .unwrap_or(id);
+                    div().pb_1().child(format!("{title} · Pending. {reason}"))
+                });
+                body.child(
+                    div()
+                        .id("review-collection-and-pending-changes")
+                        .max_h(px(180.))
+                        .overflow_y_scroll()
+                        .children(collections.chain(blocked))
+                        .children(
+                            plan.warnings
+                                .iter()
+                                .map(|message| div().pb_1().child(message.clone())),
+                        ),
+                )
+            })
+            .when(reviewed.is_some() || self.profiles.len() > 1, |body| {
                 body.child(quiet(self.target_label(), cx))
             });
         let (title, action, body) = match &self.shortcut_prompt {
+            Some(ShortcutPrompt::Review { plan, .. }) if !plan.has_writes => {
+                ("Review Steam changes", "Done", body)
+            }
             Some(ShortcutPrompt::Review {
                 session: Some(_), ..
             }) => (
@@ -765,9 +881,11 @@ impl Desktop {
                                 selection,
                                 session,
                             }) => {
-                                this.start_shortcut_write(
-                                    *plan, selection, session, false, window, cx,
-                                );
+                                if plan.has_writes {
+                                    this.start_shortcut_write(
+                                        *plan, selection, session, false, window, cx,
+                                    );
+                                }
                             }
                             Some(ShortcutPrompt::Restart {
                                 plan,
@@ -950,6 +1068,15 @@ mod tests {
         assert!(!matches_selection(
             &selection,
             std::slice::from_ref(&remove)
+        ));
+        let blocked = BTreeMap::from([(addition.to_string(), "Pending".into())]);
+        let mut edited_title = remove.clone();
+        edited_title.title = "Edited in Steam".into();
+        assert!(matches_review(&selection, &[edited_title], &blocked));
+        assert!(!matches_review(
+            &selection,
+            &[remove.clone(), add.clone()],
+            &blocked
         ));
         assert!(!matches_selection(
             &selection,

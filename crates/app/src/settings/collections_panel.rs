@@ -1,5 +1,8 @@
 use std::collections::BTreeMap;
 
+#[cfg(windows)]
+mod sync;
+
 use super::dialog::{setting_field, setting_group, setting_switch};
 use crate::{
     desktop::shell::{Desktop, notice, quiet},
@@ -10,6 +13,8 @@ use gpui_kit::base::input::InputState;
 use gpui_kit::component::input::Input;
 use gpui_kit::{AppContext, Context, Div, Entity, ParentElement, Window};
 pub(crate) struct CollectionSettings {
+    #[cfg(windows)]
+    review: sync::Review,
     pub(crate) saved: Result<CollectionPreferences, String>,
     enabled: bool,
     aggregate: Entity<InputState>,
@@ -21,6 +26,8 @@ pub(crate) struct CollectionSettings {
 impl CollectionSettings {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
         Self {
+            #[cfg(windows)]
+            review: Default::default(),
             saved: Ok(CollectionPreferences::default()),
             enabled: false,
             #[cfg(target_arch = "wasm32")]
@@ -34,6 +41,10 @@ impl CollectionSettings {
     }
 
     pub(crate) fn reset(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
+        #[cfg(windows)]
+        {
+            self.review = Default::default();
+        }
         let preferences = self.saved.clone().unwrap_or_default();
         self.enabled = preferences.enabled;
         let names = preferences.store_names();
@@ -102,9 +113,13 @@ impl Desktop {
                 ));
             }
             group = group.child(quiet(
-                "Names and membership update the next time you add or remove games.",
+                "Apply restores missing members and keeps games you added in Steam. You can also sync collections separately.",
                 cx,
             ));
+            #[cfg(windows)]
+            {
+                group = group.child(self.collection_review(disabled, cx));
+            }
         }
         group
     }

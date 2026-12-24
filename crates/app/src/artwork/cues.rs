@@ -10,6 +10,8 @@ use sync2steam_steam::{
 
 #[cfg(windows)]
 mod refresh;
+#[cfg(all(windows, feature = "desktop"))]
+pub(super) use refresh::CuePreparation;
 #[cfg(windows)]
 pub(crate) use refresh::{CueInputs, pending_slots};
 

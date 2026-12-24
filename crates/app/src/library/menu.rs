@@ -20,6 +20,7 @@ enum Action {
     Artwork,
     Stores,
     Refresh,
+    Badges,
     Clear,
     Link,
     Unlink,
@@ -111,7 +112,7 @@ impl Desktop {
         match menu.group {
             Some(Artwork) => {
                 let available = cfg!(windows) && self.workspace.is_some();
-                vec![
+                let mut items = vec![
                     back,
                     Item(
                         Refresh,
@@ -131,7 +132,25 @@ impl Desktop {
                         "D",
                         available,
                     ),
-                ]
+                ];
+                let hidden = self.game_badges_hidden(id);
+                if profile && (managed == Some(true) || hidden) {
+                    items.insert(
+                        2,
+                        Item(
+                            Badges,
+                            IconName::Tags,
+                            if hidden {
+                                "Show badges for this game"
+                            } else {
+                                "Hide badges for this game"
+                            },
+                            "B",
+                            true,
+                        ),
+                    );
+                }
+                items
             }
             Some(Stores) => {
                 let other = if id.store() == "epic" { "gog" } else { "epic" };
@@ -241,6 +260,7 @@ impl Desktop {
             Rename => self.begin_rename(&id, window, cx),
             Link | Unlink => self.game_copy_action(&id, action == Unlink, window, cx),
             Refresh => self.game_refresh_artwork(&id, window, cx),
+            Badges => self.toggle_game_badges(id, window, cx),
             Clear => self.game_clear_artwork(&id, window, cx),
             _ => {}
         }

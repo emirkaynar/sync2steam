@@ -94,7 +94,7 @@ impl Workspace {
         evidence: Option<&Evidence>,
     ) -> Result<Vec<ArtworkContinuation>, String> {
         let games: Vec<_> = planner
-            .managed()
+            .verified_shortcut_bindings()
             .map_err(|error| format!("Managed shortcuts: {error}"))?
             .into_iter()
             .filter(|entry| !excluded.contains(&entry.source_id))

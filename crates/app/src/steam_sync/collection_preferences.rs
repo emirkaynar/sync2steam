@@ -1,11 +1,12 @@
 use std::collections::BTreeMap;
-#[cfg(feature = "desktop")]
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use sync2steam_steam::CollectionNames;
+use sync2steam_steam::{
+    ShortcutCollectionIntent, ShortcutCollectionNames, ShortcutCollectionScope,
+};
 
-#[cfg(feature = "desktop")]
 use crate::library::stores::STORES;
 use crate::{settings::Settings, state, workspace::Workspace};
 
@@ -19,6 +20,10 @@ pub struct CollectionPreferences {
     pub aggregate: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub stores: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub(crate) pending_store_names: BTreeSet<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) pending_aggregate_name: bool,
 }
 
 impl Default for CollectionPreferences {
@@ -31,12 +36,31 @@ impl Default for CollectionPreferences {
             epic: "Epic ·".into(),
             aggregate: "S2S ·".into(),
             stores: BTreeMap::new(),
+            pending_store_names: BTreeSet::new(),
+            pending_aggregate_name: false,
         }
     }
 }
 
 impl CollectionPreferences {
-    #[cfg(feature = "desktop")]
+    pub(crate) fn collection_intent(
+        &self,
+        names: &ShortcutCollectionNames,
+    ) -> ShortcutCollectionIntent {
+        let mut intent = ShortcutCollectionIntent::default();
+        for store in &self.pending_store_names {
+            if names.stores.contains_key(store) {
+                intent
+                    .rename
+                    .insert(ShortcutCollectionScope::Store(store.clone()));
+            }
+        }
+        if self.pending_aggregate_name && names.aggregate.is_some() {
+            intent.rename.insert(ShortcutCollectionScope::Aggregate);
+        }
+        intent
+    }
+
     pub(crate) fn store_names(&self) -> BTreeMap<String, String> {
         let mut names = STORES
             .iter()
@@ -49,14 +73,6 @@ impl CollectionPreferences {
         );
         names.insert("epic".into(), self.epic.clone());
         names
-    }
-
-    pub fn names(&self) -> CollectionNames {
-        CollectionNames {
-            downloaded: self.downloaded.clone(),
-            not_downloaded: self.not_downloaded.clone(),
-            epic: self.epic.clone(),
-        }
     }
 }
 
@@ -92,12 +108,23 @@ impl Workspace {
             }
         }
         let save = || {
-            if self.collection_preferences(settings, profile)? == *prefs {
+            let previous = self.collection_preferences(settings, profile)?;
+            if previous == *prefs {
                 return Ok(());
             }
+            let mut updated = prefs.clone();
+            let previous_names = previous.store_names();
+            updated.pending_store_names = previous.pending_store_names;
+            updated
+                .pending_store_names
+                .extend(stores.into_iter().filter_map(|(store, name)| {
+                    (previous_names.get(&store) != Some(&name)).then_some(store)
+                }));
+            updated.pending_aggregate_name =
+                previous.pending_aggregate_name || previous.aggregate != prefs.aggregate;
             state::write_json(
                 &self.profile_state_file(settings, profile, "collections.json")?,
-                prefs,
+                &updated,
             )
             .map_err(|e| format!("Save collection preferences: {e}"))
         };
@@ -105,5 +132,45 @@ impl Workspace {
         return self.with_background_policy_lock(save);
         #[cfg(not(windows))]
         save()
+    }
+
+    /// Called under the policy lock. A saved name is a one-time request.
+    #[cfg(windows)]
+    pub(crate) fn acknowledge_collection_names(
+        &self,
+        settings: &Settings,
+        profile: u32,
+        reviewed: &CollectionPreferences,
+        groups: &[sync2steam_steam::ShortcutCollectionReview],
+    ) -> Result<(), String> {
+        let mut next = reviewed.clone();
+        for group in groups {
+            match &group.scope {
+                ShortcutCollectionScope::Aggregate if group.name == reviewed.aggregate => {
+                    next.pending_aggregate_name = false
+                }
+                ShortcutCollectionScope::Store(store)
+                    if reviewed.store_names().get(store) == Some(&group.name) =>
+                {
+                    next.pending_store_names.remove(store);
+                }
+                _ => {}
+            }
+        }
+        if next != *reviewed {
+            if self.collection_preferences(settings, profile)? != *reviewed {
+                return Err("Collection settings changed. Review the saved names again.".into());
+            }
+            state::write_json(
+                &self.profile_state_file(settings, profile, "collections.json")?,
+                &next,
+            )
+            .map_err(|e| {
+                format!(
+                    "Steam was updated but the collection names could not be marked as synced. {e}"
+                )
+            })?;
+        }
+        Ok(())
     }
 }

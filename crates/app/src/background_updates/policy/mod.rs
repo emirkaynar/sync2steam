@@ -652,7 +652,7 @@ impl Workspace {
         planner: &ManagedProfile,
     ) -> Result<Vec<ManagedShortcut>, String> {
         planner
-            .verified_managed()
+            .verified_shortcut_bindings()
             .map_err(|_| "Steam shortcuts need manual review.".into())
     }
 

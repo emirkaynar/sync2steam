@@ -202,7 +202,7 @@ impl Desktop {
                     icon: IconName::TriangleAlert,
                     title: "Artwork changed in Steam",
                     message: format!(
-                        "{} · The {slot} differs from the last image Sync2Steam saved. Back up the current {slot} and replace it with your selection?",
+                        "{} · Steam already has an image for this {slot}. Back up the current image and replace it with your selection?",
                         item.title()
                     ),
                     actions: &[
@@ -214,7 +214,7 @@ impl Desktop {
             }
             if let Some(items) = self.artwork_publication.listed_replacements() {
                 let mut message = String::from(
-                    "The saved images differ from the Steam artwork. Replace the following in Steam?",
+                    "The cached originals differ from the Steam images. Use the cached images to replace the listed slots after backing up their current contents.",
                 );
                 for item in items {
                     message.push_str(&format!(
@@ -253,7 +253,7 @@ impl Desktop {
                     (false, false) => &[("Dismiss", NoticeAction::DismissArtworkIssues)],
                     (false, true) => &[
                         ("Dismiss", NoticeAction::DismissArtworkIssues),
-                        ("Retry", NoticeAction::ApplyArtworkPreferences),
+                        ("Check again", NoticeAction::ApplyArtworkPreferences),
                     ],
                     (true, false) => &[
                         ("Dismiss", NoticeAction::DismissArtworkIssues),
@@ -261,7 +261,7 @@ impl Desktop {
                     ],
                     (true, true) => &[
                         ("Dismiss", NoticeAction::DismissArtworkIssues),
-                        ("Retry", NoticeAction::ApplyArtworkPreferences),
+                        ("Check again", NoticeAction::ApplyArtworkPreferences),
                         ("Details", NoticeAction::ToggleArtworkIssues),
                     ],
                 };
@@ -279,7 +279,7 @@ impl Desktop {
             }
             let retry = self.artwork_publication.offer_retry()?;
             let description = if self.artwork_publication.retrying_cues() {
-                "Check the selected Steam profile and the artwork in Details, then retry visual cues."
+                "Check visual cues again to review the current Steam images and artwork choices."
             } else if retry {
                 "Check the selected Steam profile and online artwork settings, then retry."
             } else {
@@ -300,7 +300,7 @@ impl Desktop {
                 actions: if retry {
                     &[
                         ("Later", NoticeAction::Later),
-                        ("Retry", NoticeAction::ApplyArtworkPreferences),
+                        ("Check again", NoticeAction::ApplyArtworkPreferences),
                     ]
                 } else {
                     &[

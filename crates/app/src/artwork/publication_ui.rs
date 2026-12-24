@@ -69,7 +69,7 @@ mod tests {
     }
 }
 #[cfg(windows)]
-use super::publish_to_steam::CueRefresh;
+use super::publish_to_steam::{ArtworkSlotCounts, CueRefresh};
 use crate::{artwork::SLOTS as ARTWORK_SLOTS, desktop::shell::Desktop, settings::Settings};
 #[cfg(windows)]
 use crate::{artwork::ui::prepare_preference_artwork, workspace::Workspace};
@@ -150,6 +150,32 @@ struct ArtworkResult {
     replacements: Vec<CachedReplacement>,
     details: Vec<String>,
     changed: Option<ManualReplacement>,
+    slots: ArtworkSlotCounts,
+}
+
+#[cfg(windows)]
+impl ArtworkResult {
+    fn summary(&self) -> String {
+        let counts = [
+            (self.updated, "updated"),
+            (self.slots.current, "already current"),
+            (self.slots.kept, "kept in Steam"),
+            (self.slots.unavailable, "unavailable"),
+            (self.slots.deferred, "deferred"),
+            (self.slots.failed, "failed"),
+            (self.pending_icons, "icons queued for Apply"),
+        ];
+        let parts: Vec<_> = counts
+            .into_iter()
+            .filter(|(count, _)| *count > 0)
+            .map(|(count, label)| format!("{count} {label}"))
+            .collect();
+        if parts.is_empty() {
+            "No Steam artwork changes needed.".into()
+        } else {
+            parts.join(" · ")
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -182,6 +208,7 @@ fn run_artwork_request(
             choice,
             approval: approved,
         } => {
+            refresh = CueRefresh::SelectedSlot;
             approval = approved;
             if approval.is_none() {
                 manual = Some((id.clone(), choice.clone()));
@@ -209,6 +236,10 @@ fn run_artwork_request(
     if expected_choices.is_empty() && !portrait_mode {
         return Ok(ArtworkResult {
             unresolved: details.len(),
+            slots: ArtworkSlotCounts {
+                unavailable: details.len(),
+                ..Default::default()
+            },
             details,
             ..ArtworkResult::default()
         });
@@ -229,6 +260,8 @@ fn run_artwork_request(
         },
     )?;
     let unresolved = details.len() + outcome.warnings.len() + outcome.replacements.len();
+    let mut slots = outcome.slots;
+    slots.unavailable += details.len();
     let changed = manual
         .zip(outcome.changed)
         .map(|((id, choice), item)| ManualReplacement { id, choice, item });
@@ -240,6 +273,7 @@ fn run_artwork_request(
         details,
         changed,
         replacements: outcome.replacements,
+        slots,
     })
 }
 
@@ -305,8 +339,9 @@ impl Desktop {
                         .into()
                 }
             });
-            self.artwork_publication.retry_cues = Some(scope);
-            self.artwork_publication.set_issues(vec![reason], true);
+            let busy = self.is_busy() && self.can_apply_artwork_preferences();
+            self.artwork_publication.retry_cues = busy.then_some(scope);
+            self.artwork_publication.set_issues(vec![reason], busy);
             self.footer
                 .report("Visual cues saved. Artwork refresh paused.", true);
             return;
@@ -555,6 +590,8 @@ impl Desktop {
                         Ok(done) => Event::ArtworkPublication {
                             elapsed_ms, updated: done.updated, pending_icons: done.pending_icons,
                             unresolved: done.unresolved, changed: done.changed.is_some(), cached: done.replacements.len(),
+                            current: done.slots.current, kept: done.slots.kept, unavailable: done.slots.unavailable,
+                            deferred: done.slots.deferred, failed: done.slots.failed,
                         },
                         Err(error) => Event::Outcome { operation: "Publish artwork", elapsed_ms,
                             failure: Some(failure_reason(error)) },
@@ -570,7 +607,10 @@ impl Desktop {
                 };
                 this.pending_recovery |= recovery;
                 let choice_changed = result.as_ref().is_err_and(|error| error == ARTWORK_CHOICE_CHANGED);
-                let retry = !choice_changed && !result.as_ref().is_ok_and(|result| result.unresolved == 0);
+                let retry = !recovery && result.as_ref().is_err_and(|error| {
+                    failure_is_transient(error)
+                });
+                let unresolved = !result.as_ref().is_ok_and(|result| result.unresolved == 0);
                 let replacing = matches!(cue_scope, Some(CueRefresh::Replace(_)));
                 let mut kept = 0;
                 let manual_conflict = result.as_mut().ok().and_then(|r| r.changed.take());
@@ -582,14 +622,14 @@ impl Desktop {
                     }],
                 };
                 if let Some(scope) = cue_scope {
-                    kept = this.artwork_publication.finish_cues(scope, result.as_mut().ok());
+                    kept = this.artwork_publication.finish_cues(scope, result.as_mut().ok(), retry);
                 } else if let Some((slots, portrait_mode)) = preference_scope {
-                    if retry {
+                    if unresolved {
                         if let Some(offer) = &mut this.artwork_publication.offer {
                             offer.attempted_slots.extend(slots);
                             offer.attempted_portrait_mode |= portrait_mode;
-                            offer.retry = true;
-                            offer.dismissed = false;
+                            offer.retry = retry;
+                            offer.dismissed = !retry;
                         }
                     } else {
                         this.artwork_publication.offer = None;
@@ -597,7 +637,7 @@ impl Desktop {
                     this.reset_library_art();
                     this.reload_details_artwork(window, cx);
                 } else if matched {
-                    if !retry {
+                    if !unresolved {
                         this.artwork_match_publication_finished();
                     }
                 } else {
@@ -610,9 +650,9 @@ impl Desktop {
                     details.clear();
                 }
                 if !replacing || !details.is_empty() {
-                    this.artwork_publication.set_issues(details, preferences && !choice_changed);
+                    this.artwork_publication.set_issues(details, preferences && retry);
                 }
-                let persistent = retry || choice_changed;
+                let persistent = unresolved;
                 let message: String = match result {
                     Ok(ArtworkResult { updated, pending_icons, unresolved: 0, .. }) if pending_icons > 0 => {
                         if updated > 0 {
@@ -621,22 +661,10 @@ impl Desktop {
                             "Icons saved for the next time you add or remove games.".into()
                         }
                     }
-                    Ok(ArtworkResult { unresolved: 0, .. }) if replacing => "Steam artwork updated from the cache.".into(),
-                    Ok(ArtworkResult { updated: 0, unresolved: 0, .. }) if preferences => "Artwork is up to date.".into(),
-                    Ok(ArtworkResult { unresolved: 0, .. }) => "Artwork updated".into(),
-                    Ok(ArtworkResult { updated, unresolved, .. }) if kept > 0 && preferences => {
-                        let mut message = format!("{updated} updated · {kept} kept in Steam");
-                        if unresolved > kept {
-                            message.push_str(&format!(" · {} skipped or failed", unresolved - kept));
-                        }
-                        message
-                    }
-                    Ok(ArtworkResult { updated, unresolved, .. }) if preferences => {
-                        format!("{updated} updated · {unresolved} skipped or failed")
-                    }
                     _ if changed => "Review the changed Steam image before replacing it.".into(),
-                    _ if recovery => "Review Steam recovery before retrying artwork.".into(),
+                    _ if recovery => "Review the interrupted Steam update in Backups.".into(),
                     _ if choice_changed => ARTWORK_CHOICE_CHANGED.into(),
+                    Ok(done) => done.summary(),
                     _ if icon => "Icon not queued. Review the artwork notice.".into(),
                     _ => "Artwork update paused. Review the artwork notice.".into(),
                 };
@@ -684,6 +712,11 @@ impl Desktop {
             },
         )
     }
+}
+
+#[cfg(windows)]
+fn failure_is_transient(error: &str) -> bool {
+    crate::diagnostics::failure_reason(error) == "Background transaction in progress"
 }
 
 pub(crate) fn changed_artwork_slots(previous: &Settings, next: &Settings) -> Vec<ArtworkSlot> {
@@ -746,7 +779,12 @@ impl ArtworkPublication {
         self.expanded = false;
     }
 
-    fn finish_cues(&mut self, scope: CueRefresh, result: Option<&mut ArtworkResult>) -> usize {
+    fn finish_cues(
+        &mut self,
+        scope: CueRefresh,
+        result: Option<&mut ArtworkResult>,
+        retry: bool,
+    ) -> usize {
         if let CueRefresh::Replace(items) = scope {
             if result.is_some_and(|r| r.unresolved == 0) {
                 self.advance_replacements(items.len());
@@ -758,11 +796,11 @@ impl ArtworkPublication {
         }
         let Some(result) = result else {
             self.replacements = None;
-            self.retry_cues = Some(scope);
+            self.retry_cues = retry.then_some(scope);
             return 0;
         };
         let kept = result.replacements.len();
-        self.retry_cues = (result.unresolved > kept).then(|| scope.clone());
+        self.retry_cues = None;
         self.replacements = (kept > 0).then(|| ReplacementOffer {
             scope,
             items: std::mem::take(&mut result.replacements),

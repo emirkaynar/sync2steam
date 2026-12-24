@@ -1,7 +1,7 @@
 use super::{installation_check::ClientFence, *};
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io,
 };
 use sync2steam_core::StoreProductId;
@@ -1061,6 +1061,133 @@ fn changing_schedule_preserves_consent_and_the_last_check() {
             .result,
         BackgroundResult::Current
     );
+}
+
+#[test]
+fn a_conflicted_shortcut_does_not_block_an_unrelated_portrait() {
+    for live in [false, true] {
+        let fixture = Fixture::new();
+        let planner = fixture.seed_shortcut();
+        let grid = fixture.portrait_path(&planner);
+        let color = fs::read(&grid).unwrap();
+        let other = "epic:fixture:product:Other";
+        fixture.seed_source(other, vec![]);
+        fixture.enable().unwrap();
+
+        let shortcuts = grid.parent().unwrap().with_file_name("shortcuts.vdf");
+        let mut edited = fs::read(&shortcuts).unwrap();
+        let token = state::hash(other.as_bytes());
+        let start = edited
+            .windows(token.len())
+            .position(|bytes| bytes == token.as_bytes())
+            .unwrap();
+        edited[start] = if edited[start] == b'0' { b'1' } else { b'0' };
+
+        let checked = if live {
+            fixture
+                .workspace
+                .check_background_with(&fixture.key, &fixture.scheduler, true, |_| {
+                    fs::write(&shortcuts, &edited)?;
+                    Ok(ClientFence::Live(Box::new(|| Ok(()))))
+                })
+                .unwrap()
+        } else {
+            fs::write(&shortcuts, &edited).unwrap();
+            fixture.check(false)
+        };
+        assert_eq!(checked.result, BackgroundResult::Applied, "{checked:?}");
+        assert_eq!(checked.updated_portraits, 1);
+        assert_ne!(fs::read(&grid).unwrap(), color);
+        assert_eq!(fs::read(&shortcuts).unwrap(), edited);
+        assert!(planner.verified_managed().is_err());
+        assert_eq!(planner.verified_shortcut_bindings().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn scheduled_cues_preserve_a_replaced_or_missing_slot_and_refresh_the_other() {
+    use sync2steam_steam::ArtworkSlot::{Hero, Portrait};
+
+    for blocked in [Portrait, Hero] {
+        let fixture = Fixture::new();
+        let cache = fixture.workspace.root.join("artwork/cache");
+        fs::create_dir_all(&cache).unwrap();
+        let artwork = [(Portrait, 900), (Hero, 340)]
+            .into_iter()
+            .map(|(slot, height)| {
+                let mut png = io::Cursor::new(Vec::new());
+                image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                    600,
+                    height,
+                    image::Rgb([200, 20, 10]),
+                ))
+                .write_to(&mut png, image::ImageFormat::Png)
+                .unwrap();
+                let bytes = png.into_inner();
+                fs::write(cache.join(format!("{}.png", state::hash(&bytes))), &bytes).unwrap();
+                Artwork::from_cached_bytes(slot, bytes, Default::default()).unwrap()
+            })
+            .collect();
+        let planner = fixture.seed_shortcut_with(artwork);
+        let portrait_path = fixture.portrait_path(&planner);
+        let app_id = planner.verified_managed().unwrap()[0].app_id;
+        let hero = portrait_path.with_file_name(format!("{app_id}_hero.png"));
+        let (healthy, blocked_path, replacement) = if blocked == Portrait {
+            (&hero, &portrait_path, Some(portrait([10, 20, 200])))
+        } else {
+            (&portrait_path, &hero, None)
+        };
+        if let Some(bytes) = &replacement {
+            fs::write(blocked_path, bytes).unwrap();
+        } else {
+            fs::remove_file(blocked_path).unwrap();
+        }
+        let before = fs::read(healthy).unwrap();
+        let grid = healthy.parent().unwrap();
+        let grid_names = || {
+            fs::read_dir(grid)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<BTreeSet<_>>()
+        };
+        let names_before = grid_names();
+        let config = grid.parent().unwrap();
+        let shortcuts = config.join("shortcuts.vdf");
+        let shortcut_bytes = fs::read(&shortcuts).unwrap();
+        let cloud = config.join("cloudstorage");
+        fs::create_dir(&cloud).unwrap();
+        let collections = cloud.join("cloud-storage-namespace-7.json");
+        fs::write(&collections, b"collections fixture").unwrap();
+
+        let mut settings = fixture.settings.clone();
+        settings.visual_cues.hero.status = true;
+        fixture.workspace.save_settings(&settings).unwrap();
+        let review = fixture
+            .workspace
+            .background_cue_review(&settings, 42, BackgroundSchedule::default())
+            .unwrap();
+        fixture
+            .workspace
+            .enable_background_with(&review, &fixture.key, &fixture.scheduler)
+            .unwrap();
+
+        let checked = fixture.check(blocked == Portrait);
+        assert_eq!(checked.result, BackgroundResult::Applied, "{checked:?}");
+        assert_eq!(checked.updated_portraits, usize::from(blocked == Hero));
+        assert_eq!(checked.updated_heroes, usize::from(blocked == Portrait));
+        assert_eq!(checked.skipped_portraits, usize::from(blocked == Portrait));
+        assert_eq!(checked.skipped_heroes, usize::from(blocked == Hero));
+        assert_ne!(fs::read(healthy).unwrap(), before);
+        if let Some(bytes) = replacement {
+            assert_eq!(fs::read(blocked_path).unwrap(), bytes);
+        } else {
+            assert!(!blocked_path.exists());
+        }
+        assert_eq!(grid_names(), names_before);
+        assert_eq!(fs::read(shortcuts).unwrap(), shortcut_bytes);
+        assert_eq!(fs::read(collections).unwrap(), b"collections fixture");
+        assert_eq!(planner.backup_history().unwrap().committed.len(), 2);
+    }
 }
 
 #[test]

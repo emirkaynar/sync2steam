@@ -8,6 +8,14 @@ use sync2steam_steam::{
     ArtworkFormat, ArtworkMetadata, ArtworkSource, ManagedShortcut, cues::renderer_version,
 };
 
+pub(in crate::artwork) enum CuePreparation {
+    Ready(Box<Artwork>),
+    Current,
+    NotSupplied,
+    Deferred,
+    Unavailable,
+}
+
 fn needs_render(
     slot: ArtworkSlot,
     prior: &ArtworkMetadata,
@@ -86,6 +94,18 @@ impl CueInputs<'_> {
         game: &ManagedShortcut,
         slot: ArtworkSlot,
     ) -> Result<Option<Artwork>, String> {
+        match self.prepare_slot(workspace, game, slot)? {
+            CuePreparation::Ready(asset) => Ok(Some(*asset)),
+            _ => Ok(None),
+        }
+    }
+
+    pub(in crate::artwork) fn prepare_slot(
+        &self,
+        workspace: &Workspace,
+        game: &ManagedShortcut,
+        slot: ArtworkSlot,
+    ) -> Result<CuePreparation, String> {
         let Self {
             planner,
             settings,
@@ -97,9 +117,10 @@ impl CueInputs<'_> {
         let prior = game.artwork.get(&slot);
         let clean = game.clean_artwork_digests.get(&slot);
         let generated = prior.is_some_and(|p| matches!(p.source, ArtworkSource::Fallback { .. }));
-        let create = clean.is_none() && prior.is_none();
-        if create && (scheduled || slot != ArtworkSlot::Portrait) {
-            return Ok(None);
+        if clean.is_none() && prior.is_none() {
+            // Shortcut publication can supply a title fallback. A cue refresh
+            // only revisits artwork that was previously supplied.
+            return Ok(CuePreparation::NotSupplied);
         }
         let hide = self.hidden.contains(source);
         let mut spec = spec_for(settings, slot, source, Some(evidence), hide);
@@ -108,15 +129,14 @@ impl CueInputs<'_> {
         } else {
             settings.visual_cues.hero
         };
-        if generated || create {
+        if generated {
             spec.grayscale = false
         }
         let uncertain_status = evidence.grayscale(source).is_none()
             && ((!hide && options.status)
                 || (slot == ArtworkSlot::Portrait
                     && settings.grayscale_uninstalled_steam
-                    && !generated
-                    && !create));
+                    && !generated));
         let uncertain_store = !hide
             && options.stores
             && !settings.visual_cues.all_linked_stores
@@ -124,10 +144,10 @@ impl CueInputs<'_> {
                 .links
                 .get(source)
                 .is_some_and(|(_, launch)| launch.is_none());
-        if !create && (uncertain_store || uncertain_status) {
+        if uncertain_store || uncertain_status {
             // Preserve any unresolved part while allowing explicit removals.
             if scheduled {
-                return Ok(None);
+                return Ok(CuePreparation::Deferred);
             }
             if uncertain_status {
                 if options.status && !hide {
@@ -148,13 +168,24 @@ impl CueInputs<'_> {
             }
         }
 
+        let unchanged = || {
+            if uncertain_store || uncertain_status {
+                CuePreparation::Deferred
+            } else {
+                CuePreparation::Current
+            }
+        };
         if let Some(previous) = prior {
             if !needs_render(slot, previous, &spec, &game.title) {
-                return Ok(None);
+                return Ok(unchanged());
             }
             return workspace
                 .rerender_owned(planner, game.app_id, slot, previous, spec)
-                .map(Some);
+                .map(|asset| {
+                    asset
+                        .map(Box::new)
+                        .map_or(CuePreparation::Unavailable, CuePreparation::Ready)
+                });
         }
         if let Some(clean) = clean {
             let old = RenderSpec {
@@ -162,25 +193,26 @@ impl CueInputs<'_> {
                 ..Default::default()
             };
             if old == spec {
-                return Ok(None);
+                return Ok(unchanged());
             }
             if old.grayscale {
                 return planner
                     .retained_portrait(game.app_id, clean, spec)
-                    .map(Some)
+                    .map(|asset| CuePreparation::Ready(Box::new(asset)))
                     .map_err(|e| e.to_string());
             }
-            let choice = workspace
-                .artwork_choice(&parse_source_id(source)?, slot)?
-                .ok_or("Original artwork unavailable. Select it again.")?;
-            let asset = Artwork::from_cached_bytes(slot, choice.bytes()?, spec)
-                .map_err(|e| e.to_string())?;
-            return Ok(Some(asset.for_owned_clean_digest(clean.clone())));
+            let Some(choice) = workspace.artwork_choice(&parse_source_id(source)?, slot)? else {
+                return Ok(CuePreparation::Unavailable);
+            };
+            let Ok(bytes) = choice.bytes() else {
+                return Ok(CuePreparation::Unavailable);
+            };
+            let asset = Artwork::from_cached_bytes(slot, bytes, spec).map_err(|e| e.to_string())?;
+            return Ok(CuePreparation::Ready(Box::new(
+                asset.for_owned_clean_digest(clean.clone()),
+            )));
         }
-        Ok(workspace
-            .artwork_choice(&parse_source_id(source)?, slot)?
-            .is_none()
-            .then(|| Artwork::fallback_portrait(spec)))
+        Ok(CuePreparation::NotSupplied)
     }
 }
 
@@ -226,18 +258,20 @@ impl Workspace {
         slot: ArtworkSlot,
         prior: &ArtworkMetadata,
         spec: RenderSpec,
-    ) -> Result<Artwork, String> {
+    ) -> Result<Option<Artwork>, String> {
         let asset = match &prior.source {
             ArtworkSource::RetainedPortrait { clean_digest } => planner
                 .retained_portrait(app_id, clean_digest, spec)
                 .map_err(|e| e.to_string())?,
             ArtworkSource::Fallback { .. } => Artwork::fallback_portrait(spec),
             ArtworkSource::Cached { digest, format, .. } => {
-                let bytes = self.cue_source_bytes(digest, *format)?;
+                let Ok(bytes) = self.cue_source_bytes(digest, *format) else {
+                    return Ok(None);
+                };
                 Artwork::from_cached_bytes(slot, bytes, spec).map_err(|e| e.to_string())?
             }
         };
-        Ok(asset.for_owned_source(prior.clone()))
+        Ok(Some(asset.for_owned_source(prior.clone())))
     }
 }
 

@@ -43,6 +43,11 @@ pub(crate) enum Event {
         unresolved: usize,
         changed: bool,
         cached: usize,
+        current: usize,
+        kept: usize,
+        unavailable: usize,
+        deferred: usize,
+        failed: usize,
     },
     #[cfg(all(windows, feature = "desktop"))]
     IoFailure {
@@ -121,6 +126,11 @@ impl Display for Event {
                 unresolved,
                 changed,
                 cached,
+                current,
+                kept,
+                unavailable,
+                deferred,
+                failed,
             } => {
                 let status = if *changed || *cached > 0 {
                     "Needs review"
@@ -132,6 +142,10 @@ impl Display for Event {
                 write!(
                     f,
                     "Publish artwork | {status} | updated={updated} pending_icons={pending_icons} unresolved={unresolved} cached={cached}"
+                )?;
+                write!(
+                    f,
+                    " current={current} kept={kept} unavailable={unavailable} deferred={deferred} failed={failed}"
                 )?;
                 if *changed {
                     f.write_str(" | Reviewed Steam artwork changed")?;
@@ -546,6 +560,11 @@ mod tests {
                 unresolved,
                 changed,
                 cached,
+                current: 5,
+                kept: 2,
+                unavailable: 1,
+                deferred: 8,
+                failed: 0,
             }
             .to_string()
         };
@@ -553,6 +572,7 @@ mod tests {
         assert!(review.contains("Needs review | updated=3 pending_icons=2 unresolved=1 cached=4"));
         assert!(review.contains("Reviewed Steam artwork changed"));
         assert!(review.contains("Cached artwork needs confirmation"));
+        assert!(review.contains("current=5 kept=2 unavailable=1 deferred=8 failed=0"));
         assert!(event(0, 1, false, 0).contains("Partial"));
         assert!(event(1, 0, false, 0).contains("Partial"));
         assert!(event(0, 0, false, 0).contains("Completed"));

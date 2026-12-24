@@ -2,7 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use sync2steam_core::InstallationState;
-use sync2steam_steam::{ApplyOutcome, ChangeRequest, DesiredShortcut, InstallStatus};
+use sync2steam_steam::{
+    ApplyOutcome, ChangeKind, ChangeRequest, DesiredShortcut, InstallStatus,
+    ShortcutCollectionNames, ShortcutCollectionReview, ShortcutResolution,
+};
 
 use crate::{launch::current_dispatcher, settings::Settings, state, workspace::Workspace};
 
@@ -29,7 +32,9 @@ pub struct LibraryDraft {
 
 pub(super) struct ReviewedLibrary {
     draft: LibraryDraft,
+    remaining: LibraryDraft,
     settings: Settings,
+    copies: crate::library::copies::CopyPreferences,
     preferences: CollectionPreferences,
     observed: Observations,
     choices: Choices,
@@ -38,6 +43,10 @@ pub(super) struct ReviewedLibrary {
 }
 
 impl Preview {
+    pub fn collection_groups(&self) -> &[ShortcutCollectionReview] {
+        self.plan.collection_groups()
+    }
+
     pub fn batch_count(&self) -> usize {
         self.unified
             .as_ref()
@@ -139,19 +148,70 @@ impl Workspace {
         profile: u32,
         draft: &LibraryDraft,
     ) -> Result<Preview, String> {
-        self.validate_copy_additions(
-            settings,
-            profile,
-            draft.additions.iter().map(String::as_str),
-        )?;
+        if !draft.additions.is_disjoint(&draft.removals) {
+            return Err("A queued game cannot be added and removed in the same review.".into());
+        }
         let planner = self.planner(settings, profile)?;
         let managed = planner
-            .managed()
+            .verified_shortcut_bindings()
             .map_err(|e| format!("Read managed shortcuts: {e}"))?;
+        let resolutions = if draft.additions.is_empty() && !draft.status && !draft.artwork {
+            BTreeMap::new()
+        } else {
+            planner
+                .shortcut_resolutions()
+                .map_err(|e| format!("Verify managed shortcuts: {e}"))?
+        };
+        let current: BTreeSet<_> = managed
+            .iter()
+            .map(|entry| entry.source_id.as_str())
+            .collect();
+        let additions = draft
+            .additions
+            .iter()
+            .filter(|source| {
+                matches!(
+                    resolutions.get(*source),
+                    None | Some(ShortcutResolution::Missing)
+                )
+            })
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let unresolved = resolutions
+            .iter()
+            .filter(|(_, resolution)| {
+                matches!(
+                    resolution,
+                    ShortcutResolution::Ambiguous | ShortcutResolution::Unreadable
+                )
+            })
+            .map(|(source, _)| source);
+        let mut remaining = LibraryDraft {
+            additions: draft.additions.difference(&additions).cloned().collect(),
+            removals: draft
+                .removals
+                .iter()
+                .filter(|source| !current.contains(source.as_str()))
+                .cloned()
+                .collect(),
+            updates: draft
+                .updates
+                .iter()
+                .filter(|source| !current.contains(source.as_str()))
+                .cloned()
+                .collect(),
+            status: draft.status && unresolved.clone().next().is_some(),
+            ..Default::default()
+        };
+        if draft.artwork {
+            remaining.updates.extend(unresolved.cloned());
+        }
+        self.validate_copy_additions(settings, profile, additions.iter().map(String::as_str))?;
+        let copies = self.copy_preferences(settings, profile)?;
         let prefs = self.collection_preferences(settings, profile)?;
         let collections = prefs.enabled && (draft != &LibraryDraft::default());
-        let mut wanted = draft.additions.clone();
-        if draft.status || collections {
+        let mut wanted = additions.clone();
+        if draft.status {
             wanted.extend(
                 managed
                     .iter()
@@ -160,7 +220,7 @@ impl Workspace {
             );
         }
         let observed = observe_installation(settings, &wanted);
-        let mut artwork_ids = draft.additions.clone();
+        let mut artwork_ids = additions.clone();
         artwork_ids.extend(
             managed
                 .iter()
@@ -185,22 +245,11 @@ impl Workspace {
         let mut bytes = 0;
         let mut covered = BTreeSet::new();
         let mut title_inputs = BTreeMap::new();
-        let current = BTreeSet::from_iter(managed.iter().map(|g| g.source_id.as_str()));
-        if !draft.additions.is_disjoint(&draft.removals)
-            || draft.additions.iter().any(|s| current.contains(s.as_str()))
-            || draft
-                .removals
-                .iter()
-                .chain(&draft.updates)
-                .any(|s| !current.contains(s.as_str()))
-        {
-            return Err("The queued games no longer match this Steam profile. Update the draft and review again.".into());
-        }
-        if !draft.additions.is_empty() {
+        if !additions.is_empty() {
             let titles = self.title_overrides(settings, profile)?;
             let snapshot = self.scan_epic(&observed.source);
             warnings.extend(snapshot.warnings.iter().cloned());
-            for source in &draft.additions {
+            for source in &additions {
                 let product = Self::selected_product(&snapshot, &parse_source_id(source)?)?;
                 let title = titles.get(&product.id).cloned();
                 title_inputs.insert(product.id.clone(), title.clone());
@@ -276,15 +325,60 @@ impl Workspace {
                 covered.insert(source);
             }
         }
-        let names = collections.then(|| prefs.names());
-        let plan = planner
-            .preview_unified(
+        let plan = if collections {
+            let names = ShortcutCollectionNames {
+                stores: prefs.store_names(),
+                aggregate: Some(prefs.aggregate.clone()),
+                links: copies
+                    .links
+                    .iter()
+                    .map(|(anchor, link)| (anchor.clone(), BTreeSet::from([link.other.clone()])))
+                    .collect(),
+            };
+            planner.preview_unified_with_shortcut_collections(
                 &requests,
                 settings.grayscale_uninstalled_steam,
-                names.as_ref(),
+                &names,
+                &prefs.collection_intent(&names),
                 &confirmed,
             )
-            .map_err(|e| format!("Review Steam changes: {e}"))?;
+        } else {
+            planner.preview_unified(
+                &requests,
+                settings.grayscale_uninstalled_steam,
+                None,
+                &confirmed,
+            )
+        }
+        .map_err(|e| format!("Review Steam changes: {e}"))?;
+        for source in plan.blocked_shortcuts() {
+            if draft.additions.contains(source) {
+                remaining.additions.insert(source.into());
+            }
+            if draft.removals.contains(source) {
+                remaining.removals.insert(source.into());
+            }
+            if draft.updates.contains(source) || draft.artwork {
+                remaining.updates.insert(source.into());
+            }
+            covered.insert(source.into());
+            remaining.status |= draft.status;
+        }
+        let pending: BTreeSet<_> = remaining
+            .additions
+            .iter()
+            .chain(&remaining.removals)
+            .chain(&remaining.updates)
+            .collect();
+        for source in pending {
+            warnings.push(format!("Pending {source}. The selected Steam shortcut could not be verified for this change."));
+        }
+        if remaining.status {
+            warnings.push(
+                "Some status updates remain pending because their shortcuts could not be verified."
+                    .into(),
+            );
+        }
         let batches = if draft.artwork || !draft.updates.is_empty() {
             let selected = (!draft.artwork).then_some(&draft.updates);
             self.preview_managed_artwork_batches(
@@ -325,7 +419,9 @@ impl Workspace {
             shortcut_selection: None,
             unified: Some(Box::new(ReviewedLibrary {
                 draft: draft.clone(),
+                remaining,
                 settings: settings.clone(),
+                copies,
                 preferences: prefs,
                 observed,
                 choices,
@@ -351,6 +447,7 @@ impl Workspace {
                 || self.collection_preferences(&settings, profile)? != review.preferences
                 || self.library_draft(&settings, profile)? != review.draft
                 || self.hidden_badges(&settings, profile)? != review.hidden_badges
+                || self.copy_preferences(&settings, profile)? != review.copies
             {
                 return Err("Settings or the library draft changed. Review again.".into());
             }
@@ -390,8 +487,13 @@ impl Workspace {
         if !planner.writes_available() {
             return Err("Exit Steam completely before applying changes.".into());
         }
-        for source in &review.draft.additions {
-            self.register_launch(source, &state::hash(source.as_bytes()))?;
+        let additions = preview
+            .plan
+            .changes()
+            .iter()
+            .filter(|change| change.kind == ChangeKind::Add);
+        for change in additions.clone() {
+            self.register_launch(&change.source_id, &change.token)?;
         }
         let mut first = preview.plan.clone();
         first.group_backup(&sync2steam_steam::BackupUpdate::new());
@@ -403,7 +505,7 @@ impl Workspace {
                         self.validate_copy_additions(
                             &settings,
                             profile,
-                            review.draft.additions.iter().map(String::as_str),
+                            additions.clone().map(|change| change.source_id.as_str()),
                         )
                     })
                     .map_err(std::io::Error::other)
@@ -420,29 +522,35 @@ impl Workspace {
             )
             .map_err(|error| {
                 let mut message = error.to_string();
+                let mut pending = review.remaining.clone();
+                pending
+                    .updates
+                    .extend(error.remaining.iter().map(|game| game.source_id.clone()));
                 if self.library_draft(&settings, profile).ok().as_ref() == Some(&review.draft)
-                    && let Err(save) = self.write_library_draft(
-                        &settings,
-                        profile,
-                        &LibraryDraft {
-                            updates: error
-                                .remaining
-                                .iter()
-                                .map(|game| game.source_id.clone())
-                                .collect(),
-                            ..Default::default()
-                        },
-                    )
+                    && let Err(save) = self.write_library_draft(&settings, profile, &pending)
                 {
                     message.push_str(&format!(" Could not save remaining artwork work: {save}"));
                 }
                 message
             })?;
         if self.library_draft(&settings, profile)? == review.draft {
-            self.write_library_draft(&settings, profile, &LibraryDraft::default())
+            self.write_library_draft(&settings, profile, &review.remaining)
                 .map_err(|e| {
-                    format!("Steam changes verified, but the draft could not be cleared: {e}")
+                    format!(
+                        "Steam changes verified, but the remaining draft could not be saved: {e}"
+                    )
                 })?;
+        }
+        #[cfg(windows)]
+        if !preview.plan.collection_groups().is_empty() {
+            self.with_background_policy_lock(|| {
+                self.acknowledge_collection_names(
+                    &settings,
+                    profile,
+                    &review.preferences,
+                    preview.plan.collection_groups(),
+                )
+            })?;
         }
         Ok(outcome)
     }
@@ -511,5 +619,46 @@ mod tests {
                 .join("userdata/42/config/shortcuts.vdf")
                 .exists()
         );
+    }
+
+    #[test]
+    fn mixed_review_keeps_the_missing_removal_pending() {
+        let (_root, workspace, settings) = fixture();
+        let planner = workspace.planner(&settings, 42).unwrap();
+        let healthy = "epic:fixture:catalog:healthy";
+        let missing = "epic:fixture:catalog:missing";
+        let seed = planner
+            .preview(&[ChangeRequest::Upsert(DesiredShortcut {
+                source_id: healthy.into(),
+                title: "Healthy shortcut".into(),
+                dispatcher: current_dispatcher().unwrap(),
+                token: state::hash(healthy.as_bytes()),
+                status: InstallStatus::Unknown,
+                retain_portrait_mode: false,
+                artwork: Vec::new(),
+            })])
+            .unwrap();
+        planner
+            .apply_fixture_with_check(&seed, &BTreeMap::new(), &|| Ok(()), || Ok(()))
+            .unwrap();
+        let draft = LibraryDraft {
+            removals: BTreeSet::from([healthy.into(), missing.into()]),
+            ..Default::default()
+        };
+        workspace
+            .replace_library_draft(&settings, 42, &LibraryDraft::default(), &draft)
+            .unwrap();
+        let review = workspace
+            .preview_library_changes(&settings, 42, &draft)
+            .unwrap();
+        assert_eq!(review.changes.len(), 1);
+        assert_eq!(review.changes[0].source_id, healthy);
+        assert_eq!(review.changes[0].kind, ChangeKind::Remove);
+        assert_eq!(
+            review.unified.unwrap().remaining.removals,
+            BTreeSet::from([missing.into()]),
+        );
+        assert_eq!(workspace.library_draft(&settings, 42).unwrap(), draft);
+        assert_eq!(planner.verified_shortcut_bindings().unwrap().len(), 1);
     }
 }

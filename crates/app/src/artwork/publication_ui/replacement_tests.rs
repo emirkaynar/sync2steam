@@ -71,7 +71,7 @@ fn only_displayed_cache_choices_are_offered_and_retry_never_repeats_approval() {
     };
     let mut publication = ArtworkPublication::default();
     assert_eq!(
-        publication.finish_cues(CueRefresh::All, Some(&mut result)),
+        publication.finish_cues(CueRefresh::All, Some(&mut result), false),
         3
     );
     assert!(publication.offer_retry().is_none());
@@ -80,7 +80,7 @@ fn only_displayed_cache_choices_are_offered_and_retry_never_repeats_approval() {
     assert_eq!(shown[0].slot(), ArtworkSlot::Portrait);
     assert_eq!(shown[1].slot(), ArtworkSlot::Hero);
     let action = CueRefresh::Replace(shown.to_vec());
-    publication.finish_cues(action, Some(&mut ArtworkResult::default()));
+    publication.finish_cues(action, Some(&mut ArtworkResult::default()), false);
     let remaining = publication.listed_replacements().unwrap();
     assert_eq!(remaining.len(), 1);
     let item = &remaining[0];
@@ -92,7 +92,7 @@ fn only_displayed_cache_choices_are_offered_and_retry_never_repeats_approval() {
         .save_artwork(&id, item.slot(), &original, None)
         .unwrap();
     assert!(workspace.check_cached_choice(&settings, item).is_err());
-    publication.finish_cues(CueRefresh::Replace(remaining.to_vec()), None);
+    publication.finish_cues(CueRefresh::Replace(remaining.to_vec()), None, false);
     assert!(publication.listed_replacements().is_none());
     assert!(matches!(publication.retry_cues, Some(CueRefresh::All)));
     let mut mixed = ArtworkResult {
@@ -100,13 +100,30 @@ fn only_displayed_cache_choices_are_offered_and_retry_never_repeats_approval() {
         replacements: plan.cached_replacements().to_vec(),
         ..Default::default()
     };
-    publication.finish_cues(CueRefresh::All, Some(&mut mixed));
+    publication.finish_cues(CueRefresh::All, Some(&mut mixed), false);
     publication.advance_replacements(2);
     publication.advance_replacements(1);
-    assert_eq!(publication.offer_retry(), Some(true));
+    assert!(publication.offer_retry().is_none());
     publication.clear_offer();
     assert!(publication.offer_retry().is_none());
     assert!(publication.listed_replacements().is_none());
+}
+
+#[test]
+fn mixed_artwork_result_reports_updates_and_preserved_slots_without_retry() {
+    let mut result = ArtworkResult {
+        updated: 24,
+        unresolved: 2,
+        slots: ArtworkSlotCounts {
+            kept: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut publication = ArtworkPublication::default();
+    publication.finish_cues(CueRefresh::All, Some(&mut result), false);
+    assert_eq!(result.summary(), "24 updated · 2 kept in Steam");
+    assert!(publication.offer_retry().is_none());
 }
 
 #[test]

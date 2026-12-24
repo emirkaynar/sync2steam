@@ -264,10 +264,12 @@ impl Workspace {
         let Ok(copies) = self.copy_preferences(settings, scope.profile) else {
             return EvidenceUnavailable;
         };
-        let managed = entries
-            .iter()
-            .map(|entry| entry.source_id.as_str())
-            .collect::<BTreeSet<_>>();
+        // An unresolved binding still counts as a separately managed copy.
+        // Missing verification alone cannot change which store supplies evidence.
+        let Ok(managed) = planner.recorded_source_ids() else {
+            return NeedsReview;
+        };
+        let managed = managed.iter().map(String::as_str).collect::<BTreeSet<_>>();
         let eligible = entries
             .iter()
             .filter(|entry| {
@@ -383,8 +385,8 @@ impl Workspace {
         let Ok(_cache_lock) = uses_cues.then(|| self.lock_artwork()).transpose() else {
             return Deferred;
         };
-        let mut requests = Vec::new();
-        let prepared = if uses_cues {
+        let mut prepared_assets = Vec::new();
+        let (requested_portraits, requested_heroes, prepared) = if uses_cues {
             let mut cue_settings = settings.clone();
             if !policy.expanded() {
                 cue_settings.visual_cues = Default::default();
@@ -397,6 +399,9 @@ impl Workspace {
                 scheduled: true,
             };
             let mut preparation_failed = false;
+            let mut requested_portraits = 0;
+            let mut requested_heroes = 0;
+            let mut requests = Vec::new();
             for (entry, _) in &batch {
                 let slots = if policy.expanded() {
                     crate::artwork::cues::pending_slots(settings, entry, &observed, &hidden)
@@ -409,7 +414,10 @@ impl Workspace {
                         return Deferred;
                     }
                     if let Ok(Some(asset)) = inputs.prepare(self, entry, slot) {
+                        prepared_assets.push((&entry.source_id, slot, asset.clone()));
                         artwork.push(asset);
+                        requested_portraits += usize::from(slot == ArtworkSlot::Portrait);
+                        requested_heroes += usize::from(slot == ArtworkSlot::Hero);
                     } else {
                         preparation_failed = true;
                         if slot == ArtworkSlot::Portrait {
@@ -443,27 +451,23 @@ impl Workspace {
             } else {
                 planner.preview_scheduled_grayscale_cues(&requests)
             };
-            result.map(PreparedArtwork::Cues)
+            (
+                requested_portraits,
+                requested_heroes,
+                result.map(PreparedArtwork::Cues),
+            )
         } else {
             let modes = batch
                 .iter()
                 .map(|(entry, grayscale)| (entry.source_id.clone(), *grayscale))
                 .collect();
-            planner.preview_scheduled_portraits(&modes).map(|plan| {
-                let skips = plan.plan().warnings().len();
-                check.summary.skipped_portraits += skips;
-                check.summary.pending_portraits -= skips.min(batch.len());
-                check.summary.pending = check.summary.pending_portraits;
-                PreparedArtwork::Portraits(plan)
-            })
+            let result = planner.preview_scheduled_portraits(&modes);
+            (batch.len(), 0, result.map(PreparedArtwork::Portraits))
         };
         let plan = match prepared {
             Ok(plan) => plan,
             Err(_) => return blocked(&planner),
         };
-        if plan.slots().is_empty() {
-            return no_changes(check);
-        }
         let portraits = plan
             .slots()
             .iter()
@@ -474,14 +478,42 @@ impl Workspace {
             .iter()
             .filter(|change| change.slot == ArtworkSlot::Hero)
             .count();
+        let skipped_portraits = requested_portraits.saturating_sub(portraits);
+        let skipped_heroes = requested_heroes.saturating_sub(heroes);
+        check.summary.skipped_portraits += skipped_portraits;
+        check.summary.skipped_heroes += skipped_heroes;
+        check.summary.pending_portraits -= skipped_portraits;
+        check.summary.pending_heroes -= skipped_heroes;
+        check.summary.pending = check.summary.pending_portraits + check.summary.pending_heroes;
+        if plan.slots().is_empty() {
+            if skipped_portraits + skipped_heroes > 0 {
+                check.summary.detail.get_or_insert_with(|| {
+                    "Some owned artwork is missing or has changed in Steam.".into()
+                });
+            }
+            return no_changes(check);
+        }
+        let ids = plan
+            .slots()
+            .iter()
+            .map(|change| change.source_id.clone())
+            .collect::<BTreeSet<_>>();
+        let planned_cue_sources: Vec<_> = prepared_assets
+            .into_iter()
+            .filter(|(source_id, slot, _)| {
+                plan.slots()
+                    .iter()
+                    .any(|change| &change.source_id == *source_id && change.slot == *slot)
+            })
+            .map(|(source_id, _, asset)| ChangeRequest::RefreshArtwork {
+                source_id: source_id.clone(),
+                artwork: vec![asset],
+            })
+            .collect();
         let Ok(client) = select_client(scope) else {
             return ClientUnverified;
         };
 
-        let ids = batch
-            .iter()
-            .map(|(entry, _)| entry.source_id.clone())
-            .collect();
         let Ok(Some(_consent_lock)) = self.background_lock("policy.lock") else {
             return Deferred;
         };
@@ -495,12 +527,14 @@ impl Workspace {
             return Off;
         }
         let before_commit = || {
+            let fresh_managed = planner.recorded_source_ids()?;
+            let fresh_managed = fresh_managed.iter().map(String::as_str).collect();
             if Instant::now() >= deadline
                 || !scope.pinned()
-                || self.verify_cue_sources(&requests).is_err()
-                || batch
-                    .iter()
-                    .any(|(entry, _)| !self.background_binding_matches(entry))
+                || self.verify_cue_sources(&planned_cue_sources).is_err()
+                || batch.iter().any(|(entry, _)| {
+                    ids.contains(&entry.source_id) && !self.background_binding_matches(entry)
+                })
                 || !self
                     .copy_preferences(settings, scope.profile)
                     .is_ok_and(|latest| latest == copies)
@@ -508,7 +542,12 @@ impl Workspace {
                     && !self
                         .hidden_badges(settings, scope.profile)
                         .is_ok_and(|latest| latest == hidden))
-                || !observed.confirms(&scope.sources.observe(&ids, &managed, &copies, deadline))
+                || !observed.confirms(&scope.sources.observe(
+                    &ids,
+                    &fresh_managed,
+                    &copies,
+                    deadline,
+                ))
                 || !still_authorized()
                 || Instant::now() >= deadline
                 || !scope.pinned()
