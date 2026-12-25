@@ -14,7 +14,7 @@ use sync2steam_steam::{
 const PLAN_BUDGET: Duration = Duration::from_secs(25);
 const BATCH: usize = 3;
 const RENEW_CONSENT: &str = "Confirm background updates again in Settings → Background updates.";
-const EXPAND_CONSENT: &str = "Allow scheduled visual cue updates in Settings → Background updates to refresh badged portraits.";
+const EXPAND_CONSENT: &str = "Turn on Update Steam artwork automatically in Settings → Background updates to refresh badged portraits.";
 
 enum PreparedArtwork {
     Portraits(ScheduledPortraitPlan),
@@ -25,6 +25,13 @@ struct CheckTarget<'a> {
     scope: &'a Scope,
     policy: &'a Policy,
     settings: &'a Settings,
+}
+
+#[derive(Clone, Copy)]
+struct Candidate<'a> {
+    entry: &'a ManagedShortcut,
+    grayscale: bool,
+    uses_cues: bool,
 }
 
 impl PreparedArtwork {
@@ -325,7 +332,19 @@ impl Workspace {
                     check.summary.pending_portraits +=
                         usize::from(slots.contains(&ArtworkSlot::Portrait));
                     check.summary.pending_heroes += usize::from(slots.contains(&ArtworkSlot::Hero));
-                    return (!slots.is_empty()).then_some((entry, grayscale));
+                    let portrait_cues = settings.visual_cues.portrait;
+                    // Older portraits may only have a verified Steam file and its
+                    // retained original. Grayscale can still use that write path.
+                    let grayscale_only = slots.len() == 1
+                        && slots.contains(&ArtworkSlot::Portrait)
+                        && !entry.artwork.contains_key(&ArtworkSlot::Portrait)
+                        && (hidden.contains(&entry.source_id)
+                            || !(portrait_cues.status || portrait_cues.stores));
+                    return (!slots.is_empty()).then_some(Candidate {
+                        entry,
+                        grayscale,
+                        uses_cues: !grayscale_only,
+                    });
                 }
                 if grayscale == entry.grayscale_portrait {
                     return None;
@@ -343,10 +362,14 @@ impl Workspace {
                     check.summary.detail = Some(EXPAND_CONSENT.into());
                     return None;
                 }
-                Some((entry, grayscale))
+                Some(Candidate {
+                    entry,
+                    grayscale,
+                    uses_cues: entry.artwork.contains_key(&ArtworkSlot::Portrait),
+                })
             })
             .collect();
-        candidates.sort_unstable_by_key(|(entry, _)| &entry.source_id);
+        candidates.sort_unstable_by_key(|candidate| &candidate.entry.source_id);
         if !policy.expanded() {
             check.summary.pending_portraits = candidates.len();
         }
@@ -364,24 +387,20 @@ impl Workspace {
             return Deferred;
         }
         let first = check.cursor.as_ref().map_or(0, |cursor| {
-            candidates.partition_point(|(entry, _)| &entry.source_id <= cursor)
+            candidates.partition_point(|candidate| &candidate.entry.source_id <= cursor)
         });
-        let uses_cues = policy.expanded()
-            || candidates[first % candidates.len()]
-                .0
-                .artwork
-                .contains_key(&ArtworkSlot::Portrait);
+        let uses_cues = candidates[first % candidates.len()].uses_cues;
         let batch: Vec<_> = candidates
             .iter()
             .cycle()
             .skip(first)
             .take(candidates.len().min(BATCH))
-            .take_while(|(entry, _)| {
-                policy.expanded() || entry.artwork.contains_key(&ArtworkSlot::Portrait) == uses_cues
-            })
+            .take_while(|candidate| candidate.uses_cues == uses_cues)
             .copied()
             .collect();
-        check.cursor = batch.last().map(|(entry, _)| entry.source_id.clone());
+        check.cursor = batch
+            .last()
+            .map(|candidate| candidate.entry.source_id.clone());
         let Ok(_cache_lock) = uses_cues.then(|| self.lock_artwork()).transpose() else {
             return Deferred;
         };
@@ -402,7 +421,7 @@ impl Workspace {
             let mut requested_portraits = 0;
             let mut requested_heroes = 0;
             let mut requests = Vec::new();
-            for (entry, _) in &batch {
+            for Candidate { entry, .. } in &batch {
                 let slots = if policy.expanded() {
                     crate::artwork::cues::pending_slots(settings, entry, &observed, &hidden)
                 } else {
@@ -459,7 +478,7 @@ impl Workspace {
         } else {
             let modes = batch
                 .iter()
-                .map(|(entry, grayscale)| (entry.source_id.clone(), *grayscale))
+                .map(|candidate| (candidate.entry.source_id.clone(), candidate.grayscale))
                 .collect();
             let result = planner.preview_scheduled_portraits(&modes);
             (batch.len(), 0, result.map(PreparedArtwork::Portraits))
@@ -532,7 +551,7 @@ impl Workspace {
             if Instant::now() >= deadline
                 || !scope.pinned()
                 || self.verify_cue_sources(&planned_cue_sources).is_err()
-                || batch.iter().any(|(entry, _)| {
+                || batch.iter().any(|Candidate { entry, .. }| {
                     ids.contains(&entry.source_id) && !self.background_binding_matches(entry)
                 })
                 || !self

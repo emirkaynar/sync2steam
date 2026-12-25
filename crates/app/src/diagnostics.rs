@@ -240,6 +240,7 @@ impl Display for Event {
                     "epic-window-enumeration-failed" => "Epic was left open because Windows could not enumerate its windows",
                     "game-exited-epic-already-running" => "Epic was already open and was left running",
                     "cloud-sync-failed-or-unclear" => "Epic was left open because cloud sync or other launcher activity could not be verified",
+                    "epic-cloud-retry-queue-unverified" => "Epic was left open because its cloud retry queue could not be confirmed empty",
                     stage => return f.write_str(&stage.replace('-', " ")),
                 })
             }

@@ -1,16 +1,27 @@
 //! Preview's per-process log and release-scoped exit events.
 use std::{
+    collections::BTreeMap,
     fs,
+    io::Read,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use chrono::{DateTime, NaiveDateTime, Utc};
+use serde::{Deserialize, de::IgnoredAny};
 
 use super::{cloud::Evidence, state};
 
 const WINDOWS_EPOCH: u64 = 116_444_736_000_000_000;
 const TICKS_PER_SECOND: u64 = 10_000_000;
 const MAX_LOG_FILES: usize = 256;
+const MAX_RETRY_QUEUE_BYTES: u64 = 4096;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetryQueue {
+    accounts: BTreeMap<String, IgnoredAny>,
+}
 
 fn utc(ticks: u64) -> Option<DateTime<Utc>> {
     let ticks = ticks.checked_sub(WINDOWS_EPOCH)?;
@@ -76,6 +87,8 @@ impl<'a> Session<'a> {
         let mut self_update_check = false;
         let mut self_update_initializing = false;
         let mut queue_empty = false;
+        let mut packed_chunks = None;
+        let mut saw_retry = false;
 
         for line in log
             .split_inclusive('\n')
@@ -136,12 +149,41 @@ impl<'a> Session<'a> {
                             field(fields, "result"),
                             Some("up_to_date" | "pulled" | "not_supported" | "disabled")
                         ) => {}
-                "CloudSaves.UploadAttempted" | "CloudSaves.Uploaded"
+                "CloudSaves.BuildPacked"
+                    if stage == Stage::Exited
+                        && stamp >= self.exited
+                        && target.ends_with(" eglv2_lib::cloud_saves::packer")
+                        && (matches_release()
+                            || !fields
+                                .split_ascii_whitespace()
+                                .any(|field| field.starts_with("app_id=")))
+                        && packed_chunks.is_none() =>
+                {
+                    let Some(chunks) =
+                        field(fields, "new_chunks").and_then(|n| n.parse::<u64>().ok())
+                    else {
+                        return Evidence::Unsafe;
+                    };
+                    // Preview omits the release from this event. Require the same
+                    // chunk count on the tracked release's subsequent upload.
+                    packed_chunks = Some(chunks);
+                }
+                "CloudSaves.Uploaded"
+                    if stage == Stage::Exited && matches_release() && stamp >= self.exited =>
+                {
+                    if packed_chunks.take().is_some_and(|chunks| {
+                        field(fields, "chunk_count").and_then(|n| n.parse().ok()) != Some(chunks)
+                    }) {
+                        return Evidence::Unsafe;
+                    }
+                }
+                "CloudSaves.UploadAttempted" | "CloudSaves.CleanedUp"
                     if stage == Stage::Exited && matches_release() && stamp >= self.exited => {}
                 "CloudSaves.UploadFinished"
                     if stage == Stage::Exited
                         && matches_release()
                         && stamp >= self.exited
+                        && packed_chunks.is_none()
                         && matches!(
                             field(fields, "result"),
                             Some(
@@ -155,12 +197,28 @@ impl<'a> Session<'a> {
                 {
                     stage = Stage::Synced;
                 }
+                "CloudSaves.OwedRetryStarted"
+                    if stamp < self.exited
+                        && target.ends_with(" eglv2_lib::cloud_saves")
+                        && !fields
+                            .split_ascii_whitespace()
+                            .any(|field| field.starts_with("app_id="))
+                        && field(fields, "count")
+                            .and_then(|n| n.parse::<u32>().ok())
+                            .is_some_and(|count| count > 0) =>
+                {
+                    saw_retry = true;
+                }
                 "Launch.Requested"
                 | "Launch.GameSpawning"
                 | "Launch.Spawned"
                 | "Launch.SessionEnded"
                 | "CloudSaves.PullBeforeLaunch"
+                | "CloudSaves.BuildPacked"
+                | "CloudSaves.Uploaded"
                 | "CloudSaves.UploadAttempted"
+                | "CloudSaves.CleanedUp"
+                | "CloudSaves.OwedRetryStarted"
                 | "CloudSaves.UploadFinished" => return Evidence::Unsafe,
 
                 // Additional progress events for this release can precede the terminal result.
@@ -195,11 +253,20 @@ impl<'a> Session<'a> {
                 "SelfUpdate.Startup.NoBundleFound" => self_update_check = false,
                 "SelfUpdate.Init.Started" => self_update_initializing = true,
                 "SelfUpdate.Init.Completed" => self_update_initializing = false,
+                "Download.ConcurrencyInit" | "Install.PreauthClaimNoRequest"
+                    if stage == Stage::Opening => {}
                 "Download.PlayGateStartupPass" | "Download.LaunchReconcileFinished" => {
                     if field(fields, "count") != Some("0") {
                         return Evidence::Unsafe;
                     }
                 }
+                "Download.ChunkSubdirDerived"
+                | "Download.ComputedBuildIdUsed"
+                | "Download.ManifestChunkListParsing"
+                | "Download.ManifestCustomFieldsParsed"
+                | "Download.ManifestFileListParsing"
+                | "Download.ManifestParsed"
+                    if target.ends_with(" eglv2_lib::download::manifest") => {}
                 // These are read-only bookkeeping or metadata stages from a clean Preview launch.
                 "Download.AutoUpdateActivityRead"
                 | "Download.BatchAppInfoFetch"
@@ -254,10 +321,54 @@ impl<'a> Session<'a> {
             && !self_update_check
             && !self_update_initializing
         {
-            Evidence::Complete
+            if saw_retry {
+                Evidence::CompleteAfterRetry
+            } else {
+                Evidence::Complete
+            }
         } else {
             Evidence::Waiting
         }
+    }
+
+    pub(super) fn retry_queue_idle(&self, root: &Path) -> bool {
+        let path = root.join("cloud-saves/pending.json");
+        let Some(file) = super::open_log(&path) else {
+            return false;
+        };
+        let (Some(identity), Ok(before)) = (super::file_identity(&file), file.metadata()) else {
+            return false;
+        };
+        let Ok(modified) = before.modified() else {
+            return false;
+        };
+        // The queue must have been rewritten after the game exited. A snapshot
+        // from before the exit cannot clear a retry seen earlier in the log.
+        if modified < SystemTime::from(self.exited)
+            || modified > SystemTime::now()
+            || before.len() > MAX_RETRY_QUEUE_BYTES
+        {
+            return false;
+        }
+        let mut bytes = Vec::with_capacity(before.len() as usize);
+        if file
+            .take(MAX_RETRY_QUEUE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()
+            != Some(before.len() as usize)
+            || !serde_json::from_slice::<RetryQueue>(&bytes)
+                .is_ok_and(|queue| queue.accounts.is_empty())
+        {
+            return false;
+        }
+        // Preview replaces this file. Check the current path as well as the
+        // snapshot read above so a replacement cannot inherit its result.
+        super::open_log(&path).is_some_and(|current| {
+            super::file_identity(&current) == Some(identity)
+                && current.metadata().is_ok_and(|after| {
+                    after.len() == before.len() && after.modified().ok() == Some(modified)
+                })
+        })
     }
 }
 
@@ -431,6 +542,114 @@ mod tests {
             session.inspect(&format!("{START}{EXIT}{CLOUD}{progress}")),
             Evidence::Unsafe
         );
+    }
+
+    #[test]
+    fn preview_139_metadata_and_packing_still_require_a_confirmed_idle_exit() {
+        let metadata = concat!(
+            "2026-12-09T22:37:53.100000Z INFO eglv2_lib::download::adaptive: Initialized category=Download.ConcurrencyInit mode=adaptive concurrency=24\n",
+            "2026-12-09T22:37:53.200000Z INFO eglv2_lib::preauth_install: No request category=Install.PreauthClaimNoRequest\n",
+            "2026-12-09T22:37:53.300000Z DEBUG eglv2_lib::download::manifest: Parsed category=Download.ManifestParsed app_id=ns:item:Game file_count=2\n",
+        );
+        let packed = "2026-12-09T22:38:12.250000Z DEBUG eglv2_lib::cloud_saves::packer: Packed category=CloudSaves.BuildPacked new_chunks=2\n";
+        let uploaded = "2026-12-09T22:38:12.251000Z INFO eglv2_lib::cloud_saves::upload: Uploaded category=CloudSaves.Uploaded app_id=ns:item:Game chunk_count=2\n";
+        let cleaned = "2026-12-09T22:38:12.252000Z INFO eglv2_lib::cloud_saves::upload: Cleaned category=CloudSaves.CleanedUp app_id=ns:item:Game\n";
+        let cloud = CLOUD.replace("result=not_supported", "result=uploaded");
+        let prefix = format!("{metadata}{START}{EXIT}{packed}");
+        let complete = format!("{prefix}{uploaded}{cleaned}{cloud}");
+        assert_eq!(session().inspect(&complete), Evidence::Complete);
+        assert_eq!(
+            session().inspect(&format!("{prefix}{uploaded}{cleaned}")),
+            Evidence::Waiting
+        );
+        assert_eq!(
+            session().inspect(&format!("{prefix}{cloud}")),
+            Evidence::Unsafe
+        );
+        assert_eq!(
+            session().inspect(&complete.replace("chunk_count=2", "chunk_count=3")),
+            Evidence::Unsafe
+        );
+        assert_eq!(
+            session()
+                .inspect(&complete.replace("new_chunks=2", "new_chunks=2 app_id=ns:item:Other")),
+            Evidence::Unsafe
+        );
+        assert_eq!(
+            session().inspect(
+                &complete.replace(cleaned, &cleaned.replace("ns:item:Game", "ns:item:Other"))
+            ),
+            Evidence::Unsafe
+        );
+        let busy = [
+            "Download.RowsServed count=1",
+            "Download.ChunkStarted",
+            "CloudSaves.OwedRetryStarted count=1",
+            "CloudSaves.OwedRetryStarted app_id=ns:item:Game count=1",
+            "CloudSaves.OwedRetryStarted",
+        ];
+        for event in busy {
+            let line = format!("2026-12-09T22:38:11Z INFO eglv2_lib: Activity category={event}\n");
+            let log = format!("{metadata}{START}{line}{EXIT}{packed}{uploaded}{cleaned}{cloud}");
+            assert_eq!(session().inspect(&log), Evidence::Unsafe, "{event}");
+        }
+    }
+
+    #[test]
+    fn historical_retry_requires_a_fresh_empty_queue_and_a_matching_post_exit_result() {
+        let session = session();
+        let root = tempfile::tempdir().unwrap();
+        let queue = root.path().join("cloud-saves/pending.json");
+        fs::create_dir(queue.parent().unwrap()).unwrap();
+        let retry = "2026-12-09T22:38:09Z DEBUG eglv2_lib::cloud_saves: Retrying owed uploads category=CloudSaves.OwedRetryStarted count=1\n";
+        let cloud = CLOUD.replace("result=not_supported", "result=uploaded");
+        let completed = format!("{START}{retry}{EXIT}{cloud}");
+        let evidence = session.inspect(&completed);
+        let ready = || evidence.ready(|| session.retry_queue_idle(root.path()));
+        assert_eq!(evidence, Evidence::CompleteAfterRetry);
+        assert!(!ready());
+        assert_eq!(
+            session.inspect(&format!("{START}{retry}{EXIT}")),
+            Evidence::Waiting
+        );
+
+        let write = |contents, modified| {
+            fs::write(&queue, contents).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&queue)
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+        };
+        let after_exit = SystemTime::from(session.exited) + std::time::Duration::from_secs(1);
+        write(r#"{"accounts":{}}"#, SystemTime::from(session.opened));
+        assert!(!ready());
+        for unsafe_queue in [
+            r#"{"accounts":{"fixture":[]}}"#,
+            r#"{"accounts":[]}"#,
+            r#"{"accounts":{},"unknown":true}"#,
+            r#"{"accounts":{},"accounts":{}}"#,
+            "{",
+        ] {
+            write(unsafe_queue, after_exit);
+            assert!(!ready());
+        }
+        write(r#"{"accounts":{}}"#, after_exit);
+        assert!(ready());
+
+        let late = retry.replace("22:38:09Z", "22:38:13Z");
+        assert_eq!(
+            session.inspect(&format!("{completed}{late}")),
+            Evidence::Unsafe
+        );
+        let active_download = "2026-12-09T22:38:13Z INFO eglv2_lib: Download queue category=Download.RowsServed count=1\n";
+        assert_eq!(
+            session.inspect(&format!("{completed}{active_download}")),
+            Evidence::Unsafe
+        );
+        write(r#"{"accounts":{"fixture":[]}}"#, after_exit);
+        assert!(!ready());
     }
 
     #[test]
