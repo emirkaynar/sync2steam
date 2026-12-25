@@ -20,6 +20,8 @@ enum Phase {
     SyncRecorded,
 }
 
+const PARTIAL_PRELAUNCH_SUCCESS: &str = "succeeded but it was not full (push & pull). Will not change last cloud sync success or failure timestamps.";
+
 pub(super) fn inspect(log: &str, product: u64, process: u32) -> Evidence {
     let product = product.to_string();
     let release = format!("gog_{product}");
@@ -27,8 +29,10 @@ pub(super) fn inspect(log: &str, product: u64, process: u32) -> Evidence {
     let stored =
         format!("Cloud sync for product {product} succeeded. Saving last success timestamp (");
     let cloud_prefix = format!("Cloud sync for product '{product}' ");
+    let cloud_detail = format!("Cloud sync for product {product} ");
     let requested = format!("Requesting cloud sync for product '{product}' ");
     let mut phase = Phase::BeforeGame;
+    let mut prelaunch_success = false;
     let mut no_game_playing = false;
     let mut pending_product_checks = 0_u32;
 
@@ -81,6 +85,7 @@ pub(super) fn inspect(log: &str, product: u64, process: u32) -> Evidence {
             } else if phase >= Phase::Closed {
                 return Evidence::Unsafe;
             }
+            prelaunch_success = false;
         } else if let Some(result) = event.strip_prefix(&cloud_prefix) {
             if phase >= Phase::Closed {
                 if result != "succeeded." || phase != Phase::SyncStarted {
@@ -89,6 +94,8 @@ pub(super) fn inspect(log: &str, product: u64, process: u32) -> Evidence {
                 phase = Phase::SyncSucceeded;
             } else if result != "succeeded." {
                 return Evidence::Unsafe;
+            } else if phase == Phase::BeforeGame {
+                prelaunch_success = true;
             }
         } else if event.starts_with(&stored) {
             if phase >= Phase::Closed {
@@ -97,6 +104,13 @@ pub(super) fn inspect(log: &str, product: u64, process: u32) -> Evidence {
                 }
                 phase = Phase::SyncRecorded;
             }
+        } else if phase == Phase::BeforeGame
+            && prelaunch_success
+            && event.strip_prefix(&cloud_detail) == Some(PARTIAL_PRELAUNCH_SUCCESS)
+        {
+            // This closes the pre-launch report for the same product. A later,
+            // complete post-exit upload is still required.
+            prelaunch_success = false;
         } else if event.starts_with("Cloud sync for product ")
             || event.starts_with("Requesting cloud sync for product '")
                 && !event.starts_with(&requested)
@@ -181,6 +195,29 @@ mod tests {
         assert_eq!(inspect(&log(&events), 11, 42), Evidence::Waiting);
         events.extend_from_slice(&SUCCESS[3..]);
         assert_eq!(inspect(&log(&events), 11, 42), Evidence::Complete);
+    }
+
+    #[test]
+    fn galaxy_prelaunch_partial_success_does_not_override_the_post_exit_result() {
+        const PARTIAL: &str = "Cloud sync for product 11 succeeded but it was not full (push & pull). Will not change last cloud sync success or failure timestamps.";
+        let before = [
+            "Started storage sync for product '11'.",
+            "Cloud sync for product '11' succeeded.",
+            PARTIAL,
+        ];
+        let with_prelaunch = [&before[..], SUCCESS].concat();
+        assert_eq!(inspect(&log(&with_prelaunch), 11, 42), Evidence::Complete);
+        assert_eq!(
+            inspect(&log(&with_prelaunch[..with_prelaunch.len() - 1]), 11, 42),
+            Evidence::Waiting
+        );
+        assert_eq!(
+            inspect(&log(&[&[PARTIAL][..], SUCCESS].concat()), 11, 42),
+            Evidence::Unsafe
+        );
+        let mut after_exit = with_prelaunch;
+        after_exit.insert(after_exit.len() - 1, PARTIAL);
+        assert_eq!(inspect(&log(&after_exit), 11, 42), Evidence::Unsafe);
     }
 
     #[test]

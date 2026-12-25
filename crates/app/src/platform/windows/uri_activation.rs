@@ -3,6 +3,25 @@ use std::{path::Path, ptr};
 use sync2steam_stores::epic::Handoff;
 use windows_sys::{Win32::UI::Shell::ShellExecuteW, core::w};
 
+#[cfg(feature = "desktop")]
+pub(crate) fn open_directory(directory: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let path: Vec<_> = directory
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let result = shell_open(&path);
+    if result > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Windows could not open the logs folder (error {result})."
+        ))
+    }
+}
+
 pub(crate) fn open_epic(handoff: &Handoff) -> Result<(), String> {
     let uri = handoff.uri();
     if matches!(handoff, Handoff::Launch(_)) {
@@ -58,19 +77,7 @@ fn open_uri_direct(uri: &str) -> Result<(), String> {
 }
 
 fn open_uri_for(uri: &str, launcher: &str) -> Result<(), String> {
-    let uri = wide(uri);
-    // SAFETY: the typed adapter builds the only accepted URI; the buffer remains
-    // alive for this synchronous call. No shell command, arguments, or CWD are supplied.
-    let result = unsafe {
-        ShellExecuteW(
-            ptr::null_mut(),
-            w!("open"),
-            uri.as_ptr(),
-            ptr::null(),
-            ptr::null(),
-            1,
-        )
-    } as isize;
+    let result = shell_open(&wide(uri));
     if result > 32 {
         Ok(())
     } else if result == 31 || result == 2 || result == 3 {
@@ -81,6 +88,21 @@ fn open_uri_for(uri: &str, launcher: &str) -> Result<(), String> {
         Err(format!(
             "Windows could not open {launcher} (error {result})."
         ))
+    }
+}
+
+fn shell_open(target: &[u16]) -> isize {
+    // SAFETY: callers supply a null-terminated UTF-16 buffer that remains alive
+    // for this call. No command arguments or working directory are supplied.
+    unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            w!("open"),
+            target.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+        ) as isize
     }
 }
 

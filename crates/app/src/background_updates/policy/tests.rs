@@ -117,6 +117,13 @@ impl Fixture {
             .enable_background_with(&review, &self.key, &self.scheduler)
     }
 
+    fn use_legacy_portrait_grant(&self) {
+        self.enable().unwrap();
+        let mut policy = self.workspace.read_background_policy().unwrap();
+        policy.schema = PORTRAIT_SCHEMA;
+        self.workspace.save_background_policy(&policy).unwrap();
+    }
+
     fn disable(&self) -> Result<(), String> {
         self.workspace.disable_background_with(
             || {
@@ -242,7 +249,7 @@ fn an_existing_schedule_updates_fresh_gog_portraits_without_epic() {
         vec![Artwork::from_bytes(ArtworkSlot::Portrait, original.clone()).unwrap()],
     );
     let portrait_path = fixture.portrait_path(&planner);
-    fixture.enable().unwrap();
+    fixture.use_legacy_portrait_grant();
     let mut legacy =
         serde_json::to_value(fixture.workspace.read_background_policy().unwrap()).unwrap();
     legacy["consent"]["scope"]["include_gog"] = false.into();
@@ -598,10 +605,39 @@ fn open_and_closed_checks_change_only_the_portrait_and_its_ownership() {
 }
 
 #[test]
-fn preview_installation_changes_update_only_the_owned_portrait() {
+fn preview_installation_changes_update_the_owned_portrait_and_hero() {
     let fixture = Fixture::new();
-    let planner = fixture.seed_shortcut();
-    fixture.enable().unwrap();
+    let make_artwork = |slot, width, height| {
+        let mut png = io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            width,
+            height,
+            image::Rgb([200, 20, 10]),
+        ))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+        let bytes = png.into_inner();
+        let cache = fixture.workspace.root.join("artwork/cache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join(format!("{}.png", state::hash(&bytes))), &bytes).unwrap();
+        Artwork::from_cached_bytes(slot, bytes, Default::default()).unwrap()
+    };
+    let planner = fixture.seed_shortcut_with(vec![
+        make_artwork(ArtworkSlot::Portrait, 250, 375),
+        make_artwork(ArtworkSlot::Hero, 600, 340),
+    ]);
+    let mut settings = fixture.settings.clone();
+    settings.visual_cues.portrait.status = true;
+    settings.visual_cues.hero.status = true;
+    fixture.workspace.save_settings(&settings).unwrap();
+    let review = fixture
+        .workspace
+        .background_review(&settings, 42, BackgroundSchedule::default())
+        .unwrap();
+    fixture
+        .workspace
+        .enable_background_with(&review, &fixture.key, &fixture.scheduler)
+        .unwrap();
     let preview = fixture.temp.path().join("Preview");
     let install = fixture.temp.path().join("Preview Game");
     fs::create_dir(&preview).unwrap();
@@ -616,6 +652,8 @@ fn preview_installation_changes_update_only_the_owned_portrait() {
         "artifactId": "Example", "launchExecutable": "game.exe",
     });
     let header = r#"{"version":1,"entries":0}"#;
+    let mut incomplete = complete.clone();
+    incomplete["complete"] = false.into();
     let deleted = r#"{"installationId":"game-install","deleted":true}"#;
     let check = || {
         fixture
@@ -628,10 +666,12 @@ fn preview_installation_changes_update_only_the_owned_portrait() {
                 |_| Ok(ClientFence::Live(Box::new(|| Ok(())))),
             )
             .unwrap()
-            .result
     };
     let portrait = fixture.portrait_path(&planner);
+    let entry = planner.verified_managed().unwrap().remove(0);
+    let hero = portrait.with_file_name(format!("{}_hero.png", entry.app_id));
     let color = fs::read(&portrait).unwrap();
+    let clean_hero = fs::read(&hero).unwrap();
     let shortcuts = fixture
         .settings
         .steam_root
@@ -639,25 +679,44 @@ fn preview_installation_changes_update_only_the_owned_portrait() {
     let original_shortcuts = fs::read(&shortcuts).unwrap();
 
     fs::write(&journal, format!("{header}\n{complete}\n")).unwrap();
-    assert_eq!(check(), BackgroundResult::Current);
+    assert_eq!(check().result, BackgroundResult::Current);
     // The journal marker and absence of the installed manifest must agree.
-    fs::write(&journal, format!("{header}\n{complete}\n{deleted}\n")).unwrap();
-    assert_eq!(check(), BackgroundResult::EvidenceUnavailable);
+    fs::write(
+        &journal,
+        format!("{header}\n{complete}\n{incomplete}\n{deleted}\n"),
+    )
+    .unwrap();
+    assert_eq!(check().result, BackgroundResult::EvidenceUnavailable);
     assert_eq!(fs::read(&portrait).unwrap(), color);
+    assert_eq!(fs::read(&hero).unwrap(), clean_hero);
     fs::remove_file(&manifest).unwrap();
-    assert_eq!(check(), BackgroundResult::Applied);
+    let uninstalled = check();
+    assert_eq!(uninstalled.result, BackgroundResult::Applied);
+    assert_eq!(
+        (uninstalled.updated_portraits, uninstalled.updated_heroes),
+        (1, 1)
+    );
     let grayscale = fs::read(&portrait).unwrap();
+    let badged_hero = fs::read(&hero).unwrap();
     assert_ne!(grayscale, color);
+    assert_ne!(badged_hero, clean_hero);
+    assert_eq!(check().result, BackgroundResult::Current);
     assert_eq!(fixture.status(), BackgroundState::Enabled);
 
     // Journal compaction alone supplies no new download status.
     fs::write(&journal, format!("{header}\n")).unwrap();
-    assert_eq!(check(), BackgroundResult::EvidenceUnavailable);
+    assert_eq!(check().result, BackgroundResult::EvidenceUnavailable);
     assert_eq!(fs::read(&portrait).unwrap(), grayscale);
+    assert_eq!(fs::read(&hero).unwrap(), badged_hero);
     fs::write(&manifest, []).unwrap();
-    fs::write(&journal, format!("{header}\n{complete}\n")).unwrap();
-    assert_eq!(check(), BackgroundResult::Applied);
+    fs::write(
+        &journal,
+        format!("{header}\n{complete}\n{incomplete}\n{deleted}\n{incomplete}\n{complete}\n"),
+    )
+    .unwrap();
+    assert_eq!(check().result, BackgroundResult::Applied);
     assert_eq!(fs::read(&portrait).unwrap(), color);
+    assert_eq!(fs::read(&hero).unwrap(), clean_hero);
     assert_eq!(fs::read(&shortcuts).unwrap(), original_shortcuts);
     assert_eq!(planner.backup_history().unwrap().committed.len(), 3);
 }
@@ -720,18 +779,14 @@ fn preview_catalog_game_gets_grayscale_without_an_uninstall_record() {
 }
 
 #[test]
-fn a_managed_shortcut_without_a_portrait_gets_no_scheduled_writes() {
+fn a_managed_shortcut_without_eligible_artwork_gets_no_scheduled_writes() {
     let fixture = Fixture::new();
     let planner = fixture.seed_shortcut_with(Vec::new());
     fixture.enable().unwrap();
     let checked = fixture.check(false);
     assert_eq!(checked.result, BackgroundResult::Current);
     assert_eq!(checked.skipped_portraits, 1);
-    assert!(
-        checked
-            .message()
-            .contains("No eligible Sync2Steam portraits")
-    );
+    assert!(checked.message().contains("No eligible Sync2Steam artwork"));
     assert_eq!(
         planner.verified_managed().unwrap()[0].status,
         InstallStatus::Installed
@@ -793,9 +848,9 @@ fn turning_grayscale_off_pauses_checks_until_it_is_enabled_again() {
 }
 
 #[test]
-fn expanded_consent_requires_explicit_review_and_remains_profile_scoped() {
+fn the_same_enable_action_upgrades_a_legacy_grant_and_remains_profile_scoped() {
     let fixture = Fixture::new();
-    fixture.enable().unwrap();
+    fixture.use_legacy_portrait_grant();
     let mut badge_only = fixture.settings.clone();
     badge_only.grayscale_uninstalled_steam = false;
     badge_only.visual_cues.hero.status = true;
@@ -809,7 +864,7 @@ fn expanded_consent_requires_explicit_review_and_remains_profile_scoped() {
 
     let review = fixture
         .workspace
-        .background_cue_review(&badge_only, 42, BackgroundSchedule::default())
+        .background_review(&badge_only, 42, BackgroundSchedule::default())
         .unwrap();
     fixture
         .workspace
@@ -820,6 +875,7 @@ fn expanded_consent_requires_explicit_review_and_remains_profile_scoped() {
         CUE_SCHEMA
     );
     assert_eq!(fixture.status(), BackgroundState::Enabled);
+    assert_eq!(fixture.scheduler.registration_count.get(), 1);
 
     let mut no_badges = badge_only.clone();
     no_badges.visual_cues.hero.status = false;
@@ -855,7 +911,7 @@ fn legacy_consent_defers_badged_portraits() {
         )
         .unwrap(),
     ]);
-    fixture.enable().unwrap();
+    fixture.use_legacy_portrait_grant();
     let path = fixture.portrait_path(&planner);
     let before = fs::read(&path).unwrap();
     let check = fixture.check(false);
@@ -864,7 +920,7 @@ fn legacy_consent_defers_badged_portraits() {
     assert!(
         check
             .message()
-            .contains("Allow scheduled visual cue updates")
+            .contains("Update Steam artwork automatically")
     );
     assert_eq!(fs::read(path).unwrap(), before);
     assert_eq!(planner.backup_history().unwrap().committed.len(), 1);
@@ -906,7 +962,7 @@ fn hero_only_check_renders_on_change_and_fences_revocation() {
     fixture.workspace.save_settings(&settings).unwrap();
     let review = fixture
         .workspace
-        .background_cue_review(&settings, 42, BackgroundSchedule::default())
+        .background_review(&settings, 42, BackgroundSchedule::default())
         .unwrap();
     assert_eq!(review.eligible_games, 1);
     fixture
@@ -1011,7 +1067,7 @@ fn the_same_profile_keeps_its_grant_after_a_manifest_folder_change() {
 #[test]
 fn an_older_schema_two_pause_keeps_same_profile_consent() {
     let fixture = Fixture::new();
-    fixture.enable().unwrap();
+    fixture.use_legacy_portrait_grant();
     let policy_path = fixture.workspace.background_dir().join("policy.json");
     let mut policy: serde_json::Value = state::read_json(&policy_path).unwrap().unwrap();
     policy["paused"] = true.into();
@@ -1164,7 +1220,7 @@ fn scheduled_cues_preserve_a_replaced_or_missing_slot_and_refresh_the_other() {
         fixture.workspace.save_settings(&settings).unwrap();
         let review = fixture
             .workspace
-            .background_cue_review(&settings, 42, BackgroundSchedule::default())
+            .background_review(&settings, 42, BackgroundSchedule::default())
             .unwrap();
         fixture
             .workspace

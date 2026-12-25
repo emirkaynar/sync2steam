@@ -50,6 +50,8 @@ struct Row {
     launch_executable: Option<PathBuf>,
     display_name: Option<String>,
     title: Option<String>,
+    #[serde(skip)]
+    deleted_directory: Option<PathBuf>,
 }
 
 impl Row {
@@ -138,12 +140,12 @@ impl Row {
     }
 
     fn deletion_confirmed(&self) -> bool {
-        if self.deleted != Some(true) {
-            return false;
-        }
-        let Some((directory, _)) = self.completed_paths() else {
+        let Some(directory) = &self.deleted_directory else {
             return false;
         };
+        if !safe_local_path(directory) {
+            return false;
+        }
         let manifest = directory.join(self.manifest());
         // Verify the drive root and every existing ancestor. A missing local
         // manifest corroborates the tombstone, while an alias or error does not.
@@ -164,6 +166,34 @@ impl Row {
             .and_then(clean_title)
             .or_else(|| self.title.as_deref().and_then(clean_title))
     }
+}
+
+struct CompletedInstall {
+    directory: PathBuf,
+    executable: PathBuf,
+}
+
+impl CompletedInstall {
+    fn from_row(row: &Row) -> Option<Self> {
+        let (directory, executable) = row.completed_paths()?;
+        Some(Self {
+            directory: directory.to_path_buf(),
+            executable: executable.to_path_buf(),
+        })
+    }
+
+    fn matches_paths(&self, row: &Row) -> bool {
+        row.dir.as_ref().is_none_or(|path| *path == self.directory)
+            && row
+                .launch_executable
+                .as_ref()
+                .is_none_or(|path| *path == self.executable)
+    }
+}
+
+struct InstallationHistory {
+    latest: Row,
+    completion: Option<CompletedInstall>,
 }
 
 #[derive(Eq, PartialEq)]
@@ -216,7 +246,7 @@ impl Journal {
 
         // The v1 file appends state transitions. A later row for the same install
         // supersedes an earlier one even if the earlier files still exist.
-        let mut latest: BTreeMap<String, Row> = BTreeMap::new();
+        let mut latest: BTreeMap<String, InstallationHistory> = BTreeMap::new();
         let mut partial = false;
         for (index, line) in lines.enumerate() {
             if index >= MAX_LINES || Instant::now() >= deadline {
@@ -242,22 +272,27 @@ impl Journal {
             let file_key = row.installation_id.to_ascii_lowercase();
             if latest
                 .get(&file_key)
-                .is_some_and(|previous| previous.installation_id != row.installation_id)
+                .is_some_and(|history| history.latest.installation_id != row.installation_id)
             {
                 partial = true;
                 continue;
             }
             if row.deleted == Some(true) {
-                // v1 tombstones can carry only the installation key. Keep the old
-                // release identity for lookup while superseding its completion state.
-                if let Some(previous) = latest.get_mut(&file_key) {
+                // Preview can mark the row incomplete before appending a key-only
+                // deletion. Only a matching earlier completion can corroborate it.
+                if let Some(history) = latest.get_mut(&file_key) {
+                    let previous = &mut history.latest;
                     if row
                         .release()
                         .is_some_and(|id| Some(id) != previous.release())
                     {
                         partial = true;
                     } else {
+                        history.completion =
+                            history.completion.take().filter(|c| c.matches_paths(&row));
                         previous.deleted = Some(true);
+                        previous.deleted_directory =
+                            history.completion.as_ref().map(|c| c.directory.clone());
                     }
                     continue;
                 }
@@ -270,20 +305,35 @@ impl Journal {
                 partial = true;
                 continue;
             }
+            let completion = CompletedInstall::from_row(&row);
             match latest.entry(file_key) {
                 Entry::Occupied(mut entry) => {
-                    if entry.get().release() != row.release() {
+                    let history = entry.get_mut();
+                    let same_release = history.latest.release() == row.release();
+                    if !same_release {
                         partial = true;
                     }
-                    entry.insert(row);
+                    history.completion = completion.or_else(|| {
+                        history.completion.take().filter(|previous| {
+                            same_release
+                                && !history.latest.possible_removal()
+                                && !row.possible_removal()
+                                && row.is_windows_game()
+                                && previous.matches_paths(&row)
+                        })
+                    });
+                    history.latest = row;
                 }
                 Entry::Vacant(entry) => {
-                    entry.insert(row);
+                    entry.insert(InstallationHistory {
+                        latest: row,
+                        completion,
+                    });
                 }
             }
         }
         let mut releases: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for row in latest.into_values() {
+        for InstallationHistory { latest: row, .. } in latest.into_values() {
             if let Some(id) = row.release().and_then(|release| release.id()) {
                 releases.entry(id).or_default().push(row);
             } else {

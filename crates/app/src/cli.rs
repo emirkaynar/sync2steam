@@ -19,7 +19,7 @@ const USAGE: &str = "Usage: sync2steam [command]
   configure <epic-manifest-directory> <steam-root>
   library [epic|gog]
   profiles
-  background-enable <5m|15m|30m> [--on-battery] [--while-locked] [--visual-cues] (Windows)
+  background-enable <5m|15m|30m> [--on-battery] [--while-locked] (Windows)
   background-status | background-check | background-off (Windows)
   preview-changes <profile> | apply-changes <profile> [--yes]
   managed <profile>
@@ -433,12 +433,7 @@ fn background(command: &str, args: &[OsString], workspace: &Workspace) -> Result
                 on_battery: args[1..].iter().any(|arg| arg == "--on-battery"),
                 while_locked: args[1..].iter().any(|arg| arg == "--while-locked"),
             };
-            let expanded = args[1..].iter().any(|arg| arg == "--visual-cues");
-            let review = if expanded {
-                workspace.background_cue_review(&settings, profile, schedule)?
-            } else {
-                workspace.background_review(&settings, profile, schedule)?
-            };
+            let review = workspace.background_review(&settings, profile, schedule)?;
             println!(
                 "Refresh artwork for {} eligible managed Epic and GOG games in Steam profile {} ({}).",
                 review.eligible_games,
@@ -464,12 +459,7 @@ fn background(command: &str, args: &[OsString], workspace: &Workspace) -> Result
                 }
             );
             println!(
-                "{}",
-                if expanded {
-                    "Allow Sync2Steam to refresh visual cues on existing owned portraits and heroes using artwork saved on this PC."
-                } else {
-                    "Allow Sync2Steam to grayscale and restore its owned portraits using artwork saved on this PC."
-                }
+                "Allow Sync2Steam to refresh visual cues on existing owned portraits and heroes using artwork saved on this PC."
             );
             println!(
                 "Updates can run while Steam is open on this profile or while Steam is closed."
@@ -482,18 +472,13 @@ fn background(command: &str, args: &[OsString], workspace: &Workspace) -> Result
         "background-status" => {
             let status = workspace.background_status()?;
             println!("{} · {:?}", status.task_name, status.state);
-            if status.expanded {
-                println!("Scheduled permission covers existing owned portraits and heroes.");
-            }
-            if status.state == crate::background_updates::BackgroundState::NeedsConfirmation {
-                let flag = if status.expanded {
-                    " --visual-cues"
-                } else {
-                    ""
-                };
+            if status.legacy_portrait_only {
                 println!(
-                    "Confirm the Steam profile and artwork permission using background-enable <cadence>{flag}."
+                    "This schedule covers grayscale portraits. To include all enabled cues, run background-enable <cadence>."
                 );
+            } else if status.state == crate::background_updates::BackgroundState::NeedsConfirmation
+            {
+                println!("Confirm the Steam profile using background-enable <cadence>.");
             }
             if let Some(schedule) = status.schedule {
                 println!(

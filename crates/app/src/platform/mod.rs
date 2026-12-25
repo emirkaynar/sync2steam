@@ -12,6 +12,8 @@ use windows as imp;
 mod unsupported;
 #[cfg(not(windows))]
 use unsupported as imp;
+#[cfg(all(windows, feature = "desktop"))]
+pub(crate) use windows::open_directory;
 #[cfg(windows)]
 pub(crate) use windows::{
     active_steam_pid, active_steam_user, open_gog, play_with_galaxy, preview_epic_launcher,

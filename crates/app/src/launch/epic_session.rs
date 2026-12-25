@@ -184,12 +184,16 @@ pub(super) fn launch(
     };
     let idle =
         || process::idle(&installed.directory, launcher.id(), running.id(), preview) == Some(true);
+    let retry_queue_idle = || match (source, &preview_session) {
+        (EpicSource::Preview(root), Some(session)) => session.retry_queue_idle(root),
+        _ => false,
+    };
     status("checking-cloud-sync");
     if let Err(reason) = safe_after_exit(
         &mut log,
         inspect,
         idle,
-        !preview,
+        preview.then_some(&retry_queue_idle),
         &launcher,
         &conflict,
         cleanup_deadline,
@@ -199,7 +203,7 @@ pub(super) fn launch(
     }
     let log_ready = |log: &mut LaunchLog| {
         if preview {
-            matches!(log.read(), Ok(Some(tail)) if tail.full_line && inspect(&tail) == cloud::Evidence::Complete)
+            matches!(log.read(), Ok(Some(tail)) if tail.full_line && inspect(&tail).ready(retry_queue_idle))
         } else {
             log.is_quiet()
         }
@@ -284,7 +288,7 @@ fn safe_after_exit(
     log: &mut LaunchLog,
     inspect: impl Fn(&LogTail<'_>) -> cloud::Evidence,
     idle: impl Fn() -> bool,
-    quiet_log: bool,
+    preview_retry_queue_idle: Option<&impl Fn() -> bool>,
     launcher: &Process,
     conflict: &OwnedHandle,
     deadline: Instant,
@@ -302,10 +306,14 @@ fn safe_after_exit(
         }
         match evidence {
             cloud::Evidence::Unsafe => return Err("cloud-sync-failed-or-unclear"),
-            cloud::Evidence::Waiting => complete_since = None,
-            cloud::Evidence::Complete if !tail.full_line => complete_since = None,
-            cloud::Evidence::Complete => {
-                if (quiet_log && tail.changed) || complete_since.is_none() {
+            _ if !tail.full_line
+                || !evidence.ready(|| preview_retry_queue_idle.is_some_and(|idle| idle())) =>
+            {
+                complete_since = None;
+            }
+            _ => {
+                if (preview_retry_queue_idle.is_none() && tail.changed) || complete_since.is_none()
+                {
                     complete_since = Some(Instant::now());
                 }
                 if complete_since.is_some_and(|start| start.elapsed() >= QUIET) {
@@ -321,6 +329,10 @@ fn safe_after_exit(
         Err("cloud-sync-check-interrupted")
     } else if log.identity.is_none() {
         Err("epic-log-unavailable-after-exit")
+    } else if evidence == cloud::Evidence::CompleteAfterRetry
+        && !preview_retry_queue_idle.is_some_and(|idle| idle())
+    {
+        Err("epic-cloud-retry-queue-unverified")
     } else {
         Err("cloud-sync-verification-timed-out")
     }

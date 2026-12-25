@@ -225,6 +225,34 @@ fn deletion_needs_matching_history_and_missing_manifest_and_can_be_followed_by_r
 }
 
 #[test]
+fn deletion_after_incomplete_uninstall_keeps_the_last_completion() {
+    let fixture = Fixture::new();
+    let tombstone = json!({"installationId": "install-1", "deleted": true});
+    let completed = fixture.row(true);
+    let incomplete = fixture.row(false);
+    fixture.journal(&[incomplete.clone(), completed.clone()]);
+    assert_eq!(fixture.status(ID), InstallationState::Installed);
+    fixture.journal(&[completed.clone(), incomplete.clone()]);
+    assert_eq!(fixture.status(ID), InstallationState::Installing);
+    let deleted = [completed.clone(), incomplete.clone(), tombstone.clone()];
+    fixture.journal(&deleted);
+    assert_eq!(fixture.status(ID), InstallationState::Unknown);
+
+    let manifest = fixture.game.join(".egstore/install-1.manifest");
+    fs::remove_file(&manifest).unwrap();
+    assert_eq!(fixture.status(ID), InstallationState::NotInstalled);
+
+    let mut conflicting = incomplete.clone();
+    conflicting["dir"] = json!(fixture.game.join("different-install"));
+    fixture.journal(&[completed.clone(), conflicting, tombstone]);
+    assert_eq!(fixture.status(ID), InstallationState::Unknown);
+
+    fixture.journal(&[&deleted[..], &[incomplete, completed]].concat());
+    fs::write(manifest, b"fixture").unwrap();
+    assert_eq!(fixture.status(ID), InstallationState::Installed);
+}
+
+#[test]
 fn deletion_requires_a_well_formed_earlier_completion() {
     let fixture = Fixture::new();
     fs::remove_file(fixture.game.join(".egstore/install-1.manifest")).unwrap();

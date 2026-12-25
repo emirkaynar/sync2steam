@@ -42,7 +42,6 @@ pub struct BackgroundReview {
     pub steam_root: PathBuf,
     pub schedule: BackgroundSchedule,
     pub eligible_games: usize,
-    expanded: bool,
     scope: Scope,
     executable: PathBuf,
 }
@@ -52,7 +51,7 @@ pub struct BackgroundStatus {
     pub task_name: String,
     pub schedule: Option<BackgroundSchedule>,
     pub summary: Option<BackgroundSummary>,
-    pub expanded: bool,
+    pub legacy_portrait_only: bool,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -215,7 +214,7 @@ struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
-            schema: PORTRAIT_SCHEMA,
+            schema: CUE_SCHEMA,
             revision: 0,
             consent: None,
             cleanup_required: false,
@@ -356,37 +355,13 @@ impl Workspace {
         profile: u32,
         schedule: BackgroundSchedule,
     ) -> Result<BackgroundReview, String> {
-        self.review_background_artwork(settings, profile, schedule, false)
-    }
-
-    pub fn background_cue_review(
-        &self,
-        settings: &Settings,
-        profile: u32,
-        schedule: BackgroundSchedule,
-    ) -> Result<BackgroundReview, String> {
-        self.review_background_artwork(settings, profile, schedule, true)
-    }
-
-    fn review_background_artwork(
-        &self,
-        settings: &Settings,
-        profile: u32,
-        schedule: BackgroundSchedule,
-        expanded: bool,
-    ) -> Result<BackgroundReview, String> {
         if settings.steam_profile != Some(profile) || profile == 0 {
             return Err(
                 "Save the selected Steam profile before reviewing background updates.".into(),
             );
         }
-        if !artwork_enabled(settings, expanded) {
-            return Err(if expanded {
-                "Enable visual cues before reviewing scheduled artwork updates."
-            } else {
-                "Enable grayscale covers before reviewing scheduled cover updates."
-            }
-            .into());
+        if !artwork_enabled(settings, true) {
+            return Err("Enable visual cues before reviewing scheduled artwork updates.".into());
         }
         let scope = Scope::from_sources(settings, profile, Sources::for_settings(settings))?;
         let planner = self.planner(settings, profile)?;
@@ -397,7 +372,7 @@ impl Workspace {
             .background_shortcuts(&planner)?
             .iter()
             .filter(|entry| {
-                (entry.has_owned_portrait || (expanded && installation_check::owns_hero(entry)))
+                (entry.has_owned_portrait || installation_check::owns_hero(entry))
                     && self.background_binding_matches(entry)
             })
             .count();
@@ -408,7 +383,6 @@ impl Workspace {
             steam_root: install.root().to_path_buf(),
             schedule,
             eligible_games,
-            expanded,
             scope,
             executable: background_executable()?,
         })
@@ -490,12 +464,8 @@ impl Workspace {
         scheduler: &impl TaskSchedulerBackend,
     ) -> Result<(), String> {
         self.with_background_policy_lock(|| {
-            let fresh = self.review_background_artwork(
-                &self.settings()?,
-                review.profile,
-                review.schedule,
-                review.expanded,
-            )?;
+            let fresh =
+                self.background_review(&self.settings()?, review.profile, review.schedule)?;
             if fresh.scope != review.scope
                 || fresh.executable != review.executable
                 || fresh.eligible_games != review.eligible_games
@@ -523,11 +493,7 @@ impl Workspace {
                             && consent.schedule.same_windows_schedule(fresh.schedule)
                             && key.match_task(task, consent)
                     });
-            policy.schema = if fresh.expanded {
-                CUE_SCHEMA
-            } else {
-                PORTRAIT_SCHEMA
-            };
+            policy.schema = CUE_SCHEMA;
             policy.revision = policy
                 .revision
                 .checked_add(1)
@@ -643,7 +609,7 @@ impl Workspace {
             task_name: key.name.clone(),
             schedule: policy.consent.as_ref().map(|consent| consent.schedule),
             summary,
-            expanded: policy.consent.is_some() && policy.expanded(),
+            legacy_portrait_only: policy.consent.is_some() && policy.schema == PORTRAIT_SCHEMA,
         })
     }
 

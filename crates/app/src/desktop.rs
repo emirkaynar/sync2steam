@@ -123,8 +123,13 @@ icon_assets!(
 
 pub(crate) struct DesktopAssets;
 
+pub(crate) const BRAND_ASSET: &str = "sync2steam-brand.png";
+
 impl AssetSource for DesktopAssets {
     fn load(&self, path: &str) -> gpui_kit::Result<Option<Cow<'static, [u8]>>> {
+        if path == BRAND_ASSET {
+            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/brand.png"))));
+        }
         match DesktopIcons.load(path)? {
             Some(asset) => Ok(Some(asset)),
             None => Assets.load(path),
@@ -134,6 +139,9 @@ impl AssetSource for DesktopAssets {
     fn list(&self, path: &str) -> gpui_kit::Result<Vec<SharedString>> {
         let mut icons = Assets.list(path)?;
         icons.extend(DesktopIcons.list(path)?);
+        if BRAND_ASSET.starts_with(path) {
+            icons.push(BRAND_ASSET.into());
+        }
         Ok(icons)
     }
 }
@@ -230,6 +238,7 @@ mod tests {
             IconName::Trash,
             IconName::Eye,
             IconName::EyeOff,
+            IconName::Info,
             IconName::Ellipsis,
             IconName::ChevronLeft,
             IconName::ChevronRight,
@@ -238,5 +247,12 @@ mod tests {
             let path = icon.path();
             assert!(DesktopAssets.load(&path).unwrap().is_some(), "{path}");
         }
+    }
+
+    #[test]
+    fn desktop_asset_source_loads_the_about_logo() {
+        let bytes = DesktopAssets.load(BRAND_ASSET).unwrap().unwrap();
+        let logo = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).unwrap();
+        assert_eq!((logo.width(), logo.height()), (256, 256));
     }
 }

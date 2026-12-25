@@ -6,9 +6,7 @@ use gpui_kit::component::{
     WindowExt, button::ButtonVariants, checkbox::Checkbox, dialog::DialogEntrance,
 };
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::{
-    Context, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled, Window, div, px,
-};
+use gpui_kit::{Context, ParentElement, Styled, Window, div, px};
 use sync2steam_core::StoreProductId;
 use sync2steam_steam::{ChangeKind, Installation, PlannedChange};
 
@@ -46,11 +44,6 @@ fn prepare_selected_artwork(
 }
 
 pub(crate) enum ShortcutPrompt {
-    Review {
-        plan: Box<ShortcutSelection>,
-        selection: Selection,
-        session: Option<LiveSteamSession>,
-    },
     Restart {
         plan: Box<ShortcutSelection>,
         selection: Selection,
@@ -383,31 +376,25 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let action = restart_action(
+            plan.has_writes,
             session.is_some(),
             self.settings.ask_before_steam_restart,
             restart_noted,
         );
-        if !plan.has_writes
-            || (action != RestartAction::Confirm
-                && (!plan.blocked.is_empty()
-                    || !plan.warnings.is_empty()
-                    || !plan.collection_groups.is_empty()
-                    || selection
-                        .values()
-                        .any(|intent| matches!(intent, ShortcutIntent::Rename { .. }))))
-        {
-            self.open_shortcut_prompt(
-                ShortcutPrompt::Review {
-                    plan: Box::new(plan),
-                    selection,
-                    session,
-                },
-                window,
-                cx,
-            );
-            return;
-        }
         match action {
+            RestartAction::NoChanges => {
+                if let Some(reason) = plan
+                    .blocked
+                    .values()
+                    .next()
+                    .or_else(|| plan.warnings.first())
+                {
+                    self.error = Some(format!("{PREPARE_APPLY_ERROR}{reason}"));
+                    self.footer.report("Changes still pending", true);
+                } else {
+                    self.footer.report("No Steam changes needed", false);
+                }
+            }
             RestartAction::Confirm => {
                 if let Some(session) = session {
                     self.open_shortcut_prompt(
@@ -702,129 +689,16 @@ impl Desktop {
     }
 
     fn shortcut_prompt_content(&self, cx: &Context<Self>) -> (&'static str, gpui_kit::Div) {
-        let reviewed = match &self.shortcut_prompt {
-            Some(ShortcutPrompt::Review { plan, .. } | ShortcutPrompt::Restart { plan, .. }) => {
-                Some(plan)
-            }
-            _ => None,
-        };
-        let (additions, removals) = reviewed.map_or_else(
-            || self.library.counts(),
-            |plan| {
-                (
-                    plan.changes
-                        .iter()
-                        .filter(|change| change.kind == ChangeKind::Add)
-                        .count(),
-                    plan.changes
-                        .iter()
-                        .filter(|change| change.kind == ChangeKind::Remove)
-                        .count(),
-                )
-            },
-        );
-        let renames: Vec<_> = self
-            .library
-            .selected
-            .iter()
-            .filter_map(|(id, intent)| {
-                if reviewed.is_some_and(|plan| plan.blocked.contains_key(id.as_str())) {
-                    return None;
-                }
-                match intent {
-                    ShortcutIntent::Rename { title, desired, .. } => {
-                        Some(format!("{title} → {desired}"))
-                    }
-                    _ => None,
-                }
-            })
-            .collect();
         let body = div()
             .flex()
             .flex_col()
             .gap_3()
             .px_1()
             .pb_1()
-            .when(additions != 0 || removals != 0, |body| {
-                body.child(format!("{additions} to add · {removals} to remove"))
-            })
-            .when(!renames.is_empty(), |body| {
-                body.child(
-                    div()
-                        .id("review-title-changes")
-                        .max_h(px(180.))
-                        .overflow_y_scroll()
-                        .children(renames.into_iter().map(|title| div().pb_1().child(title))),
-                )
-            })
-            .when_some(reviewed, |body, plan| {
-                let collections = plan.collection_groups.iter().map(|group| {
-                    let mut message = format!(
-                        "{} · {} memberships to add · {} to remove · {} manual members kept",
-                        group.name,
-                        group.added.len(),
-                        group.removed.len(),
-                        group.manual_preserved
-                    );
-                    if group.unresolved != 0 {
-                        message.push_str(&format!(" · {} unresolved", group.unresolved));
-                    }
-                    div().pb_1().child(message)
-                });
-                let blocked = plan.blocked.iter().map(|(id, reason)| {
-                    let title = self
-                        .library
-                        .selected
-                        .iter()
-                        .find_map(|(source, intent)| {
-                            if source.as_str() != id {
-                                return None;
-                            }
-                            match intent {
-                                ShortcutIntent::Remove { title, .. }
-                                | ShortcutIntent::Rename { title, .. } => Some(title.as_str()),
-                                ShortcutIntent::Add => {
-                                    self.snapshot.as_ref().and_then(|snapshot| {
-                                        snapshot
-                                            .products
-                                            .iter()
-                                            .find(|product| product.id == *source)
-                                            .map(|product| product.title.as_str())
-                                    })
-                                }
-                            }
-                        })
-                        .unwrap_or(id);
-                    div().pb_1().child(format!("{title} · Pending. {reason}"))
-                });
-                body.child(
-                    div()
-                        .id("review-collection-and-pending-changes")
-                        .max_h(px(180.))
-                        .overflow_y_scroll()
-                        .children(collections.chain(blocked))
-                        .children(
-                            plan.warnings
-                                .iter()
-                                .map(|message| div().pb_1().child(message.clone())),
-                        ),
-                )
-            })
-            .when(reviewed.is_some() || self.profiles.len() > 1, |body| {
+            .when(self.profiles.len() > 1, |body| {
                 body.child(quiet(self.target_label(), cx))
             });
         let (title, action, body) = match &self.shortcut_prompt {
-            Some(ShortcutPrompt::Review { plan, .. }) if !plan.has_writes => {
-                ("Review Steam changes", "Done", body)
-            }
-            Some(ShortcutPrompt::Review {
-                session: Some(_), ..
-            }) => (
-                "Review Steam changes",
-                "Restart Steam and apply",
-                body.child("Steam will close briefly and reopen when your changes are saved."),
-            ),
-            Some(ShortcutPrompt::Review { .. }) => ("Review Steam changes", "Apply changes", body),
             Some(ShortcutPrompt::Restart { remember, .. }) => (
                 "Restart Steam to apply changes?",
                 "Restart Steam and apply",
@@ -876,17 +750,6 @@ impl Desktop {
                         window.close_dialog(cx);
                         window.focus(&this.apply_focus, cx);
                         match prompt {
-                            Some(ShortcutPrompt::Review {
-                                plan,
-                                selection,
-                                session,
-                            }) => {
-                                if plan.has_writes {
-                                    this.start_shortcut_write(
-                                        *plan, selection, session, false, window, cx,
-                                    );
-                                }
-                            }
                             Some(ShortcutPrompt::Restart {
                                 plan,
                                 selection,
@@ -927,12 +790,16 @@ impl Desktop {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RestartAction {
+    NoChanges,
     Confirm,
     DisplayNotice,
     Apply,
 }
 
-fn restart_action(running: bool, ask: bool, notice_shown: bool) -> RestartAction {
+fn restart_action(has_writes: bool, running: bool, ask: bool, notice_shown: bool) -> RestartAction {
+    if !has_writes {
+        return RestartAction::NoChanges;
+    }
     match (running, ask, notice_shown) {
         (true, true, _) => RestartAction::Confirm,
         (true, false, false) => RestartAction::DisplayNotice,
@@ -994,14 +861,30 @@ mod tests {
 
     #[test]
     fn restart_authorization_depends_on_fresh_process_state_and_user_preference() {
-        assert_eq!(restart_action(false, true, false), RestartAction::Apply);
-        assert_eq!(restart_action(false, false, true), RestartAction::Apply);
-        assert_eq!(restart_action(true, true, false), RestartAction::Confirm);
         assert_eq!(
-            restart_action(true, false, false),
+            restart_action(false, true, true, false),
+            RestartAction::NoChanges
+        );
+        assert_eq!(
+            restart_action(true, false, true, false),
+            RestartAction::Apply
+        );
+        assert_eq!(
+            restart_action(true, false, false, true),
+            RestartAction::Apply
+        );
+        assert_eq!(
+            restart_action(true, true, true, false),
+            RestartAction::Confirm
+        );
+        assert_eq!(
+            restart_action(true, true, false, false),
             RestartAction::DisplayNotice
         );
-        assert_eq!(restart_action(true, false, true), RestartAction::Apply);
+        assert_eq!(
+            restart_action(true, true, false, true),
+            RestartAction::Apply
+        );
     }
 
     #[test]

@@ -4,7 +4,18 @@ use std::path::{Component, Path};
 pub(super) enum Evidence {
     Waiting,
     Complete,
+    CompleteAfterRetry,
     Unsafe,
+}
+
+impl Evidence {
+    pub(super) fn ready(&self, retry_queue_idle: impl FnOnce() -> bool) -> bool {
+        match self {
+            Self::Complete => true,
+            Self::CompleteAfterRetry => retry_queue_idle(),
+            Self::Waiting | Self::Unsafe => false,
+        }
+    }
 }
 
 const PATCH: &str = "LogBuildPatchServices:";
