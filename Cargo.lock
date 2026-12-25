@@ -6222,7 +6222,7 @@ dependencies = [
 
 [[package]]
 name = "sync2steam-app"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -6246,11 +6246,11 @@ dependencies = [
 
 [[package]]
 name = "sync2steam-core"
-version = "0.0.1"
+version = "0.0.2"
 
 [[package]]
 name = "sync2steam-steam"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "cosmic-text",
  "crc32fast",
@@ -6265,7 +6265,7 @@ dependencies = [
 
 [[package]]
 name = "sync2steam-stores"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64 0.23.1",
  "rusqlite",

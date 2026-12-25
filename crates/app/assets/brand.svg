@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Sync2Steam">
+  <defs>
+    <linearGradient id="blueprint" x2=".25" y2="1">
+      <stop stop-color="#1767cb"/>
+      <stop offset="1" stop-color="#083688"/>
+    </linearGradient>
+    <clipPath id="tile">
+      <rect x="12" y="12" width="488" height="488" rx="112"/>
+    </clipPath>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M0 32V0H32" fill="none" stroke="#94dfff" stroke-width="3" opacity=".29"/>
+    </pattern>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect width="512" height="512" fill="url(#blueprint)"/>
+    <rect width="512" height="512" fill="url(#grid)"/>
+    <path d="M64 0V512M448 0V512M0 96H512M0 416H512M256 0V512"
+          fill="none" stroke="#a6e5ff" stroke-width="2" opacity=".35"/>
+    <path d="M52 96H76M64 84V108M436 96H460M448 84V108M52 416H76M64 404V428M436 416H460M448 404V428"
+          fill="none" stroke="#c6edff" stroke-width="3" opacity=".8"/>
+  </g>
+  <g fill="#f6fbff">
+    <path d="M96 276 65 173Q59 151 81 145L158 124V276Z"/>
+    <path d="M416 276 447 173Q453 151 431 145L354 124V276Z"/>
+    <path d="M180 276V111Q180 86 205 86H307Q332 86 332 111V276C307 276 319 326 256 326S205 276 180 276Z"/>
+    <path d="M68 310Q68 298 80 298H164C180 298 179 348 256 348S332 298 348 298H432Q444 298 444 310V380Q444 416 408 416H104Q68 416 68 380Z"/>
+  </g>
+</svg>

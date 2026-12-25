@@ -2,6 +2,15 @@
 
 ## Recorded checks
 
+### 0.0.2 beta candidate · 2026-12-26
+
+- After aligning category headings and linking the developer site and license, all 220 release app tests passed, along with formatting, strict app Clippy and Windows packaging. The minimum-width layout was checked from the shared dimensions only. Native rendering and browser handoff remain unverified.
+
+- Windows x64 MSVC release checks passed with 337 workspace tests and three ignored, plus 125 headless app tests. After the About copy and blueprint refinements, formatting, strict release Clippy, both desktop asset tests and Windows packaging passed. Verified all ten ICO payloads inside the archived executable. Version validation and its three Python tests passed. The native About controls and live clients were not exercised.
+- Before tagging, confirm publication mode. The current [workflow](../../.github/workflows/ci.yml) publishes a regular release for a numeric tag. Require version, Linux and Windows checks on the exact candidate.
+- Upgrade a disposable 0.0.1 installation at the same path. Check shortcut IDs and launch tokens, manual collection members, retained art and legacy portrait-only permissions. Complete recovery with the writing version before testing rollback. Older builds may reject expanded consent or a collection-only recovery journal.
+- On a separately authorized disposable client, exercise mixed Apply with a blocked game, cancellation, Steam restart, recovery and collection persistence after reconnect. Check scheduled refresh and launcher shutdown with expendable saves. Check the Windows icon, keyboard navigation to About, repository and issues destinations, and opening the local logs folder without uploading data.
+
 ### Epic Preview and Galaxy auto-close evidence · 2026-12-25
 
 - A follow-up on Preview `0.139.0+g4a988bb` used the rebuilt dispatcher and reproduced an earlier cloud retry preventing closure even after the launcher emptied its retry queue. The replacement check requires a successful post-exit upload result and a fresh empty `accounts` map. The read-only replay of the latest run waits at 20:27:35 UTC and clears the gate by 20:27:45, using the saved queue rewritten during that session. The fixture covers absent, stale, malformed, unknown and nonempty snapshots, new retry and download activity after exit, and a queue that fills again after a positive read. [Retry queue evidence](../research/stores.md#epic-launcher-preview-on-windows) · [Preview verifier](../../crates/app/src/launch/epic_session/preview_cloud.rs)

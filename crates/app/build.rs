@@ -6,6 +6,7 @@ use std::{
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/brand.ico");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
     {
@@ -23,7 +24,8 @@ fn main() {
             .expect("Windows version part exceeds 65535")
     });
     let resource = format!(
-        r#"1 VERSIONINFO
+        r#"1 ICON "brand.ico"
+1 VERSIONINFO
 FILEVERSION {major},{minor},{patch},0
 PRODUCTVERSION {major},{minor},{patch},0
 FILEOS 0x40004
@@ -48,6 +50,7 @@ END
 "#
     );
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::copy("assets/brand.ico", out_dir.join("brand.ico")).expect("copy Windows app icon");
     fs::write(out_dir.join("version.rc"), resource).expect("write Windows version resource");
     let compiler =
         resource_compiler().expect("install Windows SDK x64 tools or add rc.exe to PATH");

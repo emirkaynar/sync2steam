@@ -1,4 +1,4 @@
-# Sync2Steam
+# <img src="crates/app/assets/brand.svg" width="42" align="center" alt=""> Sync2Steam
 
 Sync2Steam is an early-stage, open-source project to bring games from other PC stores into Steam - including installed & **uninstalled** titles. The idea is simple: use Steam as your library, without keeping another library manager running.
 

@@ -3,7 +3,7 @@ use std::{
     fmt::{self, Display, Formatter},
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use chrono::Utc;
@@ -373,6 +373,16 @@ pub(crate) fn failure_reason(message: &str) -> &'static str {
 
 impl Workspace {
     #[cfg(all(windows, feature = "desktop"))]
+    pub(crate) fn diagnostics_directory(&self) -> Result<PathBuf, String> {
+        let directory = log_directory(&self.root);
+        state::safe_path(&directory).map_err(|_| "The logs folder is unavailable.")?;
+        if !directory.is_dir() {
+            return Err("The logs folder is unavailable.".into());
+        }
+        Ok(directory)
+    }
+
+    #[cfg(all(windows, feature = "desktop"))]
     pub(crate) fn log_io_failure(&self, stage: &'static str, error: &io::Error) {
         let reason = error
             .get_ref()
@@ -412,8 +422,12 @@ impl Workspace {
     }
 }
 
+fn log_directory(root: &Path) -> PathBuf {
+    root.join("logs")
+}
+
 fn append(root: &Path, line: &[u8], limit: u64) -> io::Result<()> {
-    let directory = root.join("logs");
+    let directory = log_directory(root);
     let lock_path = directory.join("write.lock");
     state::safe_path(&lock_path)?;
     fs::create_dir_all(&directory)?;
@@ -485,6 +499,23 @@ fn single_link(_: &File) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(windows, feature = "desktop"))]
+    #[test]
+    fn diagnostics_directory_matches_the_active_log_location() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = Workspace {
+            root: root.path().to_owned(),
+        };
+
+        assert!(workspace.diagnostics_directory().is_err());
+        append(root.path(), b"synthetic log entry\n", LOG_LIMIT).unwrap();
+        let directory = workspace.diagnostics_directory().unwrap();
+        assert_eq!(
+            fs::read(directory.join("sync2steam.log")).unwrap(),
+            b"synthetic log entry\n"
+        );
+    }
 
     #[test]
     fn operation_diagnostics_explain_known_failures_and_never_echo_input() {

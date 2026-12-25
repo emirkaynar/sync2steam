@@ -11,13 +11,14 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     Context, Div, InteractiveElement, IntoElement, ParentElement, PathPromptOptions, Role,
-    StatefulInteractiveElement, Styled, Toggled, Window, div, point, px,
+    StatefulInteractiveElement, Styled, Toggled, Window, div, img, point, px,
 };
 
 use super::{Appearance, Settings, WindowMaterial, cover_size::CoverSizeSlider};
 use crate::library::session::{Scan, clear_destination};
 
 use crate::desktop::{
+    BRAND_ASSET,
     appearance::Palette,
     controls::{button, switch_control},
     design::{CONTROL, GAP, INSET, PILL, RADIUS, Tokens, ring},
@@ -33,10 +34,11 @@ pub(crate) enum Category {
     Stores,
     Background,
     Advanced,
+    About,
 }
 
 impl Category {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Steam,
         Self::Stores,
@@ -44,6 +46,7 @@ impl Category {
         Self::VisualCues,
         Self::Background,
         Self::Advanced,
+        Self::About,
     ];
 
     fn name(self) -> &'static str {
@@ -55,6 +58,7 @@ impl Category {
             Self::Stores => "Stores",
             Self::Background => "Background updates",
             Self::Advanced => "Advanced",
+            Self::About => "About",
         }
     }
 
@@ -68,11 +72,97 @@ impl Category {
             Self::Stores => IconName::Inbox,
             Self::Background => IconName::RefreshCw,
             Self::Advanced => IconName::FolderOpen,
+            Self::About => IconName::Info,
         }
     }
 }
 
 impl Desktop {
+    fn render_about(&self, cx: &Context<Self>) -> Div {
+        let link = |id: &'static str, label: &'static str, url: &'static str| {
+            button(id, cx)
+                .label(label)
+                .disabled(self.is_busy())
+                .on_click(move |_, _, cx| cx.open_url(url))
+        };
+        let open_logs = button("about-open-logs", cx)
+            .label("Open logs folder")
+            .disabled(self.is_busy() || self.workspace.is_none() || !cfg!(windows));
+        #[cfg(windows)]
+        let open_logs = open_logs.on_click(cx.listener(|this, _, window, cx| {
+            let Some(workspace) = this.workspace() else {
+                return;
+            };
+            this.job(
+                "Opening logs folder…",
+                move || crate::platform::open_directory(&workspace.diagnostics_directory()?),
+                |this, result, _, _| {
+                    this.accept(result);
+                },
+                window,
+                cx,
+            );
+        }));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(GAP))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(GAP))
+                    .child(img(BRAND_ASSET).size(px(64.)).flex_shrink_0())
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_xl().font_semibold().child("Sync2Steam"))
+                            .child(quiet(concat!("Version ", env!("CARGO_PKG_VERSION")), cx)),
+                    ),
+            )
+            .child(
+                setting_group("Project", cx)
+                    .child(setting_row(
+                        "Developer · Emir Kaynar",
+                        link(
+                            "about-developer",
+                            "emirkaynar.com",
+                            "https://emirkaynar.com",
+                        ),
+                    ))
+                    .child(setting_row(
+                        "Source code",
+                        link(
+                            "about-repository",
+                            "GitHub repository",
+                            "https://github.com/emirkaynar/sync2steam",
+                        ),
+                    ))
+                    .child(setting_row(
+                        "Issues",
+                        link(
+                            "about-issues",
+                            "GitHub issues",
+                            "https://github.com/emirkaynar/sync2steam/issues",
+                        ),
+                    ))
+                    .child(setting_row(
+                        "License",
+                        link(
+                            "about-license",
+                            concat!(env!("CARGO_PKG_LICENSE"), " license"),
+                            "https://github.com/emirkaynar/sync2steam/blob/master/LICENSE",
+                        ),
+                    )),
+            )
+            .child(
+                setting_group("Diagnostics", cx).child(setting_row("Application logs", open_logs)),
+            )
+    }
+
     pub(crate) fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.switch_page(Page::Library, window, cx);
     }
@@ -643,6 +733,7 @@ impl Desktop {
                     .child(quiet("Applies when Sync2Steam opens Galaxy from Steam and can confirm sync and downloads are finished.", cx))),
             Category::Background => self.background_settings(appearance_disabled, cx),
             Category::Advanced => self.render_advanced_settings(appearance_disabled, disabled, cx),
+            Category::About => self.render_about(cx),
         };
 
         div()
@@ -672,7 +763,7 @@ impl Desktop {
                                     .role(Role::Heading)
                                     .aria_level(2)
                                     .aria_label(self.category.name())
-                                    .px_1()
+                                    .px(px(INSET))
                                     .text_xl()
                                     .font_semibold()
                                     .child(self.category.name()),
