@@ -203,6 +203,7 @@ impl Fixture {
                 true,
                 || true,
                 |_| Sources {
+                    xbox_enabled: false,
                     epic: epic.clone(),
                     gog: Some(gog_source::PortraitSource::fixture(root.to_path_buf())),
                 },
@@ -470,6 +471,7 @@ fn lock_preference_defers_checks_and_fences_a_lock_during_apply() {
                 true,
                 || unlocked.get(),
                 |settings| Sources {
+                    xbox_enabled: false,
                     epic: EpicSource::for_settings(settings),
                     gog: None,
                 },

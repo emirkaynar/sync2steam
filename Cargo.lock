@@ -6268,11 +6268,14 @@ name = "sync2steam-stores"
 version = "0.0.2"
 dependencies = [
  "base64 0.23.1",
+ "chrono",
+ "roxmltree 0.21.3",
  "rusqlite",
  "serde",
  "serde_json",
  "sync2steam-core",
  "tempfile",
+ "windows 0.62.2",
  "windows-sys 0.101.0",
 ]
 

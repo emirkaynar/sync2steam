@@ -129,6 +129,7 @@ fn scan_fixture(profile: u32, store_count: u8, title_count: Option<usize>) -> Sc
                     artwork: Default::default(),
                     clean_artwork_digests: Default::default(),
                     source_id: id.to_string(),
+                    title_matches_ledger: true,
                     title: title.clone(),
                     app_id: 100 + index as u32,
                     status: InstallStatus::Installed,

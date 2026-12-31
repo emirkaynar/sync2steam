@@ -15,6 +15,7 @@ impl Workspace {
     ) -> Result<Product, String> {
         let products = match id.store() {
             "epic" => self.scan(settings).products,
+            "xbox" if settings.xbox_enabled => self.scan_xbox(settings).products,
             "gog" => crate::gog_source::scan().products,
             _ => return Err("Unsupported store product.".into()),
         };
@@ -22,6 +23,17 @@ impl Workspace {
             .into_iter()
             .find(|product| &product.id == id)
             .ok_or_else(|| "Choose a product ID from the current library.".into())
+    }
+
+    pub(crate) fn scan_xbox(&self, settings: &Settings) -> sync2steam_stores::xbox::XboxSnapshot {
+        let snapshot = crate::xbox::library(settings);
+        self.log_library_scan(
+            "Xbox",
+            &snapshot.products,
+            snapshot.warnings.len(),
+            snapshot.warnings.clone(),
+        );
+        snapshot
     }
 
     pub fn scan(&self, settings: &Settings) -> EpicSnapshot {

@@ -100,6 +100,7 @@ impl Desktop {
                     .absolute()
                     .bottom(px(BADGE_INSET))
                     .left(px(BADGE_INSET))
+                    .right(px(BADGE_INSET))
                     .child(self.store_label(game, cx)),
             );
 

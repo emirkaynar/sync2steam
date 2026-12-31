@@ -178,7 +178,7 @@ impl Desktop {
             true,
         );
         let group = setting_group("Scheduled checks", cx).child(quiet(
-            "Allow Sync2Steam to refresh visual cues on existing managed portraits and heroes for the selected Steam profile using local Epic and GOG installation data. Checks can run while Sync2Steam is closed.",
+            "Allow Sync2Steam to refresh visual cues on existing managed portraits and heroes for the selected Steam profile using local Epic, GOG and enabled Xbox installation data. Checks can run while Sync2Steam is closed.",
             cx,
         ));
         let has_schedule = matches!(

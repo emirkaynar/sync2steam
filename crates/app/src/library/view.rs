@@ -203,7 +203,7 @@ impl Desktop {
             .library
             .managed
             .as_ref()
-            .is_some_and(|managed| managed.contains_key(&link.other))
+            .is_some_and(|managed| link.alternates().any(|id| managed.contains_key(id)))
             || !self.snapshot.as_ref().is_some_and(|snapshot| {
                 snapshot
                     .products
@@ -699,9 +699,8 @@ impl Desktop {
         let id = game.id.clone();
         let stores = self
             .library
-            .displayed_stores(&id)
+            .displayed_stores(game)
             .into_iter()
-            .flatten()
             .map(store_name)
             .collect::<Vec<_>>()
             .join(" and ");
@@ -1174,8 +1173,7 @@ impl Desktop {
 }
 
 pub(crate) fn store_name(store: &str) -> &str {
-    super::stores::STORES
-        .iter()
+    super::stores::badge_stores()
         .find(|entry| entry.key == store)
         .map_or(store, |entry| entry.name)
 }

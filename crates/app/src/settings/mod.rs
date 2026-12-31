@@ -91,6 +91,8 @@ pub struct Settings {
     pub ask_before_steam_restart: bool,
     pub close_epic_after_game: bool,
     pub close_galaxy_after_game: bool,
+    pub xbox_enabled: bool,
+    pub xbox_game_pass_enabled: bool,
 }
 
 impl Default for Settings {
@@ -115,11 +117,17 @@ impl Default for Settings {
             ask_before_steam_restart: true,
             close_epic_after_game: false,
             close_galaxy_after_game: false,
+            xbox_enabled: false,
+            xbox_game_pass_enabled: true,
         }
     }
 }
 
 impl Settings {
+    pub(crate) fn include_game_pass(&self) -> bool {
+        self.xbox_enabled && self.xbox_game_pass_enabled
+    }
+
     fn discover() -> Self {
         Self {
             epic_manifests: Self::default_epic_manifests(),
@@ -208,6 +216,22 @@ mod tests {
         assert_eq!(settings.cover_size.preferred_width(), 152.);
         assert!(!settings.visual_cues.portrait.status);
         assert!(!settings.visual_cues.hero.stores);
+        assert!(!settings.xbox_enabled);
+    }
+
+    #[test]
+    fn xbox_opt_in_round_trips() {
+        let mut enabled: Settings = serde_json::from_str(r#"{"xbox_enabled":true}"#).unwrap();
+        assert!(enabled.include_game_pass());
+        enabled.xbox_enabled = false;
+        assert!(!enabled.include_game_pass());
+        enabled.xbox_enabled = true;
+        assert!(enabled.include_game_pass());
+        enabled.xbox_game_pass_enabled = false;
+        let json = serde_json::to_string(&enabled).unwrap();
+        let saved = serde_json::from_str::<Settings>(&json).unwrap();
+        assert!(saved.xbox_enabled);
+        assert!(!saved.include_game_pass());
     }
 
     #[test]

@@ -61,6 +61,14 @@ impl CollectionPreferences {
         intent
     }
 
+    pub(crate) fn enabled_store_names(&self, settings: &Settings) -> BTreeMap<String, String> {
+        let mut names = self.store_names();
+        if !settings.xbox_enabled {
+            names.remove("xbox");
+        }
+        names
+    }
+
     pub(crate) fn store_names(&self) -> BTreeMap<String, String> {
         let mut names = STORES
             .iter()
@@ -96,7 +104,7 @@ impl Workspace {
         prefs: &CollectionPreferences,
     ) -> Result<(), String> {
         let mut names = BTreeSet::new();
-        let stores = prefs.store_names();
+        let stores = prefs.enabled_store_names(settings);
         for name in stores.values().chain(std::iter::once(&prefs.aggregate)) {
             if name.trim().is_empty()
                 || name.trim() != name

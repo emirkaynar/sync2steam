@@ -59,6 +59,14 @@ impl TitleSettings {
 }
 #[cfg(any(test, all(feature = "desktop", any(windows, target_arch = "wasm32"))))]
 impl TitleSettings {
+    fn cleanup(&self, id: &StoreProductId, original: &str) -> Option<String> {
+        if self.names.contains_key(id.as_str()) || self.pending.contains_key(id.as_str()) {
+            return None;
+        }
+        let cleaned = crate::title::presentation(id, original);
+        (cleaned != original && validate(&cleaned).is_ok()).then_some(cleaned)
+    }
+
     fn edit(
         &mut self,
         id: &StoreProductId,
@@ -214,6 +222,19 @@ impl Workspace {
     }
 
     #[cfg(all(feature = "desktop", windows))]
+    pub(crate) fn title_cleanup_matches(
+        &self,
+        settings: &Settings,
+        profile: u32,
+        id: &StoreProductId,
+        original: &str,
+        desired: &str,
+    ) -> Result<bool, String> {
+        let saved = self.title_settings(settings, profile)?;
+        Ok(saved.cleanup(id, original).as_deref() == Some(desired))
+    }
+
+    #[cfg(all(feature = "desktop", windows))]
     pub(crate) fn finish_title_renames(
         &self,
         settings: &Settings,
@@ -251,10 +272,13 @@ mod desktop {
             library
                 .selected
                 .retain(|_, intent| !matches!(intent, ShortcutIntent::Rename { .. }));
-            if !titles.pending.is_empty()
-                && library.managed.is_some()
+            if library.managed.is_some()
                 && let Some(snapshot) = &self.snapshot
             {
+                let dismissed = library
+                    .destination
+                    .as_ref()
+                    .and_then(|target| library.dismissed_title_cleanups.get(target));
                 let bindings = self
                     .managed
                     .iter()
@@ -262,18 +286,29 @@ mod desktop {
                     .collect::<BTreeMap<_, _>>();
                 for product in &snapshot.products {
                     let id = &product.id;
-                    let Some(p) = titles.pending.get(id.as_str()) else {
-                        continue;
-                    };
                     let Some(b) = bindings.get(id.as_str()) else {
                         continue;
                     };
-                    if b.title != p.original
-                        || !p.matches(b)
-                        || library.display_title(product) != p.desired
+                    let saved = titles.names.get(id.as_str()).cloned();
+                    let (desired, cleanup) = if let Some(p) = titles.pending.get(id.as_str()) {
+                        let default = crate::title::presentation(id, &product.title);
+                        let title_matches = saved.as_deref().map_or_else(
+                            || p.desired == default || p.desired == product.title,
+                            |saved| p.desired == saved,
+                        );
+                        if b.title != p.original || !p.matches(b) || !title_matches {
+                            continue;
+                        }
+                        (p.desired.clone(), false)
+                    } else if b.title_matches_ledger
+                        && b.title == product.title
+                        && !dismissed.is_some_and(|ids| ids.contains(id))
+                        && let Some(desired) = titles.cleanup(id, &product.title)
                     {
+                        (desired, true)
+                    } else {
                         continue;
-                    }
+                    };
                     library
                         .selected
                         .entry(id.clone())
@@ -282,9 +317,9 @@ mod desktop {
                             token: b.token.clone(),
                             title: b.title.clone(),
                             dispatcher: b.dispatcher.clone(),
-                            desired: p.desired.clone(),
-                            previous: p.previous.clone(),
-                            saved: titles.names.get(id.as_str()).cloned(),
+                            desired,
+                            saved,
+                            cleanup,
                         });
                 }
             }
@@ -346,7 +381,8 @@ mod desktop {
             }
             let mut next = self.library.title_settings.clone();
             let binding = self.managed.iter().find(|b| b.source_id == id.as_str());
-            next.edit(id, &product.title, title, binding)?;
+            let source = crate::title::presentation(id, &product.title);
+            next.edit(id, &source, title, binding)?;
             self.commit_titles(next, cx)
         }
 
@@ -356,15 +392,29 @@ mod desktop {
             cx: &mut Context<Self>,
         ) -> Result<(), String> {
             let mut next = self.library.title_settings.clone();
+            let mut dismissed = Vec::new();
             for id in ids {
-                if matches!(
-                    self.library.selected.get(id),
-                    Some(ShortcutIntent::Rename { .. } | ShortcutIntent::Remove { .. })
-                ) {
-                    next.undo(id);
+                match self.library.selected.get(id) {
+                    Some(ShortcutIntent::Rename { cleanup: true, .. }) => {
+                        dismissed.push(id.clone());
+                    }
+                    Some(ShortcutIntent::Rename { .. } | ShortcutIntent::Remove { .. }) => {
+                        next.undo(id);
+                    }
+                    _ => {}
                 }
             }
-            self.commit_titles(next, cx)
+            self.commit_titles(next, cx)?;
+            if !dismissed.is_empty()
+                && let Some(target) = &self.library.destination
+            {
+                self.library
+                    .dismissed_title_cleanups
+                    .entry(target.clone())
+                    .or_default()
+                    .extend(dismissed);
+            }
+            Ok(())
         }
     }
 }
@@ -373,6 +423,38 @@ mod desktop {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn cleanup_preserves_explicit_titles_and_pending_edits() {
+        let id = StoreProductId::new("gog", "12345").unwrap();
+        let original = "My Game™";
+        let mut titles = TitleSettings::default();
+        assert_eq!(titles.cleanup(&id, original).as_deref(), Some("My Game"));
+        assert!(titles.cleanup(&id, "My Game").is_none());
+
+        titles
+            .edit(&id, "My Game", Some(original.into()), None)
+            .unwrap();
+        assert!(titles.cleanup(&id, original).is_none());
+
+        let binding = ManagedShortcut {
+            artwork: Default::default(),
+            clean_artwork_digests: Default::default(),
+            source_id: id.to_string(),
+            title: original.into(),
+            title_matches_ledger: true,
+            app_id: 77,
+            token: "fixture".into(),
+            dispatcher: "test.exe".into(),
+            status: sync2steam_steam::InstallStatus::Unknown,
+            grayscale_portrait: false,
+            has_owned_portrait: false,
+        };
+        titles.edit(&id, "My Game", None, Some(&binding)).unwrap();
+        assert!(titles.names.is_empty());
+        assert!(titles.cleanup(&id, original).is_none());
+    }
+
     #[test]
     fn profile_titles_survive_restart_and_undo_and_reject_stale_writers() {
         let roots =
@@ -409,6 +491,7 @@ mod tests {
             clean_artwork_digests: Default::default(),
             source_id: id.to_string(),
             title: "Alias".into(),
+            title_matches_ledger: true,
             app_id: 77,
             token: "fixture".into(),
             dispatcher: "test.exe".into(),

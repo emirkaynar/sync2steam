@@ -32,6 +32,7 @@ pub(crate) enum Event {
         total: usize,
         additions: usize,
         removals: usize,
+        xbox: usize,
         gog: usize,
         epic: usize,
     },
@@ -112,11 +113,12 @@ impl Display for Event {
                 total,
                 additions,
                 removals,
+                xbox,
                 gog,
                 epic,
             } => write!(
                 f,
-                "Apply batch {index}/{total} | add={additions} remove={removals} GOG={gog} Epic={epic}"
+                "Apply batch {index}/{total} | add={additions} remove={removals} GOG={gog} Epic={epic} Xbox={xbox}"
             ),
             #[cfg(all(windows, feature = "desktop"))]
             Self::ArtworkPublication {

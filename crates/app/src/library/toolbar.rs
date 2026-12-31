@@ -19,6 +19,7 @@ use crate::desktop::{
 
 use super::{
     model::{ActiveFilter, show_store_filter},
+    stores::GAME_PASS,
     view::store_name,
 };
 
@@ -114,6 +115,17 @@ impl Toolbar {
 }
 
 impl Desktop {
+    fn store_choice_count(&self) -> usize {
+        let connected = self.toolbar.stores.len();
+        if self.settings.xbox_enabled {
+            connected
+                + usize::from(self.settings.include_game_pass())
+                + usize::from(!self.toolbar.stores.contains("xbox"))
+        } else {
+            connected
+        }
+    }
+
     pub(crate) fn render_library_controls(
         &mut self,
         window: &mut Window,
@@ -121,7 +133,7 @@ impl Desktop {
     ) -> impl IntoElement {
         let tokens = Tokens::read(cx);
         let palette = Palette::read(cx);
-        let active_filters = self.library.active_filters(self.toolbar.stores.len());
+        let active_filters = self.library.active_filters(self.store_choice_count());
         self.toolbar.sync_chips(active_filters, window, cx);
 
         let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
@@ -277,7 +289,7 @@ impl Desktop {
                     .enumerate()
                     .map(|(index, (filter, focus))| {
                         let title = match filter {
-                            ActiveFilter::Store(store) => store_name(store),
+                            ActiveFilter::Store(store) => store_filter_name(store),
                             ActiveFilter::Installation(value) => value.name(),
                             ActiveFilter::InSteam(value) => value.name(),
                         };
@@ -365,6 +377,14 @@ impl Desktop {
                 this.change_view(grid, window, cx);
             }));
         hint_for(button, focus, label, cx)
+    }
+}
+
+fn store_filter_name(store: &str) -> &str {
+    if store == GAME_PASS.key {
+        "Xbox Game Pass"
+    } else {
+        store_name(store)
     }
 }
 

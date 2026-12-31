@@ -297,6 +297,7 @@ impl ManagedProfile {
         let ledger_data = transaction::read(self, &Target::Ledger)?;
         let mut ledger = self.ledger(ledger_data.as_ref())?;
         let mut removed = false;
+        let mut verified_titles = BTreeSet::new();
         if verify || !ledger.entries.is_empty() {
             let shortcuts = transaction::read(self, &Target::Shortcuts)?;
             let document = Document::read(shortcuts.as_ref().map(|file| file.bytes.as_ref()))?;
@@ -308,8 +309,11 @@ impl ManagedProfile {
             for (source, binding) in &mut ledger.entries {
                 match index.resolve(binding) {
                     Resolution::Verified(position) => {
-                        binding.title =
-                            shortcuts::title(document.records[position].fields()?)?.into();
+                        let title = shortcuts::title(document.records[position].fields()?)?;
+                        if title == binding.title {
+                            verified_titles.insert(source.clone());
+                        }
+                        binding.title = title.into();
                     }
                     resolution if verify => {
                         resolution.position()?;
@@ -359,6 +363,7 @@ impl ManagedProfile {
                     })
                     .collect(),
                 has_owned_portrait: binding.art.contains_key(&ArtworkSlot::Portrait),
+                title_matches_ledger: verified_titles.contains(&source_id),
                 source_id,
                 title: binding.title,
                 app_id: binding.app_id,

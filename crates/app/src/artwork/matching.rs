@@ -1,6 +1,6 @@
 use std::{borrow::Cow, collections::BTreeSet};
 
-use crate::title::{clean_title, numeral_forms};
+use crate::title::{clean_title, numeral_forms, presentation, without_marks};
 use sync2steam_core::StoreProductId;
 
 use super::{
@@ -10,28 +10,6 @@ use super::{
 };
 
 const MAX_TITLE_QUERIES: usize = 4;
-pub(super) fn match_title(
-    transport: &impl Transport,
-    key: &str,
-    title: &str,
-) -> Result<Option<u32>, String> {
-    let title = title.trim();
-    if !display_text(title, 200) {
-        return Ok(None);
-    }
-    let query = clean_title(title);
-    if !display_text(&query, 200) {
-        return Ok(None);
-    }
-    let target = numeral_forms(title, &query).0;
-    let matches = search_results(transport, key, &query)?
-        .into_iter()
-        .filter(|game| numeral_forms(&game.name, &clean_title(&game.name)).0 == target)
-        .map(|game| game.id)
-        .collect();
-    Ok(unique(&matches))
-}
-
 pub(super) fn match_game(
     transport: &impl Transport,
     key: &str,
@@ -43,61 +21,88 @@ pub(super) fn match_game(
     {
         return Ok(Some(game));
     }
+    match_title(transport, key, id, title)
+}
+
+pub(super) fn match_title(
+    transport: &impl Transport,
+    key: &str,
+    id: &StoreProductId,
+    title: &str,
+) -> Result<Option<u32>, String> {
     let title = title.trim();
-    if !display_text(title, 200) || title.contains(['/', '\\']) || matches!(title, "." | "..") {
+    if !valid_query(title) {
         return Ok(None);
     }
     let exact = exact_title(title);
-    let raw = search_results(transport, key, title)?;
-    let exact_matches: BTreeSet<_> = raw
-        .iter()
-        .filter(|game| exact_title(&game.name) == exact)
-        .map(|game| game.id)
-        .collect();
-    if !exact_matches.is_empty() {
-        return Ok(unique(&exact_matches));
-    }
+    let presented = presentation(id, title);
+    let presented_exact = exact_title(&presented);
+    let clean = clean_title(&presented);
+    let joined = joined_hyphens(&presented);
+    let joined_clean = clean_title(&joined);
+    let (arabic, roman) = numeral_forms(&presented, &clean);
+    let joined_arabic = numeral_forms(&joined, &joined_clean).0;
 
-    let clean = clean_title(title);
-    let (arabic, roman) = numeral_forms(title, &clean);
-    if arabic.is_empty() {
-        return Ok(None);
-    }
-    let joined = joined_hyphens(title);
-    let joined_key = numeral_forms(&joined, &clean_title(&joined)).0;
-    let mut matches = BTreeSet::new();
-    let mut collect = |games: Vec<super::ArtworkMatch>| {
-        for game in games {
-            let clean = clean_title(&game.name);
-            let direct = numeral_forms(&game.name, &clean).0;
-            let joined = joined_hyphens(&game.name);
-            let equal = |key: &str| key == arabic || key == joined_key;
-            if equal(&direct)
-                || (joined != game.name && equal(&numeral_forms(&joined, &clean_title(&joined)).0))
-            {
-                matches.insert(game.id);
-            }
-        }
-    };
-    collect(raw);
-
-    // A shorter query can retrieve a candidate omitted by autocomplete. Compare
-    // its entire title, including the subtitle, edition and release year.
-    let prefix = title
+    // Shorter queries can retrieve a candidate omitted by autocomplete.
+    // Matching below always checks the entire candidate title.
+    let prefix = presented
         .split_once([':', '–', '—'])
         .map(|(prefix, _)| clean_title(prefix))
         .or_else(|| clean.rsplit_once(' ').map(|(prefix, _)| prefix.to_owned()))
         .filter(|prefix| prefix.chars().count() >= 4)
         .unwrap_or_default();
-    let mut queried = BTreeSet::from([exact]);
-    for query in [arabic.clone(), roman, joined_key.clone(), clean, prefix]
-        .into_iter()
-        .filter(|query| display_text(query, 200) && queried.insert(exact_title(query)))
-        .take(MAX_TITLE_QUERIES - 1)
+    let mut queried = BTreeSet::new();
+    let mut matches: [BTreeSet<u32>; 4] = std::array::from_fn(|_| BTreeSet::new());
+    for query in [
+        title,
+        &presented,
+        &arabic,
+        &roman,
+        &joined_clean,
+        &clean,
+        &prefix,
+    ]
+    .into_iter()
+    .filter(|query| valid_query(query) && queried.insert(exact_title(query)))
+    .take(MAX_TITLE_QUERIES)
     {
-        collect(search_results(transport, key, &query)?);
+        for game in search_results(transport, key, query)? {
+            if exact_title(&game.name) == exact {
+                matches[0].insert(game.id);
+                continue;
+            }
+            let marked = without_marks(&game.name);
+            if exact_title(&marked) == presented_exact {
+                matches[1].insert(game.id);
+                continue;
+            }
+            let joined_game = joined_hyphens(&marked);
+            for name in [&*marked, &*joined_game] {
+                let candidate = clean_title(name);
+                if !candidate.is_empty() && (candidate == clean || candidate == joined_clean) {
+                    matches[2].insert(game.id);
+                } else {
+                    let candidate_arabic = numeral_forms(name, &candidate).0;
+                    if !candidate_arabic.is_empty()
+                        && (candidate_arabic == arabic || candidate_arabic == joined_arabic)
+                    {
+                        matches[3].insert(game.id);
+                    }
+                }
+            }
+        }
+        if !matches[0].is_empty() {
+            return Ok(unique(&matches[0]));
+        }
+        if exact_title(query) == presented_exact && !matches[1].is_empty() {
+            return Ok(unique(&matches[1]));
+        }
     }
-    Ok(unique(&matches))
+    Ok(matches.iter().find(|ids| !ids.is_empty()).and_then(unique))
+}
+
+fn valid_query(query: &str) -> bool {
+    display_text(query, 200) && !query.contains(['/', '\\']) && !matches!(query, "." | "..")
 }
 
 fn unique(matches: &BTreeSet<u32>) -> Option<u32> {
@@ -137,65 +142,168 @@ mod tests {
     use super::super::{Request, Response};
     use super::*;
 
-    struct OneAutocomplete {
-        path: &'static str,
-        rows: &'static str,
-        calls: std::cell::Cell<usize>,
+    struct Autocomplete<'a> {
+        query: &'a str,
+        rows: &'a str,
+        paths: std::cell::RefCell<Vec<String>>,
     }
 
-    impl Transport for OneAutocomplete {
+    impl Transport for Autocomplete<'_> {
         fn get(&self, request: Request<'_>) -> Result<Response, String> {
-            assert_eq!(request.path, self.path);
             assert_eq!(request.key, Some("fixture-key"));
-            assert_eq!(self.calls.replace(self.calls.get() + 1), 0);
+            assert!(request.path.starts_with("/api/v2/search/autocomplete/"));
+            assert!(!self.paths.borrow().contains(&request.path));
+            let rows = if request.path == self.query {
+                self.rows
+            } else {
+                "[]"
+            };
+            self.paths.borrow_mut().push(request.path);
             Ok(Response {
                 status: 200,
                 content_type: Some("application/json".into()),
                 retry_after: None,
-                body: format!(r#"{{"success":true,"data":{}}}"#, self.rows).into_bytes(),
+                body: format!(r#"{{"success":true,"data":{rows}}}"#).into_bytes(),
             })
         }
     }
 
+    fn check_title(store: &str, title: &str, query: &str, rows: &str, expected: Option<u32>) {
+        let id = StoreProductId::new(store, "ABCD12345678").unwrap();
+        let encoded = url::form_urlencoded::byte_serialize(query.as_bytes())
+            .collect::<String>()
+            .replace('+', "%20");
+        let path = format!("/api/v2/search/autocomplete/{encoded}");
+        let transport = Autocomplete {
+            query: &path,
+            rows,
+            paths: Default::default(),
+        };
+        assert_eq!(
+            match_title(&transport, "fixture-key", &id, title),
+            Ok(expected),
+            "{title}"
+        );
+        assert!(transport.paths.borrow().contains(&path), "{title}");
+        assert!(
+            transport.paths.borrow().len() <= MAX_TITLE_QUERIES,
+            "{title}"
+        );
+    }
+
     #[test]
-    fn fallback_searches_one_full_normalized_title() {
-        let transport = OneAutocomplete {
-            path: "/api/v2/search/autocomplete/lego%20builders%20journey%202%202021%20goty",
-            rows: r#"[
+    fn fallback_checks_the_full_title_and_edition() {
+        check_title(
+            "epic",
+            "LEGO? Builder's Journey 2 (2021) Game of the Year Edition",
+            "lego builders journey 2 2021 goty",
+            r#"[
                 {"id":1,"name":"LEGO® Builder’s Journey 2 (2022) GOTY"},
                 {"id":2,"name":"LEGO® Builder’s Journey II (2021) Game of the Year Edition"},
                 {"id":3,"name":"LEGO® Builder’s Journey 2 (2021) Deluxe"}
             ]"#,
-            calls: std::cell::Cell::new(0),
-        };
-        assert_eq!(
-            match_title(
-                &transport,
-                "fixture-key",
-                "LEGO? Builder's Journey 2 (2021) Game of the Year Edition",
-            ),
-            Ok(Some(2))
+            Some(2),
         );
-        assert_eq!(transport.calls.get(), 1);
-    }
-
-    #[test]
-    fn fallback_declines_ambiguous_matches_and_different_editions() {
         for rows in [
             r#"[{"id":1,"name":"Apex Legends™"},{"id":2,"name":"Apex Legends"}]"#,
             r#"[{"id":1,"name":"Apex Legends Remastered"}]"#,
         ] {
-            let transport = OneAutocomplete {
-                path: "/api/v2/search/autocomplete/apex%20legends",
-                rows,
-                calls: std::cell::Cell::new(0),
-            };
-            assert_eq!(
-                match_title(&transport, "fixture-key", "Apex Legends?"),
-                Ok(None)
-            );
-            assert_eq!(transport.calls.get(), 1);
+            check_title("epic", "Apex Legends?", "apex legends", rows, None);
         }
+    }
+
+    #[test]
+    fn fallback_searches_platform_free_xbox_titles_without_dropping_editions() {
+        for (title, query, other) in [
+            ("Fallout 76 (PC)", "Fallout 76", "Fallout"),
+            (
+                "Wolfenstein: The New Order (PC)",
+                "Wolfenstein: The New Order",
+                "Wolfenstein: The Old Blood",
+            ),
+            (
+                "Wolfenstein: The Old Blood (PC)",
+                "Wolfenstein: The Old Blood",
+                "Wolfenstein: The New Order",
+            ),
+            (
+                "Wolfenstein II: The New Colossus (PC)",
+                "Wolfenstein II: The New Colossus",
+                "Wolfenstein II: The New Colossus Deluxe",
+            ),
+            (
+                "Wolfenstein: Youngblood (PC)",
+                "Wolfenstein: Youngblood",
+                "Wolfenstein: Youngblood Deluxe",
+            ),
+            ("Minecraft for Windows", "Minecraft", "Minecraft Preview"),
+            (
+                "Minecraft Preview for Windows",
+                "Minecraft Preview",
+                "Minecraft",
+            ),
+            (
+                "Minecraft Legends - Windows",
+                "Minecraft Legends",
+                "Minecraft Legends Deluxe",
+            ),
+        ] {
+            let rows = serde_json::json!([
+                {"id":42,"name":query},
+                {"id":13,"name":other}
+            ])
+            .to_string();
+            check_title("xbox", title, query, &rows, Some(42));
+        }
+        check_title(
+            "xbox",
+            "Minecraft Preview for Windows",
+            "Minecraft Preview",
+            r#"[{"id":13,"name":"Minecraft"}]"#,
+            None,
+        );
+    }
+
+    #[test]
+    fn modern_warfare_roman_releases_never_match_older_arabic_releases() {
+        for (roman, arabic) in [("II", "2"), ("III", "3")] {
+            let title = format!("Call of Duty®: Modern Warfare® {roman}");
+            let query = format!("Call of Duty: Modern Warfare {roman}");
+            let other = format!("Call of Duty: Modern Warfare {arabic}");
+            let wrong = serde_json::json!([{"id":13,"name":other}]).to_string();
+            check_title("xbox", &title, &query, &wrong, None);
+            let rows = serde_json::json!([
+                {"id":42,"name":query},
+                {"id":13,"name":other}
+            ])
+            .to_string();
+            check_title("xbox", &title, &query, &rows, Some(42));
+        }
+    }
+
+    #[test]
+    fn exact_numeral_spelling_wins_before_generic_equivalence() {
+        check_title(
+            "epic",
+            "Example™ II:",
+            "example ii",
+            r#"[{"id":13,"name":"Example 2"},{"id":42,"name":"Example: II"}]"#,
+            Some(42),
+        );
+    }
+
+    #[test]
+    fn automatic_search_rejects_unsafe_title_paths() {
+        let transport = Autocomplete {
+            query: "",
+            rows: "[]",
+            paths: Default::default(),
+        };
+        let id = StoreProductId::new("xbox", "ABCD12345678").unwrap();
+        for title in [".", "..", "Example/Other", "Example\\Other", "Bad\nTitle"] {
+            assert_eq!(match_title(&transport, "fixture-key", &id, title), Ok(None));
+        }
+        assert!(transport.paths.borrow().is_empty());
     }
 
     #[test]

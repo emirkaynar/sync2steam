@@ -17,7 +17,7 @@ use crate::{
 const USAGE: &str = "Usage: sync2steam [command]
   --version | -V
   configure <epic-manifest-directory> <steam-root>
-  library [epic|gog]
+  library [epic|gog|xbox|game-pass]
   profiles
   background-enable <5m|15m|30m> [--on-battery] [--while-locked] (Windows)
   background-status | background-check | background-off (Windows)
@@ -85,7 +85,8 @@ pub fn run(arguments: &[OsString]) -> ExitCode {
         #[cfg(windows)]
         "background-status" | "background-check" | "background-off" => args.is_empty(),
         "library" => {
-            args.is_empty() || matches!(args, [store] if store == "epic" || store == "gog")
+            args.is_empty()
+                || matches!(args, [store] if matches!(store.to_str(), Some("epic" | "gog" | "xbox" | "game-pass")))
         }
         "help" | "--help" | "-h" | "--version" | "-V" | "profiles" | "artwork-key-status"
         | "artwork-key-clear" => args.is_empty(),
@@ -142,15 +143,37 @@ fn execute(command: &str, arguments: &[OsString], confirmed: bool) -> Result<(),
     match command {
         "library" => {
             let store = arguments.first().and_then(|arg| arg.to_str());
-            if store != Some("gog") {
+            if matches!(store, None | Some("epic")) {
                 let snapshot = workspace.scan(&settings);
                 print_warnings(&snapshot.warnings);
                 print_library("Epic", &snapshot.products);
             }
-            if store != Some("epic") {
+            if matches!(store, None | Some("gog")) {
                 let snapshot = crate::gog_source::scan();
                 print_warnings(&snapshot.warnings);
                 print_library("GOG", &snapshot.products);
+            }
+            if matches!(store, Some("xbox" | "game-pass")) && !settings.xbox_enabled {
+                return Err("Enable Xbox in Settings → Stores first.".into());
+            }
+            if store == Some("game-pass") && !settings.include_game_pass() {
+                return Err(
+                    "Enable the Game Pass catalog in Settings → Stores → Xbox first.".into(),
+                );
+            }
+            if settings.xbox_enabled && matches!(store, None | Some("xbox" | "game-pass")) {
+                let mut snapshot = workspace.scan_xbox(&settings);
+                for warning in snapshot.warnings {
+                    eprintln!("{warning}");
+                }
+                let pass = store == Some("game-pass");
+                snapshot
+                    .products
+                    .retain(|p| snapshot.game_pass.contains(&p.id) == pass);
+                print_library(
+                    if pass { "Xbox Game Pass" } else { "Xbox" },
+                    &snapshot.products,
+                );
             }
         }
         "profiles" => {
@@ -435,7 +458,7 @@ fn background(command: &str, args: &[OsString], workspace: &Workspace) -> Result
             };
             let review = workspace.background_review(&settings, profile, schedule)?;
             println!(
-                "Refresh artwork for {} eligible managed Epic and GOG games in Steam profile {} ({}).",
+                "Refresh artwork for {} eligible managed games in Steam profile {} ({}).",
                 review.eligible_games,
                 review.profile,
                 review.steam_root.display()
@@ -448,7 +471,7 @@ fn background(command: &str, args: &[OsString], workspace: &Workspace) -> Result
                     "Checks wait for an unlocked Windows session."
                 }
             );
-            println!("Read local Epic and GOG installation data.");
+            println!("Read local Epic, GOG and enabled Xbox installation data.");
             println!(
                 "Windows will schedule checks every {} while you are signed in and the PC is awake. {}",
                 review.schedule.cadence.label(),
@@ -614,12 +637,20 @@ fn print_library(store: &str, products: &[Product]) {
         let evidence = match (store, product.evidence) {
             ("Epic", ProductEvidence::LocalManifest) => "local Epic manifest",
             ("Epic", ProductEvidence::LauncherCache) => "Epic catalog cache",
+            (_, ProductEvidence::GamePassCatalog) => "Game Pass catalog",
+            (_, ProductEvidence::XboxHistory) => "Xbox history (access unverified)",
+            ("Xbox" | "Xbox Game Pass", ProductEvidence::LocalManifest) => {
+                "local Xbox installation"
+            }
+            ("Xbox" | "Xbox Game Pass", ProductEvidence::LauncherCache) => "cached Xbox library",
             (_, ProductEvidence::LocalManifest) => "local GOG manifest",
             (_, ProductEvidence::LauncherCache) => "cached GOG library",
         };
         println!(
             "{}\t{}\t{}\t{evidence}",
-            product.id, product.title, product.installation
+            product.id,
+            crate::title::presentation(&product.id, &product.title),
+            product.installation
         );
     }
     println!("{} {store} products", products.len());

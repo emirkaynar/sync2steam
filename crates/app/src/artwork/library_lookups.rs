@@ -23,7 +23,7 @@ use super::{
 
 const MATCH_RECHECK_SECONDS: u64 = 7 * 24 * 60 * 60;
 const MAX_THUMBNAIL: usize = 512 * 1024;
-const LOOKUP_REVISION: u8 = 2;
+const LOOKUP_REVISION: u8 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) enum LibraryArtworkGroup {
@@ -362,7 +362,7 @@ impl Workspace {
             if requests.len() != 1 {
                 return Err("SteamGridDB title lookup expects one game.".into());
             }
-            let game = matching::match_title(transport, key, &first.title)?;
+            let game = matching::match_title(transport, key, &first.id, &first.title)?;
             self.save_artwork_match(&first.id, &first.title, game, true)?;
             return Ok(vec![game.map_or(LibraryArtworkOutcome::Finished, |game| {
                 LibraryArtworkOutcome::Retry(LibraryArtworkLookup::Game(game))
@@ -848,7 +848,7 @@ mod tests {
     }
 
     #[test]
-    fn library_routes_unmapped_platform_art_to_one_title_lookup_and_caches_match() {
+    fn library_routes_unmapped_platform_art_to_title_fallback_and_caches_match() {
         let root = tempfile::tempdir().unwrap();
         let workspace = Workspace {
             root: root.path().to_owned(),
@@ -897,7 +897,7 @@ mod tests {
                 .unwrap(),
             LibraryArtworkPlan::Lookup(LibraryArtworkLookup::Game(42))
         ));
-        assert_eq!(fixture.calls.get(), 2);
+        assert_eq!(fixture.calls.get(), 3);
     }
 
     struct ColdLookup {
@@ -915,6 +915,10 @@ mod tests {
                     (404, "")
                 }
                 1 => {
+                    assert_eq!(request.path, "/api/v2/search/autocomplete/Example%3F");
+                    (404, "")
+                }
+                2 => {
                     assert_eq!(request.path, "/api/v2/search/autocomplete/example");
                     (
                         200,
@@ -930,6 +934,82 @@ mod tests {
                 body: body.as_bytes().to_vec(),
             })
         }
+    }
+
+    #[test]
+    fn lookup_revision_retries_old_misses_and_keeps_saved_artwork() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = Workspace {
+            root: root.path().to_owned(),
+        };
+        let settings = Settings::default();
+        let id = StoreProductId::new("xbox", "ABCD12345678").unwrap();
+        let title = "Minecraft Preview for Windows";
+        let slot = ArtworkSlot::Portrait;
+        let path = workspace.library_art_path(&id, "match.json");
+        let mut saved = Match {
+            game: None,
+            title: matching::exact_title(title),
+            observed: now(),
+            revision: LOOKUP_REVISION - 1,
+            library_only: false,
+        };
+        state::write_json(&path, &saved).unwrap();
+        workspace
+            .save_library_thumbnail(&id, slot, &settings, None, None, None)
+            .unwrap();
+        let mut thumbnail = workspace.thumbnail_record(&id, slot).unwrap();
+        thumbnail.revision = LOOKUP_REVISION - 1;
+        let thumbnail_path = workspace.library_art_path(&id, "portrait.json");
+        state::write_json(&thumbnail_path, &thumbnail).unwrap();
+
+        let plan = || {
+            workspace
+                .library_artwork_plan(&settings, &id, title, slot)
+                .unwrap()
+        };
+        assert!(matches!(
+            plan(),
+            LibraryArtworkPlan::Lookup(LibraryArtworkLookup::Title)
+        ));
+
+        saved.game = Some(42);
+        state::write_json(&path, &saved).unwrap();
+        assert!(matches!(
+            plan(),
+            LibraryArtworkPlan::Lookup(LibraryArtworkLookup::Game(42))
+        ));
+        assert_eq!(
+            workspace.resolve_artwork_match("fixture-key", &id, title),
+            Ok(Some(42))
+        );
+
+        workspace
+            .remember_manual_artwork_match(
+                &id,
+                &super::super::ArtworkMatch {
+                    id: 51,
+                    name: "Chosen game".into(),
+                    year: None,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            plan(),
+            LibraryArtworkPlan::Lookup(LibraryArtworkLookup::Game(51))
+        ));
+        assert_eq!(
+            workspace.resolve_artwork_match("fixture-key", &id, title),
+            Ok(Some(51))
+        );
+
+        workspace
+            .save_library_thumbnail(&id, slot, &settings, None, Some(&png([12, 25, 45])), None)
+            .unwrap();
+        let mut thumbnail = workspace.thumbnail_record(&id, slot).unwrap();
+        thumbnail.revision = LOOKUP_REVISION - 1;
+        state::write_json(&thumbnail_path, &thumbnail).unwrap();
+        assert!(matches!(plan(), LibraryArtworkPlan::Skip));
     }
 
     #[test]
@@ -1181,7 +1261,7 @@ mod tests {
                     "/api/v2/search/autocomplete/atelier%20ii%20and%20friends%20goty"
                         if self.conflicting_id =>
                     {
-                        r#"[{"id":90,"name":"Atelier 2 and Friends: Game of the Year Edition"}]"#
+                        r#"[{"id":90,"name":"Atelier II and Friends: Game of the Year Edition"}]"#
                     }
                     "/api/v2/search/autocomplete/atelier%20ii%20and%20friends%20goty" => {
                         r#"[{"id":60,"name":"Atelier II & Friends: GOTY Edition"}]"#

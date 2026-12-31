@@ -99,6 +99,25 @@ fn hero_row_stays_compact_and_clear_of_the_cropped_edges() {
 }
 
 #[test]
+fn xbox_and_game_pass_masks_render_in_three_store_rows() {
+    for (label, mask) in [("Xbox", &*XBOX), ("Game Pass", &*GAME_PASS)] {
+        assert_eq!(mask.height(), EPIC.height());
+        assert!(mask.pixels().any(|pixel| pixel[0] == 255));
+        let mut spec = linked(Corner::BottomRight);
+        spec.stores.push((label.into(), 0x107c10));
+        for (width, height, hero) in [(600., 900., false), (1920., 620., true)] {
+            let row = layout(width, height, hero, &spec).unwrap();
+            assert_eq!(row.len(), 4);
+            assert!(row.iter().any(|entry| std::ptr::eq(entry.badge.mask, mask)));
+            assert!(
+                row.iter()
+                    .all(|entry| entry.x > 0. && entry.x + entry.width < width)
+            );
+        }
+    }
+}
+
+#[test]
 fn portrait_rows_stay_within_the_canvas_and_center_title() {
     let title = fallback("L’été des étoiles — Über die Berge").unwrap();
     let title = image::load_from_memory(&title).unwrap().into_rgba8();

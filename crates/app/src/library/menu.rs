@@ -153,10 +153,9 @@ impl Desktop {
                 items
             }
             Some(Stores) => {
-                let other = if id.store() == "epic" { "gog" } else { "epic" };
                 let enabled = profile
                     && self.copy_editor.load_error.is_none()
-                    && matches!(id.store(), "epic" | "gog");
+                    && matches!(id.store(), "epic" | "gog" | "xbox");
                 vec![
                     back,
                     Item(
@@ -165,8 +164,11 @@ impl Desktop {
                         "Link copies…",
                         "L",
                         enabled
-                            && !linked
-                            && menu.snapshot.products.iter().any(|p| p.id.store() == other),
+                            && menu
+                                .snapshot
+                                .products
+                                .iter()
+                                .any(|p| self.can_link_copy(id, &p.id)),
                     ),
                     Item(
                         Unlink,
@@ -369,9 +371,6 @@ impl Desktop {
                     "Enable online artwork in Settings to refresh."
                 }
                 Unlink => "This game has no linked copy.",
-                Link if self.library.copies.link_for(m.id.as_str()).is_some() => {
-                    "Unlink the existing copy first."
-                }
                 Link => "No other store copy is available.",
                 Toggle => "Refresh the library to verify Steam status.",
                 _ => "Choose a Steam profile first.",

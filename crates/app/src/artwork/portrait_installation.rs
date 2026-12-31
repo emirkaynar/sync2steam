@@ -18,6 +18,7 @@ use crate::{
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Sources {
+    pub xbox_enabled: bool,
     pub epic: EpicSource,
     #[cfg(windows)]
     pub gog: Option<gog_source::PortraitSource>,
@@ -26,6 +27,7 @@ pub(crate) struct Sources {
 impl Sources {
     pub(crate) fn for_settings(settings: &Settings) -> Self {
         Self {
+            xbox_enabled: settings.xbox_enabled,
             epic: EpicSource::for_settings(settings),
             #[cfg(windows)]
             gog: Some(gog_source::PortraitSource::discover()),
@@ -42,14 +44,17 @@ impl Sources {
         let ids = sources
             .iter()
             .map(String::as_str)
-            .chain(sources.iter().filter_map(|source| {
+            .chain(sources.iter().flat_map(|source| {
                 copies
                     .links
                     .get(source)
-                    .filter(|link| !managed.contains(link.other.as_str()))
-                    .map(|link| link.other.as_str())
+                    .filter(|link| !link.alternates().any(|id| managed.contains(id)))
+                    .into_iter()
+                    .flat_map(|link| link.alternates())
             }));
+        let (xbox, ids): (BTreeSet<_>, BTreeSet<_>) = ids.partition(|id| id.starts_with("xbox:"));
         let (epic, gog) = ids
+            .into_iter()
             .filter(|id| id.starts_with("epic:") || id.starts_with("gog:"))
             .map(str::to_owned)
             .partition::<BTreeSet<_>, _>(|id| id.starts_with("epic:"));
@@ -68,6 +73,25 @@ impl Sources {
         };
         #[cfg(not(windows))]
         let _ = gog;
+        let mut observed = observed;
+        let mut game_pass = BTreeSet::new();
+        // Include missing entries in the review so a failed rescan invalidates prior evidence.
+        for id in &xbox {
+            observed.insert((*id).to_owned(), Unknown);
+        }
+        if self.xbox_enabled && !xbox.is_empty() && Instant::now() < deadline {
+            let snapshot = crate::xbox::scan();
+            if Instant::now() < deadline {
+                for product in snapshot.products {
+                    if xbox.contains(product.id.as_str()) {
+                        if product.evidence == sync2steam_core::ProductEvidence::GamePassCatalog {
+                            game_pass.insert(product.id.to_string());
+                        }
+                        observed.insert(product.id.to_string(), product.installation);
+                    }
+                }
+            }
+        }
         let state = |id: &str| observed.get(id).copied().unwrap_or(Unknown);
         let mut links = BTreeMap::new();
         let modes = sources
@@ -76,18 +100,21 @@ impl Sources {
                 let status = if let Some(link) = copies
                     .links
                     .get(source)
-                    .filter(|link| !managed.contains(link.other.as_str()))
+                    .filter(|link| !link.alternates().any(|id| managed.contains(id)))
                 {
-                    let pair = [
-                        (source.as_str(), state(source)),
-                        (&*link.other, state(&link.other)),
-                    ];
-                    let launch = selected_launch(copies, pair, link.pin.as_deref());
+                    let members = link
+                        .members(source)
+                        .map(|id| (id, state(id)))
+                        .collect::<Vec<_>>();
+                    let launch = selected_launch(copies, &members, link.pin.as_deref());
                     links.insert(
                         source.clone(),
-                        (link.other.clone(), launch.map(str::to_owned)),
+                        (
+                            link.alternates().map(str::to_owned).collect(),
+                            launch.map(str::to_owned),
+                        ),
                     );
-                    selected_mode(copies, pair, link.pin.as_deref())
+                    selected_mode(copies, &members, link.pin.as_deref())
                 } else {
                     grayscale(state(source))
                 };
@@ -95,6 +122,7 @@ impl Sources {
             })
             .collect();
         Evidence {
+            game_pass,
             sources: self.clone(),
             observed,
             modes,
@@ -135,9 +163,10 @@ impl Workspace {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Evidence {
     sources: Sources,
+    pub game_pass: BTreeSet<String>,
     observed: BTreeMap<String, InstallationState>,
     pub modes: BTreeMap<String, Option<bool>>,
-    pub links: BTreeMap<String, (String, Option<String>)>,
+    pub links: BTreeMap<String, (BTreeSet<String>, Option<String>)>,
 }
 
 impl Evidence {
@@ -153,10 +182,10 @@ impl Evidence {
                 .modes
                 .keys()
                 .all(|id| self.links.get(id) == fresh.links.get(id))
-            && fresh
-                .observed
-                .iter()
-                .all(|(id, state)| self.observed.get(id) == Some(state))
+            && fresh.observed.iter().all(|(id, state)| {
+                self.observed.get(id) == Some(state)
+                    && self.game_pass.contains(id) == fresh.game_pass.contains(id)
+            })
             && fresh
                 .modes
                 .iter()
@@ -174,7 +203,7 @@ fn grayscale(status: InstallationState) -> Option<bool> {
 
 fn selected_launch<'a>(
     preferences: &CopyPreferences,
-    copies: [(&'a str, InstallationState); 2],
+    copies: &[(&'a str, InstallationState)],
     pin: Option<&str>,
 ) -> Option<&'a str> {
     if let Some(pin) = pin {
@@ -185,7 +214,7 @@ fn selected_launch<'a>(
     let choose = |mask: u8| {
         let mut index = 0;
         preferences
-            .preferred(copies.map(|(id, state)| {
+            .preferred(copies.iter().copied().map(|(id, state)| {
                 let installed = grayscale(state).map_or(mask & (1 << index) != 0, |gray| !gray);
                 index += 1;
                 Candidate {
@@ -197,19 +226,20 @@ fn selected_launch<'a>(
             .map(|candidate| candidate.id)
     };
     let first = choose(0)?;
-    (1..4)
+    (1..(1 << copies.len()))
         .all(|mask| choose(mask) == Some(first))
         .then_some(first)
 }
 
 fn selected_mode(
     preferences: &CopyPreferences,
-    copies: [(&str, InstallationState); 2],
+    copies: &[(&str, InstallationState)],
     pin: Option<&str>,
 ) -> Option<bool> {
     if let Some(pin) = pin {
         return copies
-            .into_iter()
+            .iter()
+            .copied()
             .find(|(id, _)| *id == pin)
             .and_then(|(_, status)| grayscale(status));
     }
@@ -217,7 +247,7 @@ fn selected_mode(
     // copy may be installed or absent, so require the color to agree in both cases.
     let choose = |assume: bool| {
         preferences
-            .preferred(copies.map(|(id, state)| {
+            .preferred(copies.iter().copied().map(|(id, state)| {
                 let installed = grayscale(state).map_or(assume, |gray| !gray);
                 Candidate {
                     id,
@@ -241,27 +271,31 @@ mod tests {
         const GOG: &str = "gog:42";
         let mut preferences = CopyPreferences::default();
         assert_eq!(
-            selected_launch(&preferences, [(EPIC, Installed), (GOG, Unknown)], None),
+            selected_launch(&preferences, &[(EPIC, Installed), (GOG, Unknown)], None),
             None
         );
         assert_eq!(
-            selected_launch(&preferences, [(EPIC, Installed), (GOG, NotInstalled)], None),
+            selected_launch(
+                &preferences,
+                &[(EPIC, Installed), (GOG, NotInstalled)],
+                None
+            ),
             Some(EPIC)
         );
         assert_eq!(
             selected_launch(
                 &preferences,
-                [(EPIC, Installed), (GOG, NotInstalled)],
+                &[(EPIC, Installed), (GOG, NotInstalled)],
                 Some(GOG)
             ),
             Some(GOG)
         );
         assert_eq!(
-            selected_launch(&preferences, [(EPIC, Installed), (GOG, Installed)], None),
+            selected_launch(&preferences, &[(EPIC, Installed), (GOG, Installed)], None),
             Some(GOG)
         );
         let mode = |preferences: &CopyPreferences, epic, gog, pin| {
-            selected_mode(preferences, [(EPIC, epic), (GOG, gog)], pin)
+            selected_mode(preferences, &[(EPIC, epic), (GOG, gog)], pin)
         };
         assert_eq!(
             mode(&preferences, Installed, NotInstalled, None),

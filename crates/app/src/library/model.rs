@@ -16,8 +16,8 @@ pub(crate) enum ShortcutIntent {
         title: String,
         dispatcher: PathBuf,
         desired: String,
-        previous: Option<String>,
         saved: Option<String>,
+        cleanup: bool,
     },
     Remove {
         app_id: u32,
@@ -147,8 +147,11 @@ pub(crate) struct LibraryState {
     pub focused: Option<StoreProductId>,
     pub copies: CopyPreferences,
     pub(crate) display_titles: BTreeMap<StoreProductId, String>,
+    default_titles: BTreeMap<StoreProductId, String>,
+    pub(super) dismissed_title_cleanups: BTreeMap<(PathBuf, u32), BTreeSet<StoreProductId>>,
     linked_states: BTreeMap<StoreProductId, InstallationState>,
-    linked_count: usize,
+    linked_badges: BTreeMap<StoreProductId, Vec<String>>,
+    pub(crate) game_count: usize,
     unavailable_alternates: BTreeSet<StoreProductId>,
     pub(super) sort: NameSort,
 }
@@ -168,6 +171,7 @@ impl LibraryState {
     pub(crate) fn display_title<'a>(&'a self, product: &'a Product) -> &'a str {
         self.display_titles
             .get(&product.id)
+            .or_else(|| self.default_titles.get(&product.id))
             .map_or(product.title.as_str(), String::as_str)
     }
 
@@ -183,6 +187,19 @@ impl LibraryState {
             filters.push(ActiveFilter::InSteam(self.steam_filter));
         }
         filters
+    }
+
+    pub(crate) fn catalog_in_scope(&self, product: &Product) -> bool {
+        product.evidence != sync2steam_core::ProductEvidence::GamePassCatalog
+            || self.stores.contains(super::stores::GAME_PASS.key)
+            || (self.stores.is_empty()
+                && self.filter == Filter::Installed
+                && product.installation == InstallationState::Installed)
+    }
+
+    fn matches_store_filter(&self, product: &Product) -> bool {
+        self.catalog_in_scope(product)
+            && (self.stores.is_empty() || self.stores.contains(super::stores::badge_key(product)))
     }
 
     pub(super) fn remove_filter(&mut self, filter: &ActiveFilter) {
@@ -320,7 +337,15 @@ impl LibraryState {
     }
 
     pub fn project(&mut self, products: &[Product]) {
+        self.default_titles = products
+            .iter()
+            .filter_map(|product| {
+                let title = crate::title::presentation(&product.id, &product.title);
+                (title != product.title).then(|| (product.id.clone(), title))
+            })
+            .collect();
         self.linked_states.clear();
+        self.linked_badges.clear();
         self.unavailable_alternates.clear();
         let mut linked = BTreeMap::new();
         let mut hidden = BTreeSet::new();
@@ -333,24 +358,40 @@ impl LibraryState {
                 if self
                     .managed
                     .as_ref()
-                    .is_some_and(|managed| managed.contains_key(&link.other))
+                    .is_some_and(|managed| link.alternates().any(|id| managed.contains_key(id)))
                 {
                     continue;
                 }
+                let alternates = link
+                    .alternates()
+                    .filter_map(|id| indexed.get(id).copied())
+                    .collect::<Vec<_>>();
                 if let Some(primary) = indexed.get(anchor.as_str()) {
-                    if let Some(other) = indexed.get(link.other.as_str()) {
+                    if !alternates.is_empty()
+                        || link
+                            .pin
+                            .as_deref()
+                            .is_some_and(|pin| link.contains_alternate(pin))
+                    {
                         self.linked_states.insert(
                             primary.id.clone(),
-                            displayed_installation(&self.copies, primary, other),
+                            displayed_installation(&self.copies, primary, &alternates),
                         );
-                        linked.insert(&primary.id, *other);
-                        hidden.insert(&other.id);
-                    } else if link.pin.as_deref() == Some(link.other.as_str()) {
-                        self.linked_states
-                            .insert(primary.id.clone(), InstallationState::Unknown);
                     }
-                } else if let Some(other) = indexed.get(link.other.as_str()) {
-                    self.unavailable_alternates.insert(other.id.clone());
+                    if !alternates.is_empty() {
+                        self.linked_badges.insert(
+                            primary.id.clone(),
+                            alternates
+                                .iter()
+                                .map(|copy| super::stores::badge_key(copy).to_owned())
+                                .collect(),
+                        );
+                        hidden.extend(alternates.iter().map(|copy| &copy.id));
+                        linked.insert(&primary.id, alternates);
+                    }
+                } else {
+                    self.unavailable_alternates
+                        .extend(alternates.into_iter().map(|copy| copy.id.clone()));
                 }
             }
         }
@@ -359,7 +400,16 @@ impl LibraryState {
         if self.selected.is_empty() {
             self.selected_only = false;
         }
-        self.linked_count = hidden.len();
+        self.game_count = products
+            .iter()
+            .filter(|product| {
+                !hidden.contains(&product.id)
+                    && (self.catalog_in_scope(product)
+                        || linked.get(&product.id).is_some_and(|copies| {
+                            copies.iter().any(|copy| self.catalog_in_scope(copy))
+                        }))
+            })
+            .count();
         self.hidden_total = products
             .iter()
             .filter(|product| {
@@ -379,10 +429,15 @@ impl LibraryState {
                         (query.is_empty()
                             || self.display_title(product).to_lowercase().contains(&query)
                             || product.title.to_lowercase().contains(&query)
-                            || other.is_some_and(|copy| copy.title.to_lowercase().contains(&query)))
-                            && (self.stores.is_empty()
-                                || self.stores.contains(product.id.store())
-                                || other.is_some_and(|copy| self.stores.contains(copy.id.store())))
+                            || other.is_some_and(|copies| {
+                                copies
+                                    .iter()
+                                    .any(|copy| copy.title.to_lowercase().contains(&query))
+                            }))
+                            && (self.matches_store_filter(product)
+                                || other.is_some_and(|copies| {
+                                    copies.iter().any(|copy| self.matches_store_filter(copy))
+                                }))
                             && (self.filter == Filter::All
                                 || self.filter
                                     == Filter::from_installation(self.installation(product)))
@@ -416,17 +471,20 @@ impl LibraryState {
             .unwrap_or(product.installation)
     }
 
+    pub(super) fn linked_badges(&self, id: &StoreProductId) -> &[String] {
+        self.linked_badges.get(id).map_or(&[], Vec::as_slice)
+    }
+
     pub fn has_displayed_link(&self, id: &StoreProductId) -> bool {
         self.linked_states.contains_key(id)
     }
 
-    pub fn game_count(&self, products: &[Product]) -> usize {
-        products.len().saturating_sub(self.linked_count)
-    }
-
     pub fn reconcile(&mut self, products: &[Product]) {
         let selectable: BTreeSet<_> = products.iter().map(|product| &product.id).collect();
-        self.selected.retain(|id, _| selectable.contains(id));
+        self.selected.retain(|id, intent| {
+            selectable.contains(id)
+                || (id.store() == "xbox" && matches!(intent, ShortcutIntent::Remove { .. }))
+        });
         if self.selected.is_empty() {
             self.selected_only = false;
         }
@@ -522,7 +580,7 @@ mod tests {
         let products = [first, second];
         state.project(&products);
         assert_eq!(state.rows, vec![0]);
-        assert_eq!(state.game_count(&products), 1);
+        assert_eq!(state.game_count, 1);
         assert!(state.selected.is_empty());
         state.select(&products[0].id);
         assert_eq!(state.selected[&products[0].id], ShortcutIntent::Add);
@@ -545,6 +603,66 @@ mod tests {
             evidence,
             access: AccessEvidence::Unknown,
         }
+    }
+
+    #[test]
+    fn xbox_catalog_filters_require_explicit_browsing_or_installed_filter() {
+        use InstallationEvidence::{NoMatchingInstallRecord, VerifiedManifest};
+        use InstallationState::{Installed, NotInstalled};
+        use ProductEvidence::{GamePassCatalog, LauncherCache};
+        let products = [
+            (
+                "OWNED",
+                "Alpha Owned",
+                NotInstalled,
+                NoMatchingInstallRecord,
+                LauncherCache,
+            ),
+            (
+                "CATALOG",
+                "B Catalog",
+                NotInstalled,
+                NoMatchingInstallRecord,
+                GamePassCatalog,
+            ),
+            (
+                "LOCAL",
+                "C Installed",
+                Installed,
+                VerifiedManifest,
+                GamePassCatalog,
+            ),
+        ]
+        .map(|(key, title, installation, evidence, source)| {
+            let mut item = product(title, installation, evidence, source);
+            item.id = StoreProductId::new("xbox", key).unwrap();
+            item
+        });
+        let mut state = LibraryState::default();
+        state.project(&products);
+        assert_eq!(state.rows, [0]);
+        assert_eq!(state.game_count, 1);
+
+        state.filter = Filter::Installed;
+        state.project(&products);
+        assert_eq!(state.rows, [2]);
+        assert_eq!(state.game_count, 2);
+
+        state.stores.insert("xbox".into());
+        state.filter = Filter::All;
+        state.project(&products);
+        assert_eq!(state.rows, [0]);
+
+        state.stores = [super::super::stores::GAME_PASS.key.to_owned()].into();
+        state.project(&products);
+        assert_eq!(state.rows, [1, 2]);
+        state.filter = Filter::NotInstalled;
+        state.project(&products);
+        assert_eq!(state.rows, [1]);
+
+        state.stores.insert("xbox".into());
+        state.project(&products);
+        assert_eq!(state.rows, [0, 1]);
     }
 
     #[test]
@@ -784,7 +902,7 @@ mod tests {
                 ProductEvidence::LauncherCache,
             ),
             product(
-                "Fixture 2",
+                "Fixture™ 2",
                 InstallationState::Unknown,
                 InstallationEvidence::Unknown,
                 ProductEvidence::LauncherCache,
@@ -799,10 +917,16 @@ mod tests {
         library.sort = NameSort::Descending;
         library.project(&products);
         assert_eq!(library.rows, [0, 1]);
+        assert_eq!(library.display_title(&products[1]), "Fixture 2");
         for query in ["fixture 1 source", "the fixture 10"] {
             library.query = query.into();
             library.project(&products);
             assert_eq!(library.rows, [0]);
+        }
+        for query in ["fixture™ 2", "fixture 2"] {
+            library.query = query.into();
+            library.project(&products);
+            assert_eq!(library.rows, [1]);
         }
         assert_eq!(products[0].title, "Fixture 1 source");
     }
@@ -843,6 +967,25 @@ mod tests {
             title: "Test".into(),
             dispatcher: PathBuf::new(),
         }
+    }
+
+    #[test]
+    fn xbox_removal_remains_staged_without_a_store_row() {
+        let removed = StoreProductId::new("xbox", "ABCD12345678").unwrap();
+        let added = StoreProductId::new("xbox", "ABCD12345679").unwrap();
+        let mut library = LibraryState::default();
+        let destination = Some((PathBuf::from("steam"), 100));
+        library.update_destination(
+            destination.clone(),
+            Some(BTreeMap::from([(removed.to_string(), removal(10))])),
+        );
+        library.select(&removed);
+        library.select(&added);
+
+        library.reconcile(&[]);
+        assert_eq!(library.counts(), (0, 1));
+        assert!(!library.update_destination(destination, Some(BTreeMap::new())));
+        assert_eq!(library.counts(), (0, 0));
     }
 
     #[test]

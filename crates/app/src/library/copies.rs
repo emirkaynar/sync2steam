@@ -1,4 +1,4 @@
-//! Epic/GOG copy links and launch priority, scoped to one Steam profile.
+//! Store copy links and launch priority, scoped to one Steam profile.
 #[cfg(any(test, all(feature = "desktop", any(windows, target_arch = "wasm32"))))]
 pub(super) mod matching;
 #[cfg(any(test, all(feature = "desktop", any(windows, target_arch = "wasm32"))))]
@@ -22,6 +22,7 @@ const MAX_COPY_SETTINGS: usize = 16 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) enum StoreFirst {
     Epic,
+    Xbox,
     #[default]
     Gog,
 }
@@ -30,6 +31,7 @@ impl StoreFirst {
     pub(crate) fn store(self) -> &'static str {
         match self {
             Self::Epic => "epic",
+            Self::Xbox => "xbox",
             Self::Gog => "gog",
         }
     }
@@ -38,14 +40,32 @@ impl StoreFirst {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CopyLink {
-    pub(crate) other: String,
+    other: String,
     pub(crate) pin: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    additional: BTreeSet<String>,
+}
+
+impl CopyLink {
+    pub(crate) fn alternates(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.other.as_str()).chain(self.additional.iter().map(String::as_str))
+    }
+
+    pub(crate) fn members<'a>(&'a self, anchor: &'a str) -> impl Iterator<Item = &'a str> {
+        std::iter::once(anchor).chain(self.alternates())
+    }
+
+    pub(crate) fn contains_alternate(&self, id: &str) -> bool {
+        self.other == id || self.additional.contains(id)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CopyPreferences {
     pub(crate) first: StoreFirst,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    second: Option<StoreFirst>,
     pub(crate) prefer_installed: bool,
     pub(crate) links: BTreeMap<String, CopyLink>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -56,6 +76,7 @@ impl Default for CopyPreferences {
     fn default() -> Self {
         Self {
             first: StoreFirst::Gog,
+            second: None,
             prefer_installed: true,
             links: BTreeMap::new(),
             separated: BTreeSet::new(),
@@ -72,7 +93,7 @@ impl CopyPreferences {
     #[cfg(any(test, all(feature = "desktop", any(windows, target_arch = "wasm32"))))]
     pub(crate) fn link_for(&self, id: &str) -> Option<(&str, &CopyLink)> {
         self.links.iter().find_map(|(anchor, link)| {
-            (anchor == id || link.other == id).then_some((anchor.as_str(), link))
+            (anchor == id || link.contains_alternate(id)).then_some((anchor.as_str(), link))
         })
     }
 
@@ -82,88 +103,176 @@ impl CopyPreferences {
         anchor: &StoreProductId,
         other: &StoreProductId,
     ) -> Result<(), String> {
-        if self.link_for(anchor.as_str()).is_some() || self.link_for(other.as_str()).is_some() {
-            return Err("One of these copies is already linked.".into());
+        let (anchor, other) = (anchor.as_str(), other.as_str());
+        if self.link_for(other).is_some() {
+            return Err("This copy already belongs to a linked game.".into());
         }
-        if !valid_pair(anchor.as_str(), other.as_str()) {
-            return Err("Choose one Epic copy and one GOG copy.".into());
-        }
-        self.separated
-            .remove(&pair_key(anchor.as_str(), other.as_str()));
-        self.links.insert(
-            anchor.to_string(),
-            CopyLink {
-                other: other.to_string(),
-                pin: None,
+        let existing = self.link_for(anchor);
+        let (anchor, members) = existing.map_or_else(
+            || (anchor.to_owned(), vec![anchor.to_owned()]),
+            |(anchor, link)| {
+                (
+                    anchor.to_owned(),
+                    link.members(anchor).map(str::to_owned).collect(),
+                )
             },
         );
+        if members.iter().any(|member| !valid_pair(member, other)) {
+            return Err("Choose a copy from a store that isn’t already linked.".into());
+        }
+        for member in members {
+            self.separated.remove(&pair_key(&member, other));
+        }
+        self.add_alternate(&anchor, other);
         Ok(())
     }
 
     #[cfg(any(test, all(feature = "desktop", any(windows, target_arch = "wasm32"))))]
-    pub(crate) fn unlink(&mut self, anchor: &str) {
-        if let Some(link) = self.links.remove(anchor) {
-            self.separated.insert(pair_key(anchor, &link.other));
-        }
-    }
-
-    #[cfg(any(test, all(feature = "desktop", windows)))]
-    fn link_matches(
-        &mut self,
-        managed: &BTreeSet<&str>,
-        pairs: &[(StoreProductId, StoreProductId)],
-    ) -> bool {
-        let mut linked = self
-            .links
-            .iter()
-            .flat_map(|(anchor, link)| [anchor.clone(), link.other.clone()])
-            .collect::<BTreeSet<_>>();
-        let mut changed = false;
-        for (epic, gog) in pairs {
-            let (epic, gog) = (epic.as_str(), gog.as_str());
-            if linked.contains(epic)
-                || linked.contains(gog)
-                || (managed.contains(epic) && managed.contains(gog))
-                || self.kept_separate(epic, gog)
-            {
-                continue;
-            }
-            let (anchor, other) = if managed.contains(gog) {
-                (gog, epic)
-            } else {
-                (epic, gog)
-            };
+    fn add_alternate(&mut self, anchor: &str, other: &str) {
+        if let Some(link) = self.links.get_mut(anchor) {
+            link.additional.insert(other.to_owned());
+        } else {
             self.links.insert(
                 anchor.to_owned(),
                 CopyLink {
                     other: other.to_owned(),
                     pin: None,
+                    additional: BTreeSet::new(),
                 },
             );
-            linked.insert(anchor.to_owned());
-            linked.insert(other.to_owned());
-            changed = true;
+        }
+    }
+
+    #[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
+    pub(crate) fn reanchor(&mut self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        let Some(link) = self.links.remove(from) else {
+            return;
+        };
+        let mut others = link.members(from).filter(|id| *id != to).map(str::to_owned);
+        let other = others.next().expect("a linked group has multiple copies");
+        let additional = others.collect();
+        self.links.insert(
+            to.to_owned(),
+            CopyLink {
+                other,
+                pin: link.pin,
+                additional,
+            },
+        );
+    }
+
+    #[cfg(any(test, all(feature = "desktop", any(windows, target_arch = "wasm32"))))]
+    pub(crate) fn unlink(&mut self, anchor: &str) {
+        if let Some(link) = self.links.remove(anchor) {
+            let members: Vec<_> = link.members(anchor).collect();
+            for (index, first) in members.iter().enumerate() {
+                for second in &members[index + 1..] {
+                    self.separated.insert(pair_key(first, second));
+                }
+            }
+        }
+    }
+
+    #[cfg(any(test, all(feature = "desktop", windows)))]
+    fn link_matches(&mut self, managed: &BTreeSet<&str>, groups: &[Vec<StoreProductId>]) -> bool {
+        let mut saved_anchors = self
+            .links
+            .iter()
+            .flat_map(|(anchor, link)| {
+                link.members(anchor)
+                    .map(|id| (id.to_owned(), anchor.to_owned()))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut changed = false;
+        for group in groups {
+            let members: BTreeSet<_> = group.iter().map(StoreProductId::as_str).collect();
+            let mut managed_members = members.iter().copied().filter(|id| managed.contains(id));
+            let managed_anchor = managed_members.next();
+            if managed_members.next().is_some()
+                || members.iter().any(|first| {
+                    members
+                        .iter()
+                        .any(|second| self.kept_separate(first, second))
+                })
+            {
+                continue;
+            }
+            let mut anchors = members
+                .iter()
+                .filter_map(|id| saved_anchors.get(*id).map(String::as_str))
+                .collect::<BTreeSet<_>>();
+            let existing = anchors.pop_first();
+            if !anchors.is_empty() {
+                continue;
+            }
+            if let Some(anchor) = existing
+                && (managed_anchor.is_some_and(|id| id != anchor)
+                    || self.links[anchor]
+                        .members(anchor)
+                        .any(|id| !members.contains(id)))
+            {
+                continue;
+            }
+            let anchor = existing
+                .or(managed_anchor)
+                .unwrap_or(group[0].as_str())
+                .to_owned();
+            for other in members.into_iter().filter(|id| *id != anchor) {
+                if !saved_anchors.contains_key(other) {
+                    self.add_alternate(&anchor, other);
+                    saved_anchors.insert(other.to_owned(), anchor.clone());
+                    changed = true;
+                }
+            }
+            saved_anchors.insert(anchor.clone(), anchor);
         }
         changed
     }
 
+    pub(crate) fn store_order(&self) -> [StoreFirst; 3] {
+        let default = [StoreFirst::Gog, StoreFirst::Epic, StoreFirst::Xbox];
+        let mut remaining = default.into_iter().filter(|store| *store != self.first);
+        let next = remaining.next().expect("three copy stores");
+        let last = remaining.next().expect("three copy stores");
+        if self.second == Some(last) {
+            [self.first, last, next]
+        } else {
+            [self.first, next, last]
+        }
+    }
+
+    #[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
+    pub(crate) fn set_store_order(&mut self, order: [StoreFirst; 3]) {
+        self.first = order[0];
+        self.second = None;
+        if self.store_order() != order {
+            self.second = Some(order[1]);
+        }
+    }
+
     fn validate(self) -> Result<Self, String> {
-        if self
-            .separated
-            .iter()
-            .any(|(epic, gog)| EpicId::parse(epic).is_none() || GogId::parse(gog).is_none())
+        if self.second == Some(self.first)
+            || self
+                .separated
+                .iter()
+                .any(|(first, second)| !valid_pair(first, second) || first >= second)
         {
-            return Err("The saved game-copy exclusions are invalid.".into());
+            return Err("The saved game-copy preferences are invalid.".into());
         }
         let mut members = BTreeSet::new();
         for (anchor, link) in &self.links {
-            if !valid_pair(anchor, &link.other)
-                || !members.insert(anchor)
-                || !members.insert(&link.other)
+            let mut stores = BTreeSet::new();
+            let valid = link.members(anchor).all(|id| {
+                product_store(id).is_some_and(|store| stores.insert(store)) && members.insert(id)
+            });
+            if !valid
                 || link
                     .pin
-                    .as_ref()
-                    .is_some_and(|pin| pin != anchor && pin != &link.other)
+                    .as_deref()
+                    .is_some_and(|pin| pin != anchor && !link.contains_alternate(pin))
             {
                 return Err("The saved game-copy links are invalid.".into());
             }
@@ -173,17 +282,24 @@ impl CopyPreferences {
 
     pub(crate) fn preferred<'a, T>(
         &self,
-        candidates: [Candidate<'a, T>; 2],
+        candidates: impl IntoIterator<Item = Candidate<'a, T>>,
     ) -> Option<Candidate<'a, T>> {
+        let order = self.store_order();
         candidates
             .into_iter()
             .filter(|copy| copy.action.is_some())
-            .max_by_key(|copy| {
+            .min_by_key(|copy| {
                 (
-                    self.prefer_installed && copy.installed,
-                    copy.id
-                        .split_once(':')
-                        .is_some_and(|(store, _)| store == self.first.store()),
+                    !(self.prefer_installed && copy.installed),
+                    order
+                        .iter()
+                        .position(|store| {
+                            copy.id
+                                .split_once(':')
+                                .is_some_and(|(id, _)| id == store.store())
+                        })
+                        .unwrap_or(3),
+                    copy.id,
                 )
             })
     }
@@ -195,19 +311,28 @@ pub(crate) struct Candidate<'a, T> {
     pub(crate) action: Option<T>,
 }
 
+fn product_store(id: &str) -> Option<&str> {
+    let (store, raw) = id.split_once(':')?;
+    let valid = match store {
+        "epic" => EpicId::parse(id).is_some(),
+        "gog" => GogId::parse(id).is_some(),
+        "xbox" => sync2steam_stores::xbox::valid_product_id(raw),
+        _ => false,
+    };
+    valid.then_some(store)
+}
+
 fn valid_pair(first: &str, second: &str) -> bool {
-    (EpicId::parse(first).is_some() && GogId::parse(second).is_some())
-        || (GogId::parse(first).is_some() && EpicId::parse(second).is_some())
+    matches!((product_store(first), product_store(second)), (Some(a), Some(b)) if a != b)
 }
 
 #[cfg(any(test, all(feature = "desktop", any(windows, target_arch = "wasm32"))))]
 fn pair_key(first: &str, second: &str) -> (String, String) {
-    let (epic, gog) = if first.starts_with("epic:") {
-        (first, second)
+    if first < second {
+        (first.to_owned(), second.to_owned())
     } else {
-        (second, first)
-    };
-    (epic.to_owned(), gog.to_owned())
+        (second.to_owned(), first.to_owned())
+    }
 }
 
 impl Workspace {
@@ -217,7 +342,7 @@ impl Workspace {
         settings: &Settings,
         profile: u32,
         saved: &CopyPreferences,
-        pairs: &[(StoreProductId, StoreProductId)],
+        pairs: &[Vec<StoreProductId>],
         managed: &[sync2steam_steam::ManagedShortcut],
     ) -> Result<CopyPreferences, String> {
         let managed = managed
@@ -247,7 +372,7 @@ impl Workspace {
         let alternates: BTreeSet<_> = preferences
             .links
             .values()
-            .map(|link| link.other.as_str())
+            .flat_map(CopyLink::alternates)
             .collect();
         if additions.any(|id| alternates.contains(id)) {
             return Err("This copy is linked to another game. Add the shared entry or unlink the copies first.".into());
@@ -318,18 +443,12 @@ impl Workspace {
         }
         let managed = self.managed(settings, profile)?;
         for (anchor, link) in &replacement.links {
-            if expected
-                .links
-                .get(anchor)
-                .is_some_and(|current| current.other == link.other)
-            {
-                continue;
-            }
-            if managed
-                .iter()
-                .any(|shortcut| shortcut.source_id == link.other)
-            {
-                return Err("The second copy has a managed Steam shortcut. Remove that shortcut before linking.".into());
+            let previous = expected.links.get(anchor);
+            if link.alternates().any(|id| {
+                !previous.is_some_and(|previous| previous.contains_alternate(id))
+                    && managed.iter().any(|shortcut| shortcut.source_id == id)
+            }) {
+                return Err("Another copy has a managed Steam shortcut. Remove that shortcut before linking.".into());
             }
         }
         let bytes =
@@ -346,47 +465,39 @@ impl Workspace {
 pub(crate) fn displayed_installation(
     preferences: &CopyPreferences,
     first: &Product,
-    other: &Product,
+    others: &[&Product],
 ) -> InstallationState {
     let pin = preferences
         .links
         .get(first.id.as_str())
         .and_then(|link| link.pin.as_deref());
+    let products = || std::iter::once(first).chain(others.iter().copied());
     if let Some(pin) = pin {
-        return if pin == first.id.as_str() {
-            first.installation
-        } else {
-            other.installation
-        };
+        return products()
+            .find(|product| product.id.as_str() == pin)
+            .map_or(InstallationState::Unknown, |product| product.installation);
     }
-    preferred_product(preferences, Some(first), Some(other), None)
+    preferred_product(preferences, products(), None)
         .map_or(first.installation, |product| product.installation)
 }
 
 #[cfg(all(feature = "desktop", any(windows, target_arch = "wasm32")))]
-pub(crate) fn preferred_product<'a>(
+pub(super) fn preferred_product<'a>(
     preferences: &CopyPreferences,
-    first: Option<&'a Product>,
-    other: Option<&'a Product>,
+    products: impl Iterator<Item = &'a Product>,
     pin: Option<&str>,
 ) -> Option<&'a Product> {
-    let copies = [first, other].map(|item| {
-        let action = item.filter(|product| {
-            matches!(
-                product.installation,
-                InstallationState::Installed | InstallationState::NotInstalled
-            )
-        });
-        Candidate {
-            id: item.map_or("", |product| product.id.as_str()),
-            installed: item
-                .is_some_and(|product| product.installation == InstallationState::Installed),
-            action,
-        }
+    let mut copies = products.map(|product| Candidate {
+        id: product.id.as_str(),
+        installed: product.installation == InstallationState::Installed,
+        action: matches!(
+            product.installation,
+            InstallationState::Installed | InstallationState::NotInstalled
+        )
+        .then_some(product),
     });
     if let Some(pin) = pin {
         return copies
-            .into_iter()
             .find(|copy| copy.id == pin)
             .and_then(|copy| copy.action);
     }
@@ -437,6 +548,80 @@ mod tests {
         assert!(!preferences.link_matches(&BTreeSet::new(), &pairs));
         assert!(!preferences.link_matches(&BTreeSet::new(), &automatic_pairs(&[epic, gog])));
         assert_eq!(preferences, saved);
+    }
+
+    #[test]
+    fn matching_third_copy_retains_the_managed_anchor_and_pin() {
+        let epic = product("epic", "fixture:item:release", "Lantern Keep");
+        let gog = product("gog", "1234", "Lantern Keep");
+        let xbox = product("xbox", "ABCD12345678", "Lantern Keep™");
+        let mut preferences = CopyPreferences::default();
+        preferences.link(&gog.id, &epic.id).unwrap();
+        preferences.links.get_mut(gog.id.as_str()).unwrap().pin = Some(epic.id.to_string());
+
+        let groups = automatic_pairs(&[epic.clone(), gog.clone(), xbox.clone()]);
+        assert!(!preferences.link_matches(&[gog.id.as_str(), xbox.id.as_str()].into(), &groups));
+        assert!(preferences.link_matches(&[gog.id.as_str()].into(), &groups));
+        let link = &preferences.links[gog.id.as_str()];
+        assert_eq!(link.pin.as_deref(), Some(epic.id.as_str()));
+        assert_eq!(
+            link.alternates().collect::<Vec<_>>(),
+            [epic.id.as_str(), xbox.id.as_str()]
+        );
+        assert!(preferences.clone().validate().is_ok());
+        preferences.unlink(gog.id.as_str());
+        assert!(!preferences.link_matches(&BTreeSet::new(), &groups));
+        assert!(preferences.kept_separate(epic.id.as_str(), xbox.id.as_str()));
+    }
+
+    #[test]
+    fn old_profiles_keep_their_top_two_stores_and_default_xbox_to_last() {
+        let data = r#"{"first":"Epic","prefer_installed":true,"links":{"epic:fixture:item:release":{"other":"gog:1234","pin":"gog:1234"}}}"#;
+        let saved = serde_json::from_str::<CopyPreferences>(data)
+            .unwrap()
+            .validate()
+            .unwrap();
+        assert_eq!(
+            saved.store_order(),
+            [StoreFirst::Epic, StoreFirst::Gog, StoreFirst::Xbox]
+        );
+        assert_eq!(saved.links.len(), 1);
+    }
+
+    #[test]
+    fn explicit_second_store_beats_third_and_installed_first_beats_order() {
+        let mut preferences = CopyPreferences {
+            second: Some(StoreFirst::Xbox),
+            ..CopyPreferences::default()
+        };
+        let candidates = || {
+            [
+                Candidate {
+                    id: "gog:1234",
+                    installed: false,
+                    action: None,
+                },
+                Candidate {
+                    id: "epic:fixture:item:release",
+                    installed: true,
+                    action: Some("Epic"),
+                },
+                Candidate {
+                    id: "xbox:ABCD12345678",
+                    installed: false,
+                    action: Some("Xbox"),
+                },
+            ]
+        };
+        assert_eq!(
+            preferences.preferred(candidates()).unwrap().action,
+            Some("Epic")
+        );
+        preferences.prefer_installed = false;
+        assert_eq!(
+            preferences.preferred(candidates()).unwrap().action,
+            Some("Xbox")
+        );
     }
 
     #[test]

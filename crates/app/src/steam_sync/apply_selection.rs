@@ -152,7 +152,7 @@ pub(super) struct ReviewedSelection {
     copies: CopyPreferences,
     observed: Observations,
     portrait_observed: Option<PortraitEvidence>,
-    gog_inputs: Vec<Product>,
+    store_inputs: Vec<Product>,
     choices: Choices,
     hidden_badges: BTreeSet<String>,
     pending_icons: PendingIcons,
@@ -167,6 +167,17 @@ pub(super) struct RenameSelection {
     pub old_title: String,
     pub title: String,
     pub saved: Option<String>,
+    pub cleanup: bool,
+}
+
+impl LibraryDraft {
+    fn title_product_ids(&self) -> impl Iterator<Item = &String> {
+        self.additions.iter().chain(
+            self.renames
+                .iter()
+                .filter_map(|(id, rename)| rename.cleanup.then_some(id)),
+        )
+    }
 }
 
 const SHORTCUT_BATCH_SIZE: usize = 64;
@@ -181,7 +192,7 @@ struct ShortcutBatch {
     hidden_badges: BTreeSet<String>,
     observed: Observations,
     portrait_observed: Option<PortraitEvidence>,
-    gog_inputs: Vec<Product>,
+    store_inputs: Vec<Product>,
     collections: Vec<sync2steam_steam::CollectionChange>,
     groups: Vec<ShortcutCollectionReview>,
     blocked: BTreeMap<String, String>,
@@ -192,7 +203,7 @@ struct ShortcutBatch {
 struct ShortcutInventory {
     source: EpicSource,
     epic: EpicSnapshot,
-    gog: Vec<Product>,
+    other: Vec<Product>,
 }
 
 pub(crate) struct ShortcutSelection {
@@ -316,7 +327,7 @@ impl Workspace {
             .chain(expected.renames.keys())
             .cloned()
             .collect();
-        let inventory = self.shortcut_inventory(settings, expected.additions.iter());
+        let inventory = self.shortcut_inventory(settings, expected.title_product_ids());
         let mut state = None;
         let mut changes = Vec::new();
         let mut warnings = BTreeSet::new();
@@ -390,7 +401,7 @@ impl Workspace {
                 hidden_badges: reviewed.hidden_badges.clone(),
                 observed: reviewed.observed.clone(),
                 portrait_observed: reviewed.portrait_observed.clone(),
-                gog_inputs: reviewed.gog_inputs.clone(),
+                store_inputs: reviewed.store_inputs.clone(),
                 collections: preview.collection_changes,
                 groups: preview.plan.collection_groups().to_vec(),
                 blocked: reviewed.blocked.clone(),
@@ -458,7 +469,7 @@ impl Workspace {
             || fresh.hidden_badges != batch.hidden_badges
             || fresh.observed != batch.observed
             || fresh.portrait_observed != batch.portrait_observed
-            || fresh.gog_inputs != batch.gog_inputs
+            || fresh.store_inputs != batch.store_inputs
             || fresh.preferences != selection.preferences
             || fresh.copies != selection.copies
             || fresh.title_inputs != batch.title_inputs
@@ -527,9 +538,11 @@ impl Workspace {
         settings: &Settings,
         additions: impl Iterator<Item = &'a String>,
     ) -> ShortcutInventory {
+        let mut has_xbox = false;
         let (mut has_epic, mut has_gog) = (false, false);
         for id in additions {
             has_epic |= id.starts_with("epic:");
+            has_xbox |= id.starts_with("xbox:");
             has_gog |= id.starts_with("gog:");
         }
         let (source, epic) = if has_epic {
@@ -539,12 +552,19 @@ impl Workspace {
         } else {
             (EpicSource::Unavailable, EpicSnapshot::default())
         };
-        let gog = if has_gog {
+        let mut other = if has_gog {
             crate::gog_source::scan().products
         } else {
             Vec::new()
         };
-        ShortcutInventory { source, epic, gog }
+        if settings.xbox_enabled && has_xbox {
+            other.extend(self.scan_xbox(settings).products);
+        }
+        ShortcutInventory {
+            source,
+            epic,
+            other,
+        }
     }
 
     fn apply_shortcut_selection_with(
@@ -586,6 +606,7 @@ impl Workspace {
                 total: selection.batches.len(),
                 additions: additions.clone().count(),
                 removals: removals.clone().count(),
+                xbox: count("xbox:"),
                 gog: count("gog:"),
                 epic: count("epic:"),
             });
@@ -669,7 +690,9 @@ impl ShortcutSelection {
     fn inventory(&self, workspace: &Workspace) -> ShortcutInventory {
         workspace.shortcut_inventory(
             &self.settings,
-            self.batches.iter().flat_map(|batch| &batch.draft.additions),
+            self.batches
+                .iter()
+                .flat_map(|batch| batch.draft.title_product_ids()),
         )
     }
 }
@@ -743,7 +766,7 @@ impl Workspace {
         let mut title_inputs = BTreeMap::new();
         let mut rename_inputs = BTreeMap::new();
         let mut stores = if preferences.enabled && !skip.all {
-            preferences.store_names()
+            preferences.enabled_store_names(settings)
         } else {
             Default::default()
         };
@@ -755,7 +778,12 @@ impl Workspace {
             links: copies
                 .links
                 .iter()
-                .map(|(anchor, link)| (anchor.clone(), BTreeSet::from([link.other.clone()])))
+                .map(|(anchor, link)| {
+                    (
+                        anchor.clone(),
+                        link.alternates().map(str::to_owned).collect(),
+                    )
+                })
                 .collect(),
         };
         let epic_ids: BTreeSet<_> = additions
@@ -780,7 +808,7 @@ impl Workspace {
         let mut warnings = Vec::new();
         let mut requests = Vec::new();
         let mut choices = Choices::new();
-        let mut gog_inputs = Vec::new();
+        let mut store_inputs = Vec::new();
         let mut bytes = 0;
         for source in &additions {
             let id = parse_source_id(source)?;
@@ -795,13 +823,13 @@ impl Workspace {
                         _ => InstallStatus::Unknown,
                     },
                 ),
-                "gog" => {
+                "gog" | "xbox" => {
                     let product = inventory
-                        .gog
+                        .other
                         .iter()
                         .find(|product| product.id == id)
-                        .ok_or("Selected GOG game is unavailable. Refresh the library.")?;
-                    gog_inputs.push(product.clone());
+                        .ok_or("Selected store game is unavailable. Refresh the library.")?;
+                    store_inputs.push(product.clone());
                     (
                         product,
                         confirmed_status(product).unwrap_or(InstallStatus::Unknown),
@@ -832,7 +860,8 @@ impl Workspace {
             }
             requests.push(ChangeRequest::Upsert(DesiredShortcut {
                 source_id: source.clone(),
-                title: override_title.unwrap_or_else(|| product.title.clone()),
+                title: override_title
+                    .unwrap_or_else(|| crate::title::presentation(&id, &product.title)),
                 dispatcher: dispatcher.clone(),
                 token: state::hash(source.as_bytes()),
                 status,
@@ -872,13 +901,28 @@ impl Workspace {
                 );
                 continue;
             }
-            if titles.get(&id) != rename.saved.as_ref()
-                || !self.pending_title_renames_match(
+            let matches = if rename.cleanup {
+                let product = match id.store() {
+                    "epic" => Self::selected_product(&inventory.epic, &id).ok(),
+                    _ => inventory.other.iter().find(|product| product.id == id),
+                };
+                entry.title_matches_ledger
+                    && product.is_some_and(|product| product.title == entry.title)
+                    && self.title_cleanup_matches(
+                        settings,
+                        profile,
+                        &id,
+                        &entry.title,
+                        &rename.title,
+                    )?
+            } else {
+                self.pending_title_renames_match(
                     settings,
                     profile,
                     [(&id, rename.old_title.as_str(), rename.title.as_str())],
                 )?
-            {
+            };
+            if titles.get(&id) != rename.saved.as_ref() || !matches {
                 blocked.insert(
                     source.clone(),
                     "The pending rename changed. Select the rename again.".into(),
@@ -1011,7 +1055,7 @@ impl Workspace {
             status_inputs: None,
             portrait_inputs: None,
             legacy_artwork_inputs: None,
-            gog_inputs: Vec::new(),
+            store_inputs: Vec::new(),
             title_inputs: BTreeMap::new(),
             unified: None,
             shortcut_selection: Some(Box::new(ReviewedSelection {
@@ -1020,7 +1064,7 @@ impl Workspace {
                 copies,
                 observed: scanned,
                 portrait_observed,
-                gog_inputs,
+                store_inputs,
                 choices,
                 hidden_badges,
                 pending_icons,
@@ -1160,16 +1204,7 @@ impl Workspace {
                 );
             }
         }
-        if !review.gog_inputs.is_empty() {
-            let current = crate::gog_source::scan().products;
-            if review
-                .gog_inputs
-                .iter()
-                .any(|product| !current.contains(product))
-            {
-                return Err("The selected GOG games changed. Try Apply again.".into());
-            }
-        }
+        super::validate_store_inputs(&review.settings, &review.store_inputs)?;
         self.validate_artwork_choices(&review.settings, &review.choices)
     }
 
@@ -1185,10 +1220,22 @@ impl Workspace {
                 profile,
                 inputs
                     .iter()
+                    .filter(|(_, rename)| !rename.cleanup)
                     .map(|(id, rename)| (id, rename.old_title.as_str(), rename.title.as_str())),
             )?
         {
             return Err("A pending rename changed. Try Apply again.".into());
+        }
+        for (id, rename) in inputs.iter().filter(|(_, rename)| rename.cleanup) {
+            if !self.title_cleanup_matches(
+                settings,
+                profile,
+                id,
+                &rename.old_title,
+                &rename.title,
+            )? {
+                return Err("A default title changed. Try Apply again.".into());
+            }
         }
         Ok(())
     }
@@ -1223,6 +1270,170 @@ mod tests {
             error.diagnostic_reason(),
             "Retained color portrait could not be verified"
         );
+    }
+
+    #[test]
+    fn game_pass_switch_limits_discovery_and_revalidates_new_shortcuts() {
+        let mut settings = Settings {
+            xbox_enabled: true,
+            ..Settings::default()
+        };
+        let owned = Product {
+            id: StoreProductId::new("xbox", "ABCD12345678").unwrap(),
+            title: "Owned".into(),
+            installation: InstallationState::NotInstalled,
+            installation_evidence: InstallationEvidence::NoMatchingInstallRecord,
+            evidence: ProductEvidence::LauncherCache,
+            access: AccessEvidence::Unknown,
+        };
+        let installed = Product {
+            id: StoreProductId::new("xbox", "ABCD12345679").unwrap(),
+            title: "Installed catalog game".into(),
+            installation: InstallationState::Installed,
+            installation_evidence: InstallationEvidence::VerifiedManifest,
+            evidence: ProductEvidence::GamePassCatalog,
+            access: AccessEvidence::Unknown,
+        };
+        let catalog = Product {
+            id: StoreProductId::new("xbox", "ABCD12345680").unwrap(),
+            title: "Catalog game".into(),
+            evidence: ProductEvidence::GamePassCatalog,
+            ..owned.clone()
+        };
+        let all = vec![owned.clone(), installed, catalog];
+        crate::xbox::FIXTURE.set(Some(all.clone()));
+        assert_eq!(crate::xbox::library(&settings).products, all);
+        settings.xbox_game_pass_enabled = false;
+        assert_eq!(crate::xbox::library(&settings).products, [owned]);
+        assert!(super::super::validate_store_inputs(&settings, &all[1..]).is_err());
+        assert_eq!(crate::xbox::scan().products, all);
+        settings.xbox_game_pass_enabled = true;
+        super::super::validate_store_inputs(&settings, &all).unwrap();
+        crate::xbox::FIXTURE.set(None);
+    }
+
+    #[test]
+    fn xbox_preview_binds_installation_and_rechecks_enablement() {
+        let roots = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/fixture-tmp");
+        fs::create_dir_all(&roots).unwrap();
+        let temp = tempfile::tempdir_in(roots.canonicalize().unwrap()).unwrap();
+        let workspace = Workspace {
+            root: temp.path().join("app"),
+        };
+        let mut settings = Settings {
+            steam_root: temp.path().join("Steam"),
+            epic_manifests: temp.path().join("Manifests"),
+            steam_profile: Some(42),
+            xbox_enabled: true,
+            ..Settings::default()
+        };
+        fs::create_dir_all(settings.steam_root.join("userdata/42/config")).unwrap();
+        fs::write(settings.steam_root.join("steam.exe"), []).unwrap();
+        fs::create_dir(&settings.epic_manifests).unwrap();
+        workspace.save_settings(&settings).unwrap();
+        let mut game = Product {
+            id: StoreProductId::new("xbox", "ABCD12345678").unwrap(),
+            title: "Synthetic Xbox game™ (PC)".into(),
+            installation: InstallationState::Installed,
+            installation_evidence: InstallationEvidence::VerifiedManifest,
+            evidence: ProductEvidence::LocalManifest,
+            access: AccessEvidence::Unknown,
+        };
+        let draft = LibraryDraft {
+            additions: [game.id.to_string()].into(),
+            ..Default::default()
+        };
+        crate::xbox::FIXTURE.set(Some(vec![game.clone()]));
+        let inventory = workspace.shortcut_inventory(&settings, draft.additions.iter());
+        let preview = workspace
+            .preview_shortcut_batch(
+                &settings,
+                42,
+                &draft,
+                CollectionSkip::default(),
+                None,
+                &inventory,
+            )
+            .unwrap();
+        assert_eq!(preview.changes[0].status, InstallStatus::Installed);
+        assert_eq!(preview.changes[0].title, "Synthetic Xbox game");
+        let reviewed = preview.shortcut_selection.unwrap();
+        assert_eq!(reviewed.store_inputs, [game.clone()]);
+        super::super::validate_store_inputs(&settings, &reviewed.store_inputs).unwrap();
+        let planner = workspace.planner(&settings, 42).unwrap();
+        let legacy = planner
+            .preview(&[ChangeRequest::Upsert(DesiredShortcut {
+                source_id: game.id.to_string(),
+                title: game.title.clone(),
+                dispatcher: current_dispatcher().unwrap(),
+                token: state::hash(game.id.as_str().as_bytes()),
+                status: InstallStatus::Installed,
+                retain_portrait_mode: true,
+                artwork: Vec::new(),
+            })])
+            .unwrap();
+        planner
+            .apply_fixture_with_check(&legacy, &BTreeMap::new(), &|| Ok(()), || Ok(()))
+            .unwrap();
+        let old = workspace.managed(&settings, 42).unwrap().pop().unwrap();
+        assert_eq!(old.title, game.title);
+        assert!(old.title_matches_ledger);
+        let cleanup = LibraryDraft {
+            renames: BTreeMap::from([(
+                game.id.to_string(),
+                RenameSelection {
+                    old_title: old.title.clone(),
+                    title: "Synthetic Xbox game".into(),
+                    saved: None,
+                    cleanup: true,
+                },
+            )]),
+            ..Default::default()
+        };
+        let selection = workspace
+            .preview_shortcut_selection(&settings, 42, &cleanup, CollectionSkip::default())
+            .unwrap();
+        assert_eq!(selection.changes[0].app_id, old.app_id);
+        assert_eq!(selection.changes[0].title, "Synthetic Xbox game");
+        assert_eq!(
+            workspace.managed(&settings, 42).unwrap(),
+            std::slice::from_ref(&old)
+        );
+        let result = workspace.apply_shortcut_selection_with(&selection, |preview| {
+            workspace
+                .apply_shortcut_batch_with(
+                    preview,
+                    preview.shortcut_selection.as_ref().unwrap(),
+                    |planner, check| {
+                        planner.apply_fixture_with_check(
+                            &preview.plan,
+                            &BTreeMap::new(),
+                            &|| Ok(()),
+                            check,
+                        )
+                    },
+                )
+                .map(|_| ())
+        });
+        assert_eq!(result.error, None);
+        assert_eq!(result.renames, 1);
+        let updated = workspace.managed(&settings, 42).unwrap().pop().unwrap();
+        assert_eq!(updated.app_id, old.app_id);
+        assert_eq!(updated.title, "Synthetic Xbox game");
+        assert!(workspace.title_overrides(&settings, 42).unwrap().is_empty());
+
+        game.installation = InstallationState::NotInstalled;
+        crate::xbox::FIXTURE.set(Some(vec![game]));
+        assert!(super::super::validate_store_inputs(&settings, &reviewed.store_inputs).is_err());
+        settings.xbox_enabled = false;
+        assert!(
+            workspace
+                .shortcut_inventory(&settings, draft.additions.iter())
+                .other
+                .is_empty()
+        );
+        assert!(super::super::validate_store_inputs(&settings, &reviewed.store_inputs).is_err());
+        crate::xbox::FIXTURE.set(None);
     }
 
     #[test]
@@ -1289,7 +1500,7 @@ mod tests {
         let mut inventory = ShortcutInventory {
             source: EpicSource::Unavailable,
             epic: EpicSnapshot::default(),
-            gog: vec![game.clone()],
+            other: vec![game.clone()],
         };
         let preview = workspace
             .preview_shortcut_batch(
@@ -1316,12 +1527,12 @@ mod tests {
             preview.warnings,
         );
         assert_eq!(
-            preview.shortcut_selection.unwrap().gog_inputs.as_slice(),
+            preview.shortcut_selection.unwrap().store_inputs.as_slice(),
             std::slice::from_ref(&game)
         );
 
-        inventory.gog[0].installation = InstallationState::Installed;
-        inventory.gog[0].installation_evidence = InstallationEvidence::VerifiedManifest;
+        inventory.other[0].installation = InstallationState::Installed;
+        inventory.other[0].installation_evidence = InstallationEvidence::VerifiedManifest;
         let installed = workspace
             .preview_shortcut_batch(
                 &settings,
@@ -1348,7 +1559,7 @@ mod tests {
                 .contains("settings changed")
         );
 
-        inventory.gog.clear();
+        inventory.other.clear();
         assert!(
             workspace
                 .preview_shortcut_batch(
@@ -1435,6 +1646,7 @@ mod tests {
                             old_title: before.title.clone(),
                             title: desired.into(),
                             saved: Some(desired.into()),
+                            cleanup: false,
                         },
                     )]),
                     ..Default::default()

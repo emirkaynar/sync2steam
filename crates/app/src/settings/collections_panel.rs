@@ -104,7 +104,10 @@ impl Desktop {
                     .aria_label("All Sync2Steam games")
                     .disabled(disabled),
             ));
-            for store in STORES {
+            for store in STORES
+                .iter()
+                .filter(|store| store.key != "xbox" || self.settings_draft.xbox_enabled)
+            {
                 group = group.child(setting_field(
                     store.name,
                     Input::new(&self.collections.stores[store.key])

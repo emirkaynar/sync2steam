@@ -60,13 +60,33 @@ The shortcut writer and recovery have synthetic-profile tests. Validation in a d
 
 GOG games appear alongside Epic in the Library. Select them and click **Apply** to add Steam shortcuts. The scan combines local install records with ownership cached by Galaxy. From Steam, an uninstalled game opens its Galaxy page. Once installed, the same shortcut starts it through Galaxy or runs its standalone install directly.
 
-When you open or refresh the Library with a Steam profile selected, Sync2Steam links a full title that appears once in Epic and once in GOG. Matching ignores differences like trademark marks, capitalization, and Roman numerals versus digits. **Details → Stores** shows each copy's installation status and lets you link, unlink, or choose a preferred copy. **Settings → Stores → Preferred copies** sets the profile-wide order. GOG goes first by default, with installed copies preferred. If both copies already have Steam shortcuts, remove one and refresh to link them.
+## Titles and preferred copies
+
+Sync2Steam removes ™, ®, © and ℠ from default game names across stores. Xbox names also drop trailing platform labels such as (PC), for Windows and - Windows. Original names remain searchable. Custom titles take priority. When a managed Steam shortcut still has its original store name, review the suggested rename under pending changes and use **Apply** to publish it.
+
+Automatic artwork search tries the original and cleaned names and checks the full title of each candidate. It keeps Modern Warfare II and III distinct from Modern Warfare 2 and 3. If a result remains ambiguous, select artwork manually in Details.
+
+When you open or refresh the Library with a Steam profile selected, Sync2Steam links matching full titles across Epic, GOG and enabled Xbox libraries when each participating store has a single matching product. Uninstalled Game Pass catalog entries are excluded from automatic matching. Matching accounts for capitalization and common Roman numeral variants. **Details → Stores** shows each copy's installation status and lets you link, unlink, or choose a preferred copy. **Settings → Stores → Preferred copies** sets the profile-wide order. GOG goes first by default, with installed copies preferred. If multiple copies already have Steam shortcuts, keep one shortcut and refresh before linking them.
 
 Customize store badge colors under **Settings → Appearance**. With **Manage Steam collections** enabled, the next add/remove Apply puts all managed shortcuts in **S2S ·** and puts each shortcut in its store collections. A linked Epic/GOG shortcut appears in both **Epic ·** and **GOG ·**.
 
 **Settings → Stores → GOG Galaxy** has an optional **Close Galaxy after the game exits** setting. It applies to cold Galaxy launches from Steam on Galaxy 2.1.13.83. Galaxy stays open when it was already running or Sync2Steam cannot confirm cloud sync and an idle queue.
 
 Use `sync2steam library gog` to inspect the detected games from the CLI. For fixtures, `SYNC2STEAM_GOG_GALAXY_DIR` reads a specific data directory and its configured install folders. This override disables live Galaxy handoffs. No separate GOG sign-in is required.
+
+## Xbox on Windows
+
+Enable **Settings → Stores → Xbox → Include Xbox PC games**. Sync2Steam reads local Windows registrations, Xbox install manifests and the Xbox app's cache. It uses the current Windows user's registrations and needs no separate Microsoft sign-in. An uninstalled game opens its Microsoft Store page. Once installed, the same shortcut requests Windows activation of the registered game.
+
+The local cache can be incomplete or out of date. **Access unverified** identifies historical library entries. Xbox decides whether a game can be installed or played. A catalog listing alone cannot establish ownership. Some editions, games with missing metadata and titles managed by external launchers may be absent.
+
+The **Xbox** and **Game Pass** badges both default to Xbox green. You can change their colors independently under **Settings → Appearance**. Select **Xbox Game Pass** to browse cached PC catalog entries. This filter works without a subscription and uses a green **Game Pass** badge. Catalog-only games stay out of the default library and ordinary search. **Installed** also shows downloaded Game Pass games when no store filter is selected. A recognized direct library entry takes priority over catalog membership.
+
+**Preferred copies** supports Xbox alongside Epic and GOG. The default order is GOG, Epic, Xbox, with installed copies first. Select a specific copy in **Details → Stores** to override that order. A linked game keeps its existing shortcut and can appear in multiple store collections. Disabling Xbox leaves existing shortcuts in Steam.
+
+**Include Game Pass catalog** defaults to on when Xbox is enabled. Turn it off under **Settings → Stores → Xbox** to hide the filter and all Game Pass-only games, including installed ones. Your Xbox library and existing Steam shortcuts remain available. Sync2Steam remembers this choice if you disable and re-enable Xbox.
+
+Use `sync2steam library xbox` or `sync2steam library game-pass` to inspect each enabled group.
 
 ## Disclaimer
 

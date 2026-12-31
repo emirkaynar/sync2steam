@@ -21,6 +21,7 @@ mod state;
 mod steam_sync;
 mod title;
 mod workspace;
+mod xbox;
 
 thread_local! {
     static APPLICATION: RefCell<Option<ApplicationHandle>> = const { RefCell::new(None) };

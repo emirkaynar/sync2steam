@@ -306,6 +306,13 @@ fn a_healthy_edit_and_a_proven_deletion_survive_an_ambiguous_shortcut() {
     );
     assert_eq!(review.changes()[0].title, "My Steam Name");
     profile.apply_with(&review, &closed).unwrap();
+    let manually_renamed = profile.verified_shortcut_bindings().unwrap();
+    let manually_renamed = manually_renamed
+        .iter()
+        .find(|entry| entry.source_id == fixture.desired.source_id)
+        .unwrap();
+    assert_eq!(manually_renamed.title, "My Steam Name");
+    assert!(!manually_renamed.title_matches_ledger);
     let updated = read_document(profile);
     assert_eq!(updated.records[0], ambiguous_before);
     write_status_tag(&mut fields, InstallStatus::NotInstalled).unwrap();

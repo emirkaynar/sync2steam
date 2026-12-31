@@ -61,6 +61,10 @@ impl fmt::Display for InstallationState {
 pub enum ProductEvidence {
     LocalManifest,
     LauncherCache,
+    /// PC catalog availability alone does not imply a subscription.
+    GamePassCatalog,
+    /// Last-known Xbox library entry with no current proof of access.
+    XboxHistory,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

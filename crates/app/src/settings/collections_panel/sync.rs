@@ -54,7 +54,7 @@ impl Workspace {
             return Err("Save your Steam settings before syncing collections.".into());
         }
         let copies = self.copy_preferences(&settings, profile)?;
-        let mut stores = preferences.store_names();
+        let mut stores = preferences.enabled_store_names(&settings);
         stores.retain(|store, _| !options.skip.contains(&Scope::Store(store.clone())));
         let names = ShortcutCollectionNames {
             stores,
@@ -63,7 +63,7 @@ impl Workspace {
             links: copies
                 .links
                 .iter()
-                .map(|(id, link)| (id.clone(), BTreeSet::from([link.other.clone()])))
+                .map(|(id, link)| (id.clone(), link.alternates().map(str::to_owned).collect()))
                 .collect(),
         };
         if names.stores.is_empty() && names.aggregate.is_none() {

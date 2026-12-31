@@ -30,6 +30,10 @@ pub(crate) fn open_epic(handoff: &Handoff) -> Result<(), String> {
     open_with_fallback(&uri, super::explorer::open_uri, open_uri_direct)
 }
 
+pub(crate) fn open_xbox(target: &str) -> Result<(), String> {
+    open_uri_for(target, "Xbox or Microsoft Store")
+}
+
 pub(crate) fn open_gog(id: sync2steam_stores::gog::GogId) -> Result<(), String> {
     open_with_fallback(&id.galaxy_page(), super::explorer::open_uri, |uri| {
         open_uri_for(uri, "GOG Galaxy")

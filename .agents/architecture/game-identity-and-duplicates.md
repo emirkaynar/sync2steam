@@ -17,9 +17,9 @@ Design decision, 2026-11-21. The unit of publication is a launchable edition in 
 
 Sharing an executable can indicate a shared base game with unlockable extras. Preserve both SKUs and their paid content. Only treat them as launch-equivalent if edition-level evidence establishes the same playable content and launch behavior, or the user explicitly chooses to group them. Regional censorship, unavailable languages, mutually exclusive installations, different launch targets or incompatible saves merit separate review. Standalone expansions may have their own group. DLC, upgrades, passes and bundles do not independently become shortcuts without an identified launchable product.
 
-## Epic/GOG match policy
+## Epic, GOG and Xbox match policy
 
-Library refresh groups the local Epic and GOG inventory by normalized full title. An automatic pair requires exactly one product from each store in that title group, counted before saved links or exclusions are applied. The key normalizes case, spacing, punctuation, trademarks, common numeral forms and Game of the Year wording. It retains subtitles, release years and other edition names. Matching runs locally on every title with no per-game catalog or provider lookup. Relative ranking outside exact equality is for user-confirmed suggestions only.
+Library refresh groups Epic, GOG and enabled Xbox products by normalized full title. Exclude uninstalled Game Pass catalog entries. An automatic group requires two or three participating stores and exactly one eligible product from each, counted before saved links or exclusions are applied. The key normalizes case, spacing, punctuation, trademarks, common numeral forms and Game of the Year wording. It retains subtitles, release years and other edition names. Matching runs locally on every title with no per-game catalog or provider lookup. Relative ranking outside exact equality is for user-confirmed suggestions only.
 
 Keep previously saved links and pins, honor a saved separation on refresh, and retain the existing Steam shortcut as the anchor when only one copy is managed. Two managed shortcuts remain separate. A link updates profile preferences and leaves Steam files alone. Titles alone can conflate releases that use identical full names, so **Unlink copies** records a persistent correction.
 
@@ -53,3 +53,9 @@ The Windows Epic/GOG implementation stores two-copy links and priority per Steam
 Show one expandable row per publication group with edition, copy count, store and install states, active action, automatic/forced reason, and stale evidence. Offer separate rows, exclusions, merge/undo and preferred copy inline. Filter unresolved candidates. Bulk preview shows bindings being preserved or retired. Keep badges inside Sync2Steam.
 
 The [synthetic fixtures](../testing/duplicate-fixtures.md) specify positive, negative and recovery outcomes. Assert unchanged input yields an empty second plan. Uninstall changes install state only. Offline refresh never revokes. Group operations preserve every source. Global reordering never removes a pin. Metadata changes never move an existing shortcut without review. Native titles and user-created Steam records are read-only to reconciliation.
+
+### Default title cleanup
+
+Keep original product titles for search, cache keys and evidence. Default display names and new shortcut names remove ®, ™, © and ℠. Only Xbox strips trailing (PC), for Windows or a separated dash plus Windows. Preserve Preview, edition names, release years and subtitle text. User overrides take precedence. Match copies and artwork using cleaned store titles independent of custom names. Modern Warfare 2 and 3 differ from II and III, so preserve their numeral spelling.
+
+Existing managed shortcuts qualify for a reviewed title cleanup only when the local store name, observed Steam title and ledger title agree with no overriding or pending manual title. Refresh does not write a Steam name. Keep the profile, binding and old name checks through Apply. The Library and full artwork lookup share a four-query title budget and require a unique candidate at the best matching rank. Revision 3 retries older failed lookups while retaining successful matches and manual choices.

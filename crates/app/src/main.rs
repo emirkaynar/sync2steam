@@ -18,9 +18,9 @@ mod platform;
 mod settings;
 mod state;
 mod steam_sync;
-#[cfg(any(test, all(windows, feature = "desktop")))]
 mod title;
 mod workspace;
+mod xbox;
 
 fn main() -> ExitCode {
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();

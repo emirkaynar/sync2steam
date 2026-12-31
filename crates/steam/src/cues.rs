@@ -125,6 +125,8 @@ mask!(DOWNLOAD, "cues/assets/download-v1.png");
 mask!(NOT_INSTALLED, "cues/assets/not-installed-v1.png");
 mask!(EPIC, "cues/assets/epic-v1.png");
 mask!(GOG, "cues/assets/gog-v1.png");
+mask!(XBOX, "cues/assets/xbox-v1.png");
+mask!(GAME_PASS, "cues/assets/game-pass-v1.png");
 
 struct Badge {
     mask: &'static GrayImage,
@@ -207,11 +209,13 @@ fn layout(width: f32, height: f32, hero: bool, spec: &RenderSpec) -> io::Result<
         }
         if spec.store_corner == corner {
             let first_store = badges.len();
-            let mut seen = [false; 2];
+            let mut seen = [false; 4];
             for (name, color) in &spec.stores {
                 let (index, mask) = match name.as_str() {
                     "Epic" => (0, &*EPIC),
                     "GOG" => (1, &*GOG),
+                    "Xbox" => (2, &*XBOX),
+                    "Game Pass" => (3, &*GAME_PASS),
                     _ => continue,
                 };
                 if std::mem::replace(&mut seen[index], true) {

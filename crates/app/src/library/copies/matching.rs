@@ -4,32 +4,37 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sync2steam_core::{Product, StoreProductId};
 
-use crate::title::{clean_title, numeral_forms};
+use crate::title::{clean_title, numeral_forms, presentation};
 
-pub(in crate::library) fn automatic_pairs(
-    products: &[Product],
-) -> Vec<(StoreProductId, StoreProductId)> {
-    let mut by_title = BTreeMap::<_, [BTreeSet<_>; 2]>::new();
+pub(in crate::library) fn automatic_pairs(products: &[Product]) -> Vec<Vec<StoreProductId>> {
+    let mut by_title = BTreeMap::<_, [BTreeSet<_>; 3]>::new();
     for product in products {
         let store = match product.id.store() {
             "epic" => 0,
             "gog" => 1,
+            "xbox"
+                if product.evidence != sync2steam_core::ProductEvidence::GamePassCatalog
+                    || product.installation == sync2steam_core::InstallationState::Installed =>
+            {
+                2
+            }
             _ => continue,
         };
-        let key = title_key(&product.title);
+        let key = product_key(product);
         if !key.is_empty() {
             by_title.entry(key).or_default()[store].insert(&product.id);
         }
     }
     by_title
         .into_values()
-        .filter_map(|[epic, gog]| {
-            if epic.len() != 1 || gog.len() != 1 {
-                return None;
-            }
-            Some(((*epic.first()?).clone(), (*gog.first()?).clone()))
-        })
+        .filter(|stores| stores.iter().all(|products| products.len() <= 1))
+        .map(|stores| stores.into_iter().flatten().cloned().collect::<Vec<_>>())
+        .filter(|group| group.len() >= 2)
         .collect()
+}
+
+fn product_key(product: &Product) -> String {
+    title_key(&presentation(&product.id, &product.title))
 }
 
 fn title_key(title: &str) -> String {
@@ -52,17 +57,19 @@ mod suggestions {
         query: &str,
         products: impl Iterator<Item = &'a Product>,
     ) -> Vec<&'a Product> {
-        let target = title_key(&current.title);
+        let target = product_key(current);
         let search = title_key(query);
         let compact_search = search.replace(' ', "");
+        let contains_search =
+            |key: &str| key.contains(&search) || key.replace(' ', "").contains(&compact_search);
         let mut matches = products
             .filter_map(|product| {
-                let key = title_key(&product.title);
+                let key = product_key(product);
                 let rank = if search.is_empty() {
                     Some(similarity(&target, &key)?)
                 } else {
                     // An explicit search can find any title, including one with no automatic suggestion.
-                    if !key.contains(&search) && !key.replace(' ', "").contains(&compact_search) {
+                    if !contains_search(&key) && !contains_search(&title_key(&product.title)) {
                         return None;
                     }
                     similarity(&target, &key)
@@ -216,13 +223,58 @@ mod tests {
         ] {
             let epic = product("epic", "fixture:scene:release", first);
             let gog = product("gog", "1200000007", second);
-            let pair = (epic.id.clone(), gog.id.clone());
+            let pair = vec![epic.id.clone(), gog.id.clone()];
             assert_eq!(
                 automatic_pairs(&[epic.clone(), gog.clone()]),
                 vec![pair.clone()],
                 "{first}"
             );
             assert_eq!(automatic_pairs(&[gog, epic]), vec![pair], "{first}");
+        }
+    }
+
+    #[test]
+    fn xbox_platform_labels_do_not_prevent_cross_store_matches() {
+        let epic = product("epic", "fixture:one:release", "Lantern Keep II™");
+        for title in [
+            "Lantern Keep 2 (PC)",
+            "Lantern Keep 2 for Windows",
+            "Lantern Keep 2 - Windows",
+        ] {
+            let xbox = product("xbox", "ABCD12345678", title);
+            assert_eq!(
+                automatic_pairs(&[epic.clone(), xbox.clone()]),
+                [vec![epic.id.clone(), xbox.id.clone()]]
+            );
+            assert_eq!(candidates(&epic, "", [&xbox].into_iter()), [&xbox]);
+            assert_eq!(candidates(&epic, title, [&xbox].into_iter()), [&xbox]);
+        }
+    }
+
+    #[test]
+    fn edition_and_modern_warfare_numerals_remain_distinct() {
+        let epic = product("epic", "fixture:one:release", "Lantern Keep");
+        let xbox = product("xbox", "ABCD12345678", "Lantern Keep Deluxe (PC)");
+        assert!(automatic_pairs(&[epic.clone(), xbox.clone()]).is_empty());
+        assert_eq!(candidates(&epic, "", [&xbox].into_iter()), [&xbox]);
+
+        for (roman, arabic) in [("II", "2"), ("III", "3")] {
+            let modern = format!("Call of Duty®: Modern Warfare {roman}");
+            let epic = product("epic", "fixture:one:release", &modern);
+            let xbox = product("xbox", "ABCD12345678", &format!("{modern} (PC)"));
+            let original = product(
+                "xbox",
+                "ABCD12345679",
+                &format!("Call of Duty: Modern Warfare {arabic} (PC)"),
+            );
+            assert_eq!(
+                automatic_pairs(&[epic.clone(), xbox.clone(), original.clone()]),
+                [vec![epic.id.clone(), xbox.id.clone()]]
+            );
+            assert_eq!(
+                candidates(&epic, "", [&original, &xbox].into_iter()),
+                [&xbox]
+            );
         }
     }
 
@@ -239,6 +291,22 @@ mod tests {
         );
         assert!(automatic_pairs(&[epic.clone(), gog.clone(), same_store]).is_empty());
         assert!(automatic_pairs(&[epic, gog, another_copy]).is_empty());
+    }
+
+    #[test]
+    fn uninstalled_game_pass_catalog_entries_do_not_join_automatic_groups() {
+        use sync2steam_core::{InstallationState, ProductEvidence};
+        let epic = product("epic", "fixture:item:release", "Lantern Keep");
+        let gog = product("gog", "1234", "Lantern Keep");
+        let mut xbox = product("xbox", "ABCD12345678", "Lantern Keep");
+        xbox.evidence = ProductEvidence::GamePassCatalog;
+        assert_eq!(
+            automatic_pairs(&[epic.clone(), gog.clone(), xbox.clone()])[0].len(),
+            2
+        );
+        assert!(automatic_pairs(&[epic.clone(), xbox.clone()]).is_empty());
+        xbox.installation = InstallationState::Installed;
+        assert_eq!(automatic_pairs(&[epic, gog, xbox])[0].len(), 3);
     }
 
     #[test]

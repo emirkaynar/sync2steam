@@ -31,7 +31,7 @@ impl TargetState {
         workspace: &Workspace,
         settings: &Settings,
         account: u32,
-        pairs: &[(StoreProductId, StoreProductId)],
+        pairs: &[Vec<StoreProductId>],
     ) -> Self {
         let target = Self::read(workspace, settings, account, true);
         #[cfg(windows)]
@@ -99,7 +99,7 @@ pub(crate) struct Scan {
 
 pub(crate) struct LibrarySnapshot {
     pub(crate) products: Vec<Product>,
-    copy_pairs: Vec<(StoreProductId, StoreProductId)>,
+    copy_pairs: Vec<Vec<StoreProductId>>,
 }
 
 impl LibrarySnapshot {
@@ -112,14 +112,16 @@ impl LibrarySnapshot {
     }
 
     #[cfg(windows)]
-    pub(super) fn matching_copy(&self, id: &StoreProductId) -> Option<&StoreProductId> {
-        self.copy_pairs.iter().find_map(|(epic, gog)| {
-            if id == epic {
-                Some(gog)
-            } else {
-                (id == gog).then_some(epic)
-            }
-        })
+    pub(super) fn matching_copies<'a>(
+        &'a self,
+        id: &'a StoreProductId,
+    ) -> impl Iterator<Item = &'a StoreProductId> {
+        self.copy_pairs
+            .iter()
+            .find(|group| group.contains(id))
+            .into_iter()
+            .flatten()
+            .filter(move |other| *other != id)
     }
 }
 
@@ -127,6 +129,9 @@ impl Scan {
     pub(crate) fn load(workspace: &Workspace, settings: &Settings) -> Self {
         let mut products = workspace.scan(settings).products;
         products.extend(workspace.scan_gog().products);
+        if settings.xbox_enabled {
+            products.extend(workspace.scan_xbox(settings).products);
+        }
         let snapshot = LibrarySnapshot::new(products);
         let profiles = workspace.profiles(settings);
         let target = settings

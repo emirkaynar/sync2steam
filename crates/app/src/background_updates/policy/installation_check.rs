@@ -77,9 +77,11 @@ impl Workspace {
                 |settings| {
                     let sources = Sources::for_settings(settings);
                     if source.get().is_none() {
-                        source.set(Some(match &sources.epic {
-                            EpicSource::Unavailable => "GOG",
-                            _ => "Epic and GOG",
+                        source.set(Some(match (&sources.epic, sources.xbox_enabled) {
+                            (EpicSource::Unavailable, true) => "GOG and Xbox",
+                            (EpicSource::Unavailable, false) => "GOG",
+                            (_, true) => "Epic, GOG and Xbox",
+                            (_, false) => "Epic and GOG",
                         }));
                     }
                     sources
@@ -147,6 +149,7 @@ impl Workspace {
             on_ac_power,
             || true,
             |settings| Sources {
+                xbox_enabled: false,
                 epic: locate_epic(settings),
                 gog: None,
             },

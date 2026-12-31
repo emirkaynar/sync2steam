@@ -51,6 +51,10 @@ impl Workspace {
         settings: &Settings,
         id: &StoreProductId,
     ) -> Result<String, String> {
+        if id.store() == "xbox" {
+            return crate::xbox::action(settings, id)
+                .and_then(|action| crate::xbox::target(&action));
+        }
         if id.store() == "gog" {
             return Ok(gog_source::resolve(id)?.display());
         }
@@ -68,7 +72,14 @@ impl Workspace {
         id: &StoreProductId,
     ) -> Result<ManualLaunch, String> {
         let product = self.cli_product(settings, id)?;
-        let handoff = if id.store() == "gog" {
+        let handoff = if id.store() == "xbox" {
+            match crate::xbox::action(settings, id)? {
+                sync2steam_stores::xbox::XboxAction::Activate(_) => {
+                    "Launch the registered Xbox game"
+                }
+                sync2steam_stores::xbox::XboxAction::Store(_) => "Open the game in Microsoft Store",
+            }
+        } else if id.store() == "gog" {
             gog_source::resolve(id)?.description()
         } else {
             let game = EpicId::parse(id.as_str()).ok_or("Unsupported launch product.")?;
@@ -86,7 +97,7 @@ impl Workspace {
         let token = state::hash(id.as_str().as_bytes());
         self.register_launch(id.as_str(), &token)?;
         Ok(ManualLaunch {
-            title: product.title.clone(),
+            title: crate::title::presentation(id, &product.title),
             target,
             start_in,
             launch_options: format!("--launch {token}"),
@@ -126,6 +137,10 @@ impl Workspace {
             .inspect_err(|_| status("launch-resolution-failed"))?
         {
             return match action {
+                copies::Action::Xbox(action) => {
+                    status("linked-copy-selected-xbox");
+                    crate::xbox::dispatch(action, status)
+                }
                 copies::Action::Gog(action) => {
                     status("linked-copy-selected-gog");
                     self.dispatch_gog(action, status)
@@ -139,6 +154,16 @@ impl Workspace {
                     Ok(())
                 }
             };
+        }
+        if product.store() == "xbox" {
+            let action = settings
+                .as_ref()
+                .map_err(|_| "Cannot read Xbox settings.")?
+                .as_ref()
+                .ok_or("Xbox is disabled.")?;
+            let action = crate::xbox::action(action, &product)
+                .inspect_err(|_| status("launch-resolution-failed"))?;
+            return crate::xbox::dispatch(action, status);
         }
         if product.store() == "gog" {
             let action = gog_source::resolve(&product)
@@ -285,7 +310,12 @@ impl Workspace {
 }
 
 fn launch_product(source_id: &str) -> Option<StoreProductId> {
-    if EpicId::parse(source_id).is_some() || GogId::parse(source_id).is_some() {
+    if EpicId::parse(source_id).is_some()
+        || GogId::parse(source_id).is_some()
+        || source_id
+            .strip_prefix("xbox:")
+            .is_some_and(sync2steam_stores::xbox::valid_product_id)
+    {
         return crate::steam_sync::parse_source_id(source_id).ok();
     }
     None

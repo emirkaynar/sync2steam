@@ -50,7 +50,7 @@ pub struct Preview {
     status_inputs: Option<StatusInputs>,
     portrait_inputs: Option<ReviewedPortraits>,
     legacy_artwork_inputs: Option<LegacyArtworkInputs>,
-    gog_inputs: Vec<Product>,
+    store_inputs: Vec<Product>,
     title_inputs: BTreeMap<StoreProductId, Option<String>>,
     unified: Option<Box<cli_drafts::ReviewedLibrary>>,
     #[cfg(all(windows, feature = "desktop"))]
@@ -77,7 +77,17 @@ pub(crate) fn parse_source_id(source: &str) -> Result<StoreProductId, String> {
 }
 
 pub(crate) fn observe_installation(settings: &Settings, ids: &BTreeSet<String>) -> Observations {
-    observe_epic_source(EpicSource::for_settings(settings), ids)
+    let mut observed = observe_epic_source(EpicSource::for_settings(settings), ids);
+    if settings.xbox_enabled && ids.iter().any(|id| id.starts_with("xbox:")) {
+        for product in crate::xbox::scan().products {
+            if ids.contains(product.id.as_str()) && confirmed_status(&product).is_some() {
+                observed
+                    .states
+                    .insert(product.id.to_string(), product.installation);
+            }
+        }
+    }
+    observed
 }
 
 fn observe_epic_source(source: EpicSource, ids: &BTreeSet<String>) -> Observations {
@@ -284,6 +294,8 @@ impl Workspace {
             .iter()
             .any(|id| id.store() == "gog")
             .then(crate::gog_source::scan);
+        let xbox = (settings.xbox_enabled && additions.iter().any(|id| id.store() == "xbox"))
+            .then(|| self.scan_xbox(settings));
         let portrait_inputs = (needs_artwork_evidence(settings) && !additions.is_empty())
             .then(|| {
                 self.review_portrait_installation(
@@ -302,7 +314,7 @@ impl Workspace {
         if let Some(snapshot) = &gog {
             warnings.extend(snapshot.warnings.iter().cloned());
         }
-        let mut gog_inputs = Vec::new();
+        let mut store_inputs = Vec::new();
         let mut title_inputs = BTreeMap::new();
         let titles = if additions.is_empty() {
             BTreeMap::new()
@@ -313,6 +325,12 @@ impl Workspace {
         for id in additions {
             let product = match id.store() {
                 "epic" => Self::selected_product(&latest, id)?,
+                "xbox" => {
+                    let product = xbox.as_ref().and_then(|snapshot| snapshot.products.iter().find(|product| &product.id == id))
+                        .ok_or("Selected Xbox game is unavailable. Enable Xbox and refresh the library.")?;
+                    store_inputs.push(product.clone());
+                    product
+                }
                 "gog" => {
                     let product = gog
                         .as_ref()
@@ -320,7 +338,7 @@ impl Workspace {
                             snapshot.products.iter().find(|product| &product.id == id)
                         })
                         .ok_or("Selected GOG game is unavailable. Refresh the library.")?;
-                    gog_inputs.push(product.clone());
+                    store_inputs.push(product.clone());
                     product
                 }
                 _ => return Err("Unsupported store product.".into()),
@@ -363,7 +381,7 @@ impl Workspace {
             } else {
                 let saved = titles.get(id).cloned();
                 title_inputs.insert(id.clone(), saved.clone());
-                saved.unwrap_or_else(|| product.title.clone())
+                saved.unwrap_or_else(|| crate::title::presentation(id, &product.title))
             };
             let confirmed = confirmed_status(product);
             requests.push(ChangeRequest::Upsert(DesiredShortcut {
@@ -405,7 +423,7 @@ impl Workspace {
                 choices,
                 hidden_badges,
             }),
-            gog_inputs,
+            store_inputs,
             title_inputs,
             #[cfg(all(windows, feature = "desktop"))]
             shortcut_selection: None,
@@ -462,7 +480,7 @@ impl Workspace {
             }),
             portrait_inputs: None,
             legacy_artwork_inputs: None,
-            gog_inputs: Vec::new(),
+            store_inputs: Vec::new(),
             title_inputs: BTreeMap::new(),
             #[cfg(all(windows, feature = "desktop"))]
             shortcut_selection: None,
@@ -530,7 +548,7 @@ impl Workspace {
                 .map(|change| change.source_id.as_str())
         };
         let outcome = if preview.legacy_artwork_inputs.is_some()
-            || !preview.gog_inputs.is_empty()
+            || !preview.store_inputs.is_empty()
             || copy_additions().next().is_some()
         {
             planner.apply_unified_with_check(&preview.plan, &BTreeMap::new(), || {
@@ -567,17 +585,10 @@ impl Workspace {
                         ));
                     }
                 }
-                if !preview.gog_inputs.is_empty() {
-                    let products = crate::gog_source::scan().products;
-                    if preview
-                        .gog_inputs
-                        .iter()
-                        .any(|product| !products.contains(product))
-                    {
-                        return Err(std::io::Error::other(
-                            "The GOG library changed. Review the updated library.",
-                        ));
-                    }
+                if !preview.store_inputs.is_empty() {
+                    let current = self.settings().map_err(std::io::Error::other)?;
+                    validate_store_inputs(&current, &preview.store_inputs)
+                        .map_err(std::io::Error::other)?;
                 }
                 Ok(())
             })
@@ -646,6 +657,26 @@ impl Workspace {
             .and_then(|installation| installation.planner(profile, &self.root))
             .map_err(|error| format!("Steam profile {profile}: {error}"))
     }
+}
+
+fn validate_store_inputs(settings: &Settings, reviewed: &[Product]) -> Result<(), String> {
+    for (store, name) in [("gog", "GOG"), ("xbox", "Xbox")] {
+        let mut selected = reviewed.iter().filter(|p| p.id.store() == store).peekable();
+        if selected.peek().is_none() {
+            continue;
+        }
+        let current = match store {
+            "gog" => crate::gog_source::scan().products,
+            "xbox" if settings.xbox_enabled => crate::xbox::library(settings).products,
+            _ => return Err("Enable Xbox and refresh the library.".into()),
+        };
+        if selected.any(|product| !current.contains(product)) {
+            return Err(format!(
+                "The selected {name} games changed. Try Apply again."
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

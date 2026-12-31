@@ -303,7 +303,9 @@ impl Desktop {
         self.artwork.editing = false;
         self.artwork.details_error = None;
         if self.artwork.product.as_ref() != Some(id)
-            && let Some(title) = self.current_product().map(|product| product.title.clone())
+            && let Some(title) = self
+                .current_product()
+                .map(|product| crate::title::presentation(&product.id, &product.title))
         {
             self.artwork.reset_provider();
             self.artwork.selected.clear();
@@ -1249,18 +1251,22 @@ impl Desktop {
                 .copies
                 .links
                 .iter()
-                .filter_map(|(anchor, link)| {
-                    let id = crate::steam_sync::parse_source_id(anchor).ok()?;
-                    self.library
-                        .has_displayed_link(&id)
-                        .then_some(link.other.as_str())
+                .filter(|(anchor, _)| {
+                    crate::steam_sync::parse_source_id(anchor)
+                        .is_ok_and(|id| self.library.has_displayed_link(&id))
                 })
+                .flat_map(|(_, link)| link.alternates())
                 .collect();
             for product in &snapshot.products {
-                *stores.entry(product.id.store()).or_insert(0) += 1;
                 if self.library.selected.contains_key(&product.id) {
                     titles.insert(&product.id, self.library.display_title(product));
                 }
+                if !self.library.catalog_in_scope(product) {
+                    continue;
+                }
+                *stores
+                    .entry(crate::library::stores::badge_key(product))
+                    .or_insert(0) += 1;
                 if !hidden.contains(product.id.as_str()) {
                     match self.added_to_steam(&product.id) {
                         Some(true) => managed += 1,

@@ -1,6 +1,11 @@
 //! Resolve the visible parts of a Steam image without loading the image itself.
 use super::{ArtworkSelection, portrait_installation::Evidence};
-use crate::{library::stores::STORES, settings::Settings, state, workspace::Workspace};
+use crate::{
+    library::stores::{GAME_PASS, badge_stores},
+    settings::Settings,
+    state,
+    workspace::Workspace,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use sync2steam_steam::{
@@ -107,7 +112,7 @@ fn resolve(
         spec.status = Some(options.status_corner)
     }
     if options.stores {
-        for store in STORES {
+        for store in badge_stores() {
             if stores.first() == Some(&store.key)
                 || (prefs.all_linked_stores && stores.contains(&store.key))
             {
@@ -126,8 +131,12 @@ fn resolve(
     spec
 }
 
-fn store(id: &str) -> &str {
-    id.split_once(':').map_or("", |s| s.0)
+fn store<'a>(id: &'a str, evidence: Option<&Evidence>) -> &'a str {
+    if evidence.is_some_and(|e| e.game_pass.contains(id)) {
+        GAME_PASS.key
+    } else {
+        id.split_once(':').map_or("", |(key, _)| key)
+    }
 }
 
 fn spec_for(
@@ -139,17 +148,21 @@ fn spec_for(
 ) -> RenderSpec {
     let absent = evidence.and_then(|e| e.grayscale(id));
     match evidence.and_then(|e| e.links.get(id)) {
-        Some((other, _)) if settings.visual_cues.all_linked_stores => {
-            resolve(settings, slot, absent, &[store(id), store(other)], hidden)
+        Some((alternates, _)) if settings.visual_cues.all_linked_stores => {
+            let stores = std::iter::once(id)
+                .chain(alternates.iter().map(String::as_str))
+                .map(|id| store(id, evidence))
+                .collect::<Vec<_>>();
+            resolve(settings, slot, absent, &stores, hidden)
         }
         Some((_, launch)) => resolve(
             settings,
             slot,
             absent,
-            &[launch.as_deref().map_or("", store)],
+            &[launch.as_deref().map_or("", |id| store(id, evidence))],
             hidden,
         ),
-        None => resolve(settings, slot, absent, &[store(id)], hidden),
+        None => resolve(settings, slot, absent, &[store(id, evidence)], hidden),
     }
 }
 
@@ -245,6 +258,16 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_labels_xbox_and_game_pass_as_distinct_badges() {
+        let mut settings = Settings::default();
+        settings.visual_cues.portrait.stores = true;
+        let spec = preview_spec(&settings, ArtworkSlot::Portrait, true, &[GAME_PASS.key]);
+        assert_eq!(spec.stores, [("Game Pass".to_owned(), GAME_PASS.badge)]);
+        let spec = preview_spec(&settings, ArtworkSlot::Portrait, true, &["xbox"]);
+        assert_eq!(spec.stores, [("Xbox".to_owned(), 0x107c10)]);
+    }
     #[test]
     fn old_preferences_and_hero_bounds() {
         let mut settings: Settings =

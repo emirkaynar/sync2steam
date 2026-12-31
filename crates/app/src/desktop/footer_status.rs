@@ -201,10 +201,7 @@ impl Desktop {
                 action: FooterAction::Refresh,
                 transient: !activity.running && !activity.failed,
             });
-        let total = self
-            .snapshot
-            .as_ref()
-            .map_or(0, |scan| self.library.game_count(&scan.products));
+        let total = self.library.game_count;
         let counts = self.library.counts();
         let line = self
             .footer

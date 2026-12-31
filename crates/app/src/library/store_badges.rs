@@ -10,7 +10,7 @@ use gpui_kit::{
     },
     div, px, rgb,
 };
-use sync2steam_core::{Product, StoreProductId};
+use sync2steam_core::Product;
 
 use crate::{
     desktop::{
@@ -21,7 +21,11 @@ use crate::{
 };
 use gpui_kit::component::ActiveTheme;
 
-use super::{model::LibraryState, stores::STORES, view::store_name};
+use super::{
+    model::LibraryState,
+    stores::{badge_key, badge_stores},
+    view::store_name,
+};
 
 pub(super) const STORE_BADGES_COLUMN: f32 = 92.;
 
@@ -31,8 +35,7 @@ pub(crate) struct BadgeSettings {
 
 impl BadgeSettings {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
-        let colors = STORES
-            .iter()
+        let colors = badge_stores()
             .map(|store| {
                 (
                     store.key,
@@ -49,7 +52,7 @@ impl BadgeSettings {
         window: &mut Window,
         cx: &mut Context<Desktop>,
     ) {
-        for store in STORES {
+        for store in badge_stores() {
             self.colors[store.key].update(cx, |state, cx| {
                 state.set_value(
                     rgb(saved.get(store.key).copied().unwrap_or(store.badge) & 0xffffff),
@@ -66,7 +69,7 @@ impl BadgeSettings {
         cx: &Context<Desktop>,
     ) -> BTreeMap<String, u32> {
         let mut values = saved.clone();
-        for store in STORES {
+        for store in badge_stores() {
             let color = self.colors[store.key].read(cx).value().map(|color| {
                 let Rgba { r, g, b, .. } = Rgba::from(color);
                 let channel = |value: f32| (value.clamp(0., 1.) * 255.).round() as u32;
@@ -85,18 +88,26 @@ impl BadgeSettings {
 impl Desktop {
     pub(crate) fn store_badge_settings(&self, disabled: bool, cx: &Context<Self>) -> Div {
         setting_group("Store badges", cx)
-            .children(STORES.iter().map(|store| {
-                let row = if disabled {
-                    self.store_badge(store.key, cx)
-                } else {
-                    div().child(
-                        ColorPicker::new(&self.badge_settings.colors[store.key])
-                            .accessibility_label(format!("{} badge color", store.name))
-                            .small(),
-                    )
-                };
-                setting_row(store.name, row)
-            }))
+            .children(
+                badge_stores()
+                    .filter(|store| match store.key {
+                        "xbox" => self.settings_draft.xbox_enabled,
+                        "xbox-game-pass" => self.settings_draft.include_game_pass(),
+                        _ => true,
+                    })
+                    .map(|store| {
+                        let row = if disabled {
+                            self.store_badge(store.key, cx)
+                        } else {
+                            div().child(
+                                ColorPicker::new(&self.badge_settings.colors[store.key])
+                                    .accessibility_label(format!("{} badge color", store.name))
+                                    .small(),
+                            )
+                        };
+                        setting_row(store.name, row)
+                    }),
+            )
             .child(
                 div().self_end().child(
                     crate::desktop::controls::button("reset-store-badges", cx)
@@ -120,8 +131,7 @@ impl Desktop {
             .get(store)
             .copied()
             .or_else(|| {
-                STORES
-                    .iter()
+                badge_stores()
                     .find(|entry| entry.key == store)
                     .map(|entry| entry.badge)
             });
@@ -159,39 +169,26 @@ impl Desktop {
     pub(crate) fn store_label(&self, product: &Product, cx: &Context<Self>) -> Div {
         div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap_1()
+            .gap(px(2.))
             .whitespace_nowrap()
             .children(
                 self.library
-                    .displayed_stores(&product.id)
+                    .displayed_stores(product)
                     .into_iter()
-                    .flatten()
                     .map(|store| self.store_badge(store, cx)),
             )
     }
 }
 
 impl LibraryState {
-    pub(super) fn displayed_stores<'a>(&'a self, id: &'a StoreProductId) -> [Option<&'a str>; 2] {
-        let first = id.store();
-        let second = self
-            .has_displayed_link(id)
-            .then(|| self.copies.link_for(id.as_str()))
-            .flatten()
-            .and_then(|(anchor, link)| {
-                let other = if anchor == id.as_str() {
-                    &link.other
-                } else {
-                    anchor
-                };
-                let (other, _) = other.split_once(':')?;
-                (other != first).then_some(other)
-            });
-        let mut stores = [Some(first), second];
-        if second.is_some_and(|other| other < first) {
-            stores.swap(0, 1);
-        }
+    pub(super) fn displayed_stores<'a>(&'a self, product: &'a Product) -> Vec<&'a str> {
+        let mut stores = std::iter::once(badge_key(product))
+            .chain(self.linked_badges(&product.id).iter().map(String::as_str))
+            .collect::<Vec<_>>();
+        stores.sort_unstable();
+        stores.dedup();
         stores
     }
 }
@@ -200,7 +197,7 @@ impl LibraryState {
 mod tests {
     use super::*;
     use sync2steam_core::{
-        AccessEvidence, InstallationEvidence, InstallationState, ProductEvidence,
+        AccessEvidence, InstallationEvidence, InstallationState, ProductEvidence, StoreProductId,
     };
 
     #[test]
@@ -216,16 +213,32 @@ mod tests {
             });
         let mut library = LibraryState::default();
 
-        assert_eq!(library.displayed_stores(&gog.id), [Some("gog"), None]);
+        assert_eq!(library.displayed_stores(&gog), ["gog"]);
         library.copies.link(&gog.id, &epic.id).unwrap();
         library.project(std::slice::from_ref(&gog));
-        assert_eq!(library.displayed_stores(&gog.id), [Some("gog"), None]);
+        assert_eq!(library.displayed_stores(&gog), ["gog"]);
 
         let products = [gog, epic];
         library.project(&products);
+        assert_eq!(library.displayed_stores(&products[0]), ["epic", "gog"]);
+    }
+
+    #[test]
+    fn catalog_badge_uses_the_visible_products_evidence() {
+        let mut product = Product {
+            id: StoreProductId::new("xbox", "ABCD12345678").unwrap(),
+            title: "Fixture".into(),
+            installation: InstallationState::Unknown,
+            installation_evidence: InstallationEvidence::NoMatchingManifest,
+            evidence: ProductEvidence::GamePassCatalog,
+            access: AccessEvidence::Unknown,
+        };
+        let library = LibraryState::default();
         assert_eq!(
-            library.displayed_stores(&products[0].id),
-            [Some("epic"), Some("gog")]
+            library.displayed_stores(&product),
+            [super::super::stores::GAME_PASS.key]
         );
+        product.evidence = ProductEvidence::LauncherCache;
+        assert_eq!(library.displayed_stores(&product), ["xbox"]);
     }
 }

@@ -3,10 +3,10 @@ use gpui_kit::component::{Disableable, button::ButtonVariants, input::Input};
 use gpui_kit::{
     AppContext, Context, Div, Entity, FocusHandle, ParentElement, Styled, Window, div, px,
 };
-use sync2steam_core::{Product, StoreProductId};
+use sync2steam_core::{Product, ProductEvidence, StoreProductId};
 
 use super::{
-    copies::{CopyPreferences, StoreFirst, matching::candidates},
+    copies::{CopyPreferences, matching::candidates, preferred_product},
     view::store_name,
 };
 use crate::desktop::controls::button;
@@ -17,6 +17,7 @@ use crate::{
     },
     settings::dialog::{setting_group, setting_switch},
     steam_sync::parse_source_id,
+    title::presentation,
 };
 
 pub(crate) struct CopyEditor {
@@ -35,7 +36,7 @@ enum CopyEdit {
 
 impl CopyEditor {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Desktop>) -> Self {
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search the other store…"));
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search other stores…"));
         cx.subscribe_in(&query, window, |_, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -73,27 +74,36 @@ impl Desktop {
     pub(crate) fn render_copy_preferences(&self, disabled: bool, cx: &Context<Self>) -> Div {
         let disabled =
             disabled || self.valid_account().is_none() || self.copy_editor.load_error.is_some();
-        let order = self.copy_editor.settings_draft.first;
-        let ordering = div().flex().gap_2().children(
-            [
-                (StoreFirst::Gog, "GOG first"),
-                (StoreFirst::Epic, "Epic first"),
-            ]
-            .map(|(first, label)| {
-                let button = button(label, cx)
-                    .label(label)
-                    .toggled(order == first)
-                    .disabled(disabled)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.copy_editor.settings_draft.first = first;
-                        cx.notify();
-                    }));
-                if order == first {
-                    button.primary()
-                } else {
-                    button.ghost()
-                }
-            }),
+        let order = self.copy_editor.settings_draft.store_order();
+        let mut previous = None;
+        let ordering = div().flex().flex_col().gap_1().children(
+            order
+                .into_iter()
+                .enumerate()
+                .filter(|(_, store)| self.settings_draft.xbox_enabled || store.store() != "xbox")
+                .map(|(index, store)| {
+                    let before = previous.replace(index);
+                    let label = store_name(store.store());
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().child(label))
+                        .children(before.map(|before| {
+                            button(("copy-store-priority", index), cx)
+                                .label("Move up")
+                                .accessibility_label(format!("Move {label} up"))
+                                .ghost()
+                                .disabled(disabled)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut order = this.copy_editor.settings_draft.store_order();
+                                    order.swap(index, before);
+                                    this.copy_editor.settings_draft.set_store_order(order);
+                                    cx.notify();
+                                }))
+                        }))
+                }),
         );
         setting_group("Preferred copies", cx)
             .child(quiet(
@@ -126,21 +136,20 @@ impl Desktop {
         let snapshot = self.snapshot.as_ref()?;
         let preferences = &self.library.copies;
         let link = preferences.link_for(current.id.as_str());
-        let mut copies = vec![(current.id.as_str(), Some(current))];
-        if let Some((anchor, linked)) = link {
-            let other = if anchor == current.id.as_str() {
-                linked.other.as_str()
-            } else {
-                anchor
-            };
-            copies.push((
-                other,
-                snapshot
-                    .products
-                    .iter()
-                    .find(|item| item.id.as_str() == other),
-            ));
-        }
+        let mut copies = link.map_or_else(
+            || vec![(current.id.as_str(), Some(current))],
+            |(anchor, group)| {
+                group
+                    .members(anchor)
+                    .map(|id| {
+                        (
+                            id,
+                            snapshot.products.iter().find(|item| item.id.as_str() == id),
+                        )
+                    })
+                    .collect()
+            },
+        );
         copies.sort_unstable_by_key(|(id, _)| *id);
         let tokens = Tokens::read(cx);
         let mut panel = div()
@@ -148,7 +157,10 @@ impl Desktop {
             .flex_col()
             .gap(px(GAP))
             .children(copies.iter().map(|(id, product)| {
-                let store = id.split_once(':').map_or("", |(store, _)| store);
+                let store = product.map_or_else(
+                    || id.split_once(':').map_or("", |(store, _)| store),
+                    super::stores::badge_key,
+                );
                 let status = product.map_or_else(
                     || "Unavailable".to_owned(),
                     |game| game.installation.to_string(),
@@ -170,64 +182,91 @@ impl Desktop {
                             .child(self.store_badge(store, cx))
                             .child(quiet(status, cx)),
                     )
-                    .children(product.map(|game| div().child(game.title.clone())))
+                    .children(product.map(|game| div().child(presentation(&game.id, &game.title))))
+                    .children(
+                        product
+                            .and_then(|game| match game.evidence {
+                                ProductEvidence::XboxHistory => Some("Access unverified"),
+                                ProductEvidence::GamePassCatalog => {
+                                    Some("Subscription access unverified")
+                                }
+                                _ => None,
+                            })
+                            .map(|access| quiet(access, cx)),
+                    )
             }));
         if let Some(error) = &self.copy_editor.load_error {
             return Some(panel.child(notice(error.clone(), true, cx)));
         }
-        if !matches!(current.id.store(), "epic" | "gog") || self.valid_account().is_none() {
+        if !matches!(current.id.store(), "epic" | "gog" | "xbox") || self.valid_account().is_none()
+        {
             return Some(panel);
         }
         let disabled = self.is_busy();
         if let Some((anchor, link)) = link {
-            if self
+            let separate_shortcuts = self
                 .managed
                 .iter()
-                .any(|shortcut| shortcut.source_id == link.other)
-            {
+                .any(|shortcut| link.contains_alternate(&shortcut.source_id));
+            if separate_shortcuts {
                 panel = panel.child(quiet(
-                    "Both copies have managed Steam shortcuts. Remove one shortcut to share an entry.",
+                    "Copies in this group have separate Steam shortcuts. Remove alternate shortcuts to share an entry.",
+                    cx,
+                ));
+            } else if let Some(preferred) = preferred_product(
+                preferences,
+                copies.iter().filter_map(|(_, product)| *product),
+                link.pin.as_deref(),
+            ) {
+                let store = store_name(preferred.id.store());
+                let action = match preferred.installation {
+                    sync2steam_core::InstallationState::Installed => format!("Play via {store}"),
+                    _ if preferred.id.store() == "xbox" => {
+                        "Open the Xbox game in Microsoft Store".into()
+                    }
+                    _ => format!("Install via {store}"),
+                };
+                panel = panel.child(quiet(format!("{action} based on the library scan."), cx));
+            } else if let Some(pin) = link.pin.as_deref() {
+                let store = store_name(pin.split_once(':').map_or("", |(store, _)| store));
+                panel = panel.child(quiet(
+                    format!("The pinned {store} copy is unavailable in this scan."),
                     cx,
                 ));
             }
-            let choices = [None, Some(anchor.to_owned()), Some(link.other.clone())];
+            let choices =
+                std::iter::once(None).chain(link.members(anchor).map(|id| Some(id.to_owned())));
             let heading = div()
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .child("Preferred store");
-            let buttons =
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .children(choices.into_iter().enumerate().map(|(index, choice)| {
-                        let label = choice
-                            .as_deref()
-                            .map_or("Automatic", |id| {
-                                store_name(id.split_once(':').map_or("", |(store, _)| store))
-                            })
-                            .to_owned();
-                        let selected = choice == link.pin;
-                        let anchor = anchor.to_owned();
-                        let button = button(("preferred-copy", index), cx)
-                            .min_h(px(28.))
-                            .label(label.clone())
-                            .accessibility_label(format!("Preferred store: {label}"))
-                            .toggled(selected)
-                            .disabled(disabled)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.edit_copy_link(
-                                    &anchor,
-                                    CopyEdit::Pin(choice.clone()),
-                                    window,
-                                    cx,
-                                );
-                            }));
-                        if selected {
-                            button.primary()
-                        } else {
-                            button.ghost()
-                        }
-                    }));
+            let buttons = div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .children(choices.enumerate().map(|(index, choice)| {
+                    let label = choice
+                        .as_deref()
+                        .map_or("Automatic", |id| {
+                            store_name(id.split_once(':').map_or("", |(store, _)| store))
+                        })
+                        .to_owned();
+                    let selected = choice == link.pin;
+                    let anchor = anchor.to_owned();
+                    let button = button(("preferred-copy", index), cx)
+                        .min_h(px(28.))
+                        .label(label.clone())
+                        .accessibility_label(format!("Preferred store: {label}"))
+                        .toggled(selected)
+                        .disabled(disabled)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.edit_copy_link(&anchor, CopyEdit::Pin(choice.clone()), window, cx);
+                        }));
+                    if selected {
+                        button.primary()
+                    } else {
+                        button.ghost()
+                    }
+                }));
             let anchor = anchor.to_owned();
             panel = panel.child(heading).child(buttons).child(
                 div().self_start().child(
@@ -244,41 +283,41 @@ impl Desktop {
         } else {
             #[cfg(windows)]
             if self.added_to_steam(&current.id) == Some(true)
-                && let Some(other) = snapshot.matching_copy(&current.id)
-                && !preferences.kept_separate(current.id.as_str(), other.as_str())
-                && self
-                    .managed
-                    .iter()
-                    .any(|shortcut| shortcut.source_id == other.as_str())
+                && snapshot.matching_copies(&current.id).any(|other| {
+                    !preferences.kept_separate(current.id.as_str(), other.as_str())
+                        && self
+                            .managed
+                            .iter()
+                            .any(|shortcut| shortcut.source_id == other.as_str())
+                })
             {
                 panel = panel.child(quiet(
-                    "Both copies already have Steam shortcuts. Remove one, then refresh to link them.",
+                    "Matching copies already have Steam shortcuts. Remove alternate shortcuts, then refresh to link them.",
                     cx,
                 ));
             }
-            let other_store = if current.id.store() == "epic" {
-                "gog"
-            } else {
-                "epic"
-            };
-            if !snapshot
-                .products
-                .iter()
-                .any(|item| item.id.store() == other_store)
-            {
-                return Some(panel);
-            }
+        }
+        let available = |item: &Product| self.can_link_copy(&current.id, &item.id);
+        if snapshot.products.iter().any(available) {
             if self.copy_editor.picking {
                 let query = self.copy_editor.query.read(cx).value();
                 let items = candidates(
                     current,
                     &query,
                     snapshot.products.iter().filter(|item| {
-                        item.id.store() == other_store
-                            && preferences.link_for(item.id.as_str()).is_none()
+                        available(item)
                             && (!query.trim().is_empty()
-                                || !preferences
-                                    .kept_separate(current.id.as_str(), item.id.as_str()))
+                                || link.map_or_else(
+                                    || {
+                                        !preferences
+                                            .kept_separate(current.id.as_str(), item.id.as_str())
+                                    },
+                                    |(anchor, group)| {
+                                        group.members(anchor).all(|id| {
+                                            !preferences.kept_separate(id, item.id.as_str())
+                                        })
+                                    },
+                                ))
                     }),
                 );
                 panel = panel
@@ -292,7 +331,7 @@ impl Desktop {
                             .child(
                                 div()
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child(format!("Find a {} copy", store_name(other_store))),
+                                    .child("Find another store copy"),
                             )
                             .child(
                                 button("stop-copy-search", cx)
@@ -322,7 +361,8 @@ impl Desktop {
                     .children(items.into_iter().map(|item| {
                         let first = current.id.clone();
                         let other = item.id.clone();
-                        let label = format!("Link {}", item.title);
+                        let title = presentation(&item.id, &item.title);
+                        let label = format!("Link {title}");
                         div()
                             .flex()
                             .items_center()
@@ -331,7 +371,8 @@ impl Desktop {
                             .p_2()
                             .rounded(px(CONTROL))
                             .bg(tokens.pill)
-                            .child(div().min_w_0().child(item.title.clone()))
+                            .child(div().min_w_0().child(title))
+                            .child(self.store_badge(super::stores::badge_key(item), cx))
                             .child(
                                 button(format!("link-copy-{}", item.id.as_str()), cx)
                                     .min_h(px(28.))
@@ -348,7 +389,7 @@ impl Desktop {
                     div().self_start().child(
                         button("start-copy-search", cx)
                             .min_h(px(28.))
-                            .label(format!("Link a {} copy…", store_name(other_store)))
+                            .label("Link another copy…")
                             .track_focus(&self.copy_editor.link_focus)
                             .ghost()
                             .disabled(disabled)
@@ -369,6 +410,22 @@ impl Desktop {
         )
     }
 
+    pub(super) fn can_link_copy(&self, current: &StoreProductId, other: &StoreProductId) -> bool {
+        let prefs = &self.library.copies;
+        matches!(current.store(), "epic" | "gog" | "xbox")
+            && matches!(other.store(), "epic" | "gog" | "xbox")
+            && current.store() != other.store()
+            && prefs.link_for(other.as_str()).is_none()
+            && prefs
+                .link_for(current.as_str())
+                .is_none_or(|(anchor, group)| {
+                    group.members(anchor).all(|id| {
+                        id.split_once(':')
+                            .is_some_and(|(store, _)| store != other.store())
+                    })
+                })
+    }
+
     fn link_game_copies(
         &mut self,
         first: &StoreProductId,
@@ -376,7 +433,11 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let first_added = self.added_to_steam(first) == Some(true);
+        let existing = self.library.copies.link_for(first.as_str());
+        let first = existing
+            .and_then(|(anchor, _)| parse_source_id(anchor).ok())
+            .unwrap_or_else(|| first.clone());
+        let first_added = self.added_to_steam(&first) == Some(true);
         let other_added = self.added_to_steam(other) == Some(true);
         if first_added && other_added {
             self.copy_editor.picker_error = Some(
@@ -386,17 +447,18 @@ impl Desktop {
             cx.notify();
             return;
         }
-        let (anchor, alternate) = if other_added {
-            (other, first)
-        } else {
-            (first, other)
-        };
         let mut replacement = self.library.copies.clone();
-        if let Err(error) = replacement.link(anchor, alternate) {
+        if let Err(error) = replacement.link(&first, other) {
             self.copy_editor.picker_error = Some(error);
             cx.notify();
             return;
         }
+        let anchor = if other_added {
+            replacement.reanchor(first.as_str(), other.as_str());
+            other
+        } else {
+            &first
+        };
         self.apply_copy_edit(replacement, anchor.clone(), window, cx);
     }
 

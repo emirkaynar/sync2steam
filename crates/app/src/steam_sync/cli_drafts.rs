@@ -245,12 +245,34 @@ impl Workspace {
         let mut bytes = 0;
         let mut covered = BTreeSet::new();
         let mut title_inputs = BTreeMap::new();
+        let mut store_inputs = Vec::new();
         if !additions.is_empty() {
             let titles = self.title_overrides(settings, profile)?;
-            let snapshot = self.scan_epic(&observed.source);
+            let snapshot = if additions.iter().any(|id| id.starts_with("epic:")) {
+                self.scan_epic(&observed.source)
+            } else {
+                Default::default()
+            };
             warnings.extend(snapshot.warnings.iter().cloned());
+            let mut other = Vec::new();
+            if additions.iter().any(|id| id.starts_with("gog:")) {
+                other.extend(crate::gog_source::scan().products);
+            }
+            if settings.xbox_enabled && additions.iter().any(|id| id.starts_with("xbox:")) {
+                other.extend(self.scan_xbox(settings).products);
+            }
             for source in &additions {
-                let product = Self::selected_product(&snapshot, &parse_source_id(source)?)?;
+                let id = parse_source_id(source)?;
+                let product = if id.store() == "epic" {
+                    Self::selected_product(&snapshot, &id)?
+                } else {
+                    let product = other
+                        .iter()
+                        .find(|p| p.id == id)
+                        .ok_or("Selected store game is unavailable. Refresh the library.")?;
+                    store_inputs.push(product.clone());
+                    product
+                };
                 let title = titles.get(&product.id).cloned();
                 title_inputs.insert(product.id.clone(), title.clone());
                 let art = self.review_assets(
@@ -268,7 +290,8 @@ impl Workspace {
                 let grayscale = artwork_evidence.and_then(|observed| observed.grayscale(source));
                 requests.push(ChangeRequest::Upsert(DesiredShortcut {
                     source_id: source.clone(),
-                    title: title.unwrap_or_else(|| product.title.clone()),
+                    title: title
+                        .unwrap_or_else(|| crate::title::presentation(&product.id, &product.title)),
                     dispatcher: dispatcher.clone(),
                     token: state::hash(source.as_bytes()),
                     status: confirmed
@@ -327,12 +350,17 @@ impl Workspace {
         }
         let plan = if collections {
             let names = ShortcutCollectionNames {
-                stores: prefs.store_names(),
+                stores: prefs.enabled_store_names(settings),
                 aggregate: Some(prefs.aggregate.clone()),
                 links: copies
                     .links
                     .iter()
-                    .map(|(anchor, link)| (anchor.clone(), BTreeSet::from([link.other.clone()])))
+                    .map(|(anchor, link)| {
+                        (
+                            anchor.clone(),
+                            link.alternates().map(str::to_owned).collect(),
+                        )
+                    })
                     .collect(),
             };
             planner.preview_unified_with_shortcut_collections(
@@ -413,7 +441,7 @@ impl Workspace {
             status_inputs: None,
             portrait_inputs,
             legacy_artwork_inputs: None,
-            gog_inputs: Vec::new(),
+            store_inputs,
             title_inputs,
             #[cfg(all(windows, feature = "desktop"))]
             shortcut_selection: None,
@@ -456,6 +484,7 @@ impl Workspace {
             {
                 return Err("Installation status changed. Review the updated library.".into());
             }
+            super::validate_store_inputs(&settings, &preview.store_inputs)?;
             self.validate_title_inputs(&settings, profile, &preview.title_inputs)?;
             if let Some(observed) = &preview.portrait_inputs
                 && self.review_portrait_installation(

@@ -2,6 +2,7 @@ use sync2steam_core::StoreProductId;
 use sync2steam_stores::{
     epic::{EpicId, Handoff},
     gog,
+    xbox::XboxAction,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, MessageBoxW,
@@ -16,6 +17,7 @@ use crate::{
 pub(super) enum Action {
     Gog(gog_source::Action),
     Epic(PreparedLaunch),
+    Xbox(XboxAction),
     Cancelled,
 }
 
@@ -53,11 +55,14 @@ impl Workspace {
             .any(|shortcut| shortcut.source_id == original.as_str() && shortcut.token == token)
             || managed
                 .iter()
-                .any(|shortcut| shortcut.source_id == link.other)
+                .any(|shortcut| link.contains_alternate(&shortcut.source_id))
         {
             return Ok(None);
         }
-        let other = launch_product(&link.other).ok_or("The linked copy is invalid.")?;
+        let products = link
+            .members(original.as_str())
+            .map(|id| launch_product(id).ok_or("The linked copy is invalid."))
+            .collect::<Result<Vec<_>, _>>()?;
         let settings = settings
             .as_ref()
             .map_err(Clone::clone)?
@@ -72,30 +77,33 @@ impl Workspace {
             }
             Ok::<(), String>(())
         };
-        let candidates = [resolve(original, &settings), resolve(&other, &settings)];
+        let candidates = products
+            .iter()
+            .map(|product| resolve(product, &settings))
+            .collect::<Vec<_>>();
         verify_selection()?;
         if let Some(pin) = link.pin.as_deref() {
-            let [first, second] = candidates;
-            let (pinned, alternate) = if first.id == pin {
-                (first, second)
-            } else {
-                (second, first)
-            };
-            if let Some(action) = pinned.action {
+            let mut alternatives = candidates;
+            if let Some(index) = alternatives.iter().position(|copy| copy.id == pin)
+                && let Some(action) = alternatives.swap_remove(index).action
+            {
                 return Ok(Some(action));
             }
-            let preferred = name(pinned.id);
-            let Some(action) = alternate.action else {
+            let preferred = name(pin);
+            let alternate = preferences.preferred(alternatives);
+            let Some(alternate) = alternate else {
                 return Err(format!(
                     "The preferred {preferred} copy is unavailable. Open its store or change the preferred copy in Sync2Steam."
                 ));
             };
-            if confirm_alternate(preferred, &action) {
-                let selected = if alternate.id == original.as_str() {
-                    original
-                } else {
-                    &other
-                };
+            if confirm_alternate(
+                preferred,
+                alternate.action.as_ref().expect("available copy"),
+            ) {
+                let selected = products
+                    .iter()
+                    .find(|product| product.as_str() == alternate.id)
+                    .ok_or("The alternate copy changed. Press Play again.")?;
                 let latest = resolve(selected, &settings);
                 verify_selection()?;
                 return latest
@@ -107,7 +115,7 @@ impl Workspace {
             return Ok(Some(Action::Cancelled));
         }
         preferences.preferred(candidates).and_then(|copy| copy.action).map(Some)
-            .ok_or_else(|| "Neither linked copy is ready to play or install. Check Epic and GOG Galaxy, then retry.".into())
+            .ok_or_else(|| "None of the linked copies is ready to play or install. Check the linked stores, then retry.".into())
     }
 }
 
@@ -123,6 +131,10 @@ fn resolve<'a>(product: &'a StoreProductId, settings: &Settings) -> Candidate<'a
             .then(|| prepare_launch(&source, &id, settings.close_epic_after_game))
             .filter(|prepared| !matches!(prepared.handoff, Handoff::Library))
             .map(Action::Epic)
+    } else if product.store() == "xbox" {
+        crate::xbox::action(settings, product)
+            .ok()
+            .map(Action::Xbox)
     } else {
         gog_source::resolve(product)
             .ok()
@@ -137,6 +149,7 @@ fn resolve<'a>(product: &'a StoreProductId, settings: &Settings) -> Candidate<'a
             matches!(
                 action,
                 Action::Gog(gog_source::Action::Play(_) | gog_source::Action::GalaxyPlay(..))
+                    | Action::Xbox(XboxAction::Activate(_))
                     | Action::Epic(PreparedLaunch {
                         handoff: Handoff::Launch(_),
                         ..
@@ -148,10 +161,10 @@ fn resolve<'a>(product: &'a StoreProductId, settings: &Settings) -> Candidate<'a
 }
 
 fn name(id: &str) -> &'static str {
-    if id.starts_with("gog:") {
-        "GOG"
-    } else {
-        "Epic"
+    match id.split_once(':').map(|(store, _)| store) {
+        Some("gog") => "GOG",
+        Some("xbox") => "Xbox",
+        _ => "Epic",
     }
 }
 
@@ -164,6 +177,8 @@ fn confirm_alternate(preferred: &str, alternate: &Action) -> bool {
             ..
         }) => "open the Epic installer",
         Action::Epic(_) => "play the Epic copy",
+        Action::Xbox(XboxAction::Activate(_)) => "play the Xbox copy",
+        Action::Xbox(XboxAction::Store(_)) => "open the Xbox copy in Microsoft Store",
         Action::Cancelled => return false,
     };
     let message: Vec<_> = format!(

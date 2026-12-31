@@ -284,6 +284,14 @@ impl Desktop {
                         clear_destination(this);
                     }
                     this.settings = settings;
+                    if !this.settings.xbox_enabled {
+                        this.library.stores.remove("xbox");
+                    }
+                    if !this.settings.include_game_pass() {
+                        this.library
+                            .stores
+                            .remove(crate::library::stores::GAME_PASS.key);
+                    }
                     this.apply_appearance(window, cx);
                     this.reset_library_art();
                     this.reset_settings_inputs(window, cx);
@@ -730,7 +738,26 @@ impl Desktop {
                         |view, value| view.settings_draft.close_galaxy_after_game = value,
                         cx,
                     ))
-                    .child(quiet("Applies when Sync2Steam opens Galaxy from Steam and can confirm sync and downloads are finished.", cx))),
+                    .child(quiet("Applies when Sync2Steam opens Galaxy from Steam and can confirm sync and downloads are finished.", cx)))
+                .child(setting_group("Xbox", cx)
+                    .child(setting_switch(
+                        "enable-xbox",
+                        "Include Xbox PC games",
+                        draft.xbox_enabled,
+                        appearance_disabled,
+                        |view, value| view.settings_draft.xbox_enabled = value,
+                        cx,
+                    ))
+                    .child(quiet("Reads installed games and cached library history. Access may have changed.", cx))
+                    .child(setting_switch(
+                        "enable-xbox-game-pass",
+                        "Include Game Pass catalog",
+                        draft.include_game_pass(),
+                        appearance_disabled || !draft.xbox_enabled,
+                        |view, value| view.settings_draft.xbox_game_pass_enabled = value,
+                        cx,
+                    ))
+                    .child(quiet("Browse with the Xbox Game Pass filter. Turning this off also hides installed Game Pass-only games.", cx))),
             Category::Background => self.background_settings(appearance_disabled, cx),
             Category::Advanced => self.render_advanced_settings(appearance_disabled, disabled, cx),
             Category::About => self.render_about(cx),

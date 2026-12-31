@@ -83,7 +83,13 @@ impl Desktop {
             .as_ref()
             .into_iter()
             .flat_map(|snapshot| &snapshot.products)
-            .map(|product| (product.id.clone(), product.title.clone()))
+            .map(|product| {
+                (
+                    product.id.clone(),
+                    crate::title::presentation(&product.id, &product.title),
+                    crate::library::stores::badge_key(product).to_owned(),
+                )
+            })
             .collect();
         let cancelled = self.artwork_settings.cues.cancelled.clone();
         let task = cx.background_spawn(async move {
@@ -469,22 +475,24 @@ fn menu<T: Copy + PartialEq + 'static>(
 fn select_sample(
     workspace: &Workspace,
     settings: &Settings,
-    mut products: Vec<(StoreProductId, String)>,
+    mut products: Vec<(StoreProductId, String, String)>,
     previous: Option<&StoreProductId>,
     cancelled: &AtomicBool,
 ) -> Sample {
     let random = RandomState::new();
-    products.sort_by_cached_key(|(id, _)| random.hash_one(id));
+    products.sort_by_cached_key(|(id, _, _)| random.hash_one(id));
     // Bound disk reads but keep the previous game as a last resort even
     // when it falls outside this shuffle's random sample.
     let last = previous.and_then(|id| {
-        let index = products.iter().position(|(candidate, _)| candidate == id)?;
+        let index = products
+            .iter()
+            .position(|(candidate, _, _)| candidate == id)?;
         Some(products.swap_remove(index))
     });
     products.truncate(128);
     products.extend(last);
     let mut partial = None;
-    for (id, title) in products {
+    for (id, title, store) in products {
         if cancelled.load(Ordering::Relaxed) {
             break;
         }
@@ -505,7 +513,7 @@ fn select_sample(
         ];
         let sample = Sample {
             title,
-            store: id.store().into(),
+            store,
             id: Some(id),
             bases,
             fallback_base: None,
@@ -579,7 +587,7 @@ mod tests {
                     std::fs::write(&source, bytes.get_ref()).unwrap();
                     workspace.import_artwork(&id, slot, &source).unwrap();
                 }
-                (id, format!("Game {n}"))
+                (id, format!("Game {n}"), "epic".to_owned())
             })
             .collect::<Vec<_>>();
         let cancelled = AtomicBool::new(false);

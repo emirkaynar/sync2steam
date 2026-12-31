@@ -55,7 +55,7 @@ enum Choice {
 impl Choice {
     fn name(&self) -> &str {
         match self {
-            Self::Store(store) => store_name(store),
+            Self::Store(store) => store_filter_name(store),
             Self::Installation(value) => value.name(),
             Self::SteamStatus(value) => value.name(),
             Self::Sort(value) => value.name(),
@@ -179,16 +179,17 @@ impl Desktop {
             }];
         }
         let mut groups = Vec::new();
-        if show_store_filter(self.toolbar.stores.len()) {
+        if show_store_filter(self.store_choice_count()) {
+            let mut stores = self.toolbar.stores.clone();
+            if self.settings.xbox_enabled {
+                stores.insert("xbox".into());
+            }
+            if self.settings.include_game_pass() {
+                stores.insert(GAME_PASS.key.into());
+            }
             groups.push(ChoiceGroup {
                 name: Some("Store"),
-                choices: self
-                    .toolbar
-                    .stores
-                    .iter()
-                    .cloned()
-                    .map(Choice::Store)
-                    .collect(),
+                choices: stores.into_iter().map(Choice::Store).collect(),
             });
         }
         groups.extend([

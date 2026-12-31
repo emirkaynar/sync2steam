@@ -1,7 +1,7 @@
 # Visual cue artwork
 
 The SVGs are the editable masters. The download glyph is original project artwork.
-Epic, GOG and Not installed are plain text in outlined Inter, taken from the
+Epic, GOG, Xbox, Game Pass and Not installed are plain text in outlined Inter, taken from the
 Inter variable font shipped in cosmic-text 0.19.0 at weight 700, optical size
 14. The store names are identifiers. See [Inter's SIL Open Font License](Inter-OFL.txt).
 The fallback title uses the unmodified [Noto Sans](NotoSans-OFL.txt) font

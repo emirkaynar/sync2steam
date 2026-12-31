@@ -123,6 +123,8 @@ pub struct PlannedChange {
 pub struct ManagedShortcut {
     pub source_id: String,
     pub title: String,
+    /// The live shortcut title matches the title recorded by Sync2Steam.
+    pub title_matches_ledger: bool,
     pub app_id: u32,
     pub status: InstallStatus,
     pub token: String,

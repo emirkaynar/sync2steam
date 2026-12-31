@@ -72,6 +72,7 @@ fn expected_draft(selection: &Selection) -> LibraryDraft {
                 title,
                 desired,
                 saved,
+                cleanup,
                 ..
             } => {
                 draft.renames.insert(
@@ -80,6 +81,7 @@ fn expected_draft(selection: &Selection) -> LibraryDraft {
                         old_title: title.clone(),
                         title: desired.clone(),
                         saved: saved.clone(),
+                        cleanup: *cleanup,
                     },
                 );
             }
