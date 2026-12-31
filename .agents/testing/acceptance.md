@@ -2,6 +2,12 @@
 
 ## Recorded checks
 
+### CI routing and dependency reuse · 2026-12-31
+
+- [CI workflow](../../.github/workflows/ci.yml) passed actionlint 1.7.12. Twenty local Git diffs exercised the PR selection script, including mixed changes, deletions, paths with spaces and renames into documentation. The version check and three release policy tests passed. Publication and download verification steps matched the previous workflow.
+- Windows x64 MSVC with CI profile settings passed formatting, strict workspace Clippy, 363 workspace tests (five ignored), 137 headless app tests, the seven targeted headless entry-point tests and release packaging with extracted CLI checks. Fixtures used a synthetic NTFS root. The cache preparation command removed workspace binaries and retained 497 dependency libraries. A repeat headless entry-point build compiled only the four workspace crates and all seven tests passed.
+- Local reuse omits archive transfer. Check cache size, restore time and end-to-end duration on a hosted PR after a successful `master` push. Hosted Linux, required-check status on documentation PRs and the uncached tag path remain unverified for this change. [Check selection](../../docs/contributing/release-plan.md#ci-checks)
+
 ### 0.0.2 beta candidate · 2026-12-26
 
 - After aligning category headings and linking the developer site and license, all 220 release app tests passed, along with formatting, strict app Clippy and Windows packaging. The minimum-width layout was checked from the shared dimensions only. Native rendering and browser handoff remain unverified.

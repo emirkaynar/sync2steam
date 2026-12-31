@@ -2,6 +2,19 @@
 
 The [CI workflow](../../.github/workflows/ci.yml) checks pull requests, pushes to `master` and tags beginning with `v`. Windows x64 is the shipping platform. Ubuntu x64 exercises the headless workspace. The [Unix Steam adapter](../../crates/steam/src/files.rs) rejects managed writes outside tests and the [platform fallback](../../crates/app/src/platform/unsupported.rs) cannot hand off to Epic or use SteamGridDB.
 
+## CI checks
+
+The required `version` job always runs. It compares the PR merge commit with its first parent and reports the selected checks in the job summary. Renames count as both a deletion and an addition.
+
+| Changes | Checks |
+| --- | --- |
+| Only the root README, contributing guide, changelog, agent instructions or Markdown under `docs/` and `.agents/` | Version and changelog validation. The required `linux` and `windows` jobs report skipped. |
+| Rust source or tests under the crates, optionally with the documentation above | Linux formatting, headless Clippy and workspace tests. Windows dependency policy, desktop Clippy, full workspace tests on NTFS and [headless executable tests](../../crates/app/tests/entry_point.rs). |
+| App entry point, CLI, or any other path, including build scripts, assets, manifests and CI files | All checks above, the full Windows headless suite, optimized builds, Linux CLI smoke checks and Windows package verification. |
+| Push to `master` or a release tag | Full checks regardless of paths. Only tags proceed to publication. |
+
+PRs and `master` can restore the Cargo registry index, crate archives and compiled debug dependencies. Only successful `master` builds populate a missing cache after cleaning workspace outputs. Keys separate operating systems, architectures, Rust toolchains and dependency inputs. Bump the `cargo-v1` prefix to invalidate caches after a build environment change. Tag builds bypass caches and rebuild from the locked inputs.
+
 ## Version policy
 
 Use [Semantic Versioning](https://semver.org/). The first release starts at `0.0.1`. The earlier `0.1.0` development value had no GitHub tag or release. During initial development, use the next patch for compatible fixes and the next minor for feature milestones. Explain breaking changes and migrations in the release notes. Reserve `1.0.0` for a declared compatibility contract.
