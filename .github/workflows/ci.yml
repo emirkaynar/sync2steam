@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# Keep debug assertions, but avoid generating symbols and incremental state on CI.
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -20,6 +25,7 @@ jobs:
     outputs:
       version: ${{ steps.check.outputs.version }}
       tag_object: ${{ steps.check.outputs.tag_object }}
+      scope: ${{ steps.changes.outputs.scope }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,15 +43,45 @@ jobs:
           fi
           version=$(python3 scripts/release_version.py "${args[@]}")
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Select PR checks
+        id: changes
+        if: github.event_name == 'pull_request'
+        run: |
+          # Compare the tested merge to its base. Include both sides of renames.
+          git diff --no-renames --name-only -z HEAD^1 HEAD > "$RUNNER_TEMP/changes"
+          scope=docs
+          while IFS= read -r -d '' file; do
+            case "$file" in
+              README.md|CONTRIBUTING.md|CHANGELOG.md|AGENTS.md|docs/*.md|.agents/*.md) ;;
+              crates/app/src/main.rs|crates/app/src/cli.rs) scope=full; break ;;
+              crates/*/src/*.rs|crates/*/tests/*.rs) scope=test ;;
+              *) scope=full; break ;;
+            esac
+          done < "$RUNNER_TEMP/changes"
+          echo "scope=$scope" >> "$GITHUB_OUTPUT"
+          echo "PR checks: $scope" >> "$GITHUB_STEP_SUMMARY"
 
   linux:
     needs: version
+    if: needs.version.outputs.scope != 'docs'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: cargo fmt --all -- --check
+      - &restore-deps
+        name: Restore Cargo dependencies
+        if: github.ref_type != 'tag'
+        id: deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &cargo-cache
+          key: cargo-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', '.cargo/config*') }}
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/debug
       - run: cargo fetch --locked --target x86_64-unknown-linux-gnu
       - run: cargo clippy --workspace --all-targets --no-default-features --locked --offline -- -D warnings
       - name: Test headless workspace with synthetic roots
@@ -53,7 +89,8 @@ jobs:
           export SYNC2STEAM_TEST_ROOT="$(mktemp -d "$RUNNER_TEMP/fixtures.XXXXXXXX")"
           export XDG_STATE_HOME="$(mktemp -d "$RUNNER_TEMP/state.XXXXXXXX")"
           cargo test --workspace --no-default-features --locked --offline
-      - name: Build and smoke-test the Linux CLI
+      - name: Build and smoke-test the release Linux CLI
+        if: needs.version.outputs.scope != 'test'
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
@@ -61,9 +98,19 @@ jobs:
           ./target/release/sync2steam --help
           reported=$(./target/release/sync2steam --version)
           test "$reported" = "Sync2Steam $VERSION"
+      - &clean-workspace
+        name: Remove workspace outputs before caching dependencies
+        if: &save-deps github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.deps.outputs.cache-hit != 'true'
+        run: cargo clean --workspace --profile dev --locked --offline
+      - &cache-deps
+        name: Save Cargo dependencies
+        if: *save-deps
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *cargo-cache
 
   windows:
     needs: version
+    if: needs.version.outputs.scope != 'docs'
     outputs:
       sha256: ${{ steps.digest.outputs.sha256 }}
     runs-on: windows-2025
@@ -72,6 +119,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - *restore-deps
       - name: Fetch pinned dependencies
         run: cargo fetch --locked --target x86_64-pc-windows-msvc
       - name: Check Windows advisories, licenses and sources
@@ -85,8 +133,6 @@ jobs:
           tar -xf $archive -C $env:RUNNER_TEMP
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP/$tool/cargo-deny.exe" --locked --exclude-dev --target x86_64-pc-windows-msvc check advisories licenses sources
-      - name: Format
-        run: cargo fmt --all -- --check
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
       - name: Use an NTFS root for write fixtures
@@ -100,12 +146,20 @@ jobs:
           "SYNC2STEAM_TEST_ROOT=$fixtureRoot" >> $env:GITHUB_ENV
       - name: Test
         run: cargo test --workspace --locked --offline
+      - name: Smoke-test the headless Windows executable
+        if: needs.version.outputs.scope == 'test'
+        run: cargo test -p sync2steam-app --no-default-features --locked --offline --test entry_point
       - name: Test without the desktop feature
+        if: needs.version.outputs.scope != 'test'
         run: cargo test -p sync2steam-app --no-default-features --locked --offline
       - name: Build Windows release
+        if: needs.version.outputs.scope != 'test'
         run: cargo build --release --locked --offline -p sync2steam-app
       - name: Package Windows release
+        if: needs.version.outputs.scope != 'test'
         run: ./scripts/package-windows.ps1
+      - *clean-workspace
+      - *cache-deps
       - name: Prepare verified archive for publication
         if: github.ref_type == 'tag'
         id: digest
